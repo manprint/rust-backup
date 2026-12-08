@@ -103,9 +103,10 @@ run_transfer() { # label initial-udp-block drop-after-direct
   local src="$work/$label-source" dst="$work/$label-destination"
   mkdir -p "$src" "$dst"
   rb_seed_filesystem_fixture "$src" "$NAT_PAYLOAD_BYTES"
-  local before_tree before_atime
+  local before_tree before_atime after_atime atime_paths="$work/$label.atime-paths"
   before_tree=$(rb_tree_digest "$src")
-  before_atime=$(rb_atime_manifest "$src")
+  rb_atime_prepare "$src" "$atime_paths"
+  before_atime=$(rb_atime_manifest "$atime_paths")
   if [[ "$blocked" == yes ]]; then ip netns exec "$nat" iptables -I FORWARD -p udp -j DROP; fi
   timeout --foreground "$TRANSFER_TIMEOUT" ip netns exec "$src_ns" env RUST_LOG=info "$RB_E2E_BIN" filesystem source --to "10.70.0.1:$port" --channel "$label" --insecure --max-rate 4194304 --root "$src" >"$work/$label-source.log" 2>&1 &
   local spid=$!; PIDS+=("$spid")
@@ -140,7 +141,9 @@ run_transfer() { # label initial-udp-block drop-after-direct
     else
       fail "$label: active direct-stream loss was not a prompt bilateral failure"
     fi
-    if [[ "$before_tree" == "$(rb_tree_digest "$src")" && "$before_atime" == "$(rb_atime_manifest "$src")" ]]; then
+    # The atimes first: the digest reads every file and lists every directory.
+    after_atime=$(rb_atime_manifest "$atime_paths")
+    if [[ "$before_tree" == "$(rb_tree_digest "$src")" && "$before_atime" == "$after_atime" ]]; then
       pass "$label: source tree and atimes remain immutable"
     else
       fail "$label: source tree or atimes changed"

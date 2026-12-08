@@ -125,7 +125,8 @@ abort_src="$work/abort-source"; abort_dst="$work/abort-destination"
 mkdir -p "$abort_src" "$abort_dst"
 rb_seed_filesystem_fixture "$abort_src" $((128 * 1024 * 1024))
 before_tree=$(rb_tree_digest "$abort_src")
-before_atime=$(rb_atime_manifest "$abort_src")
+rb_atime_prepare "$abort_src" "$work/abort-atime-paths"
+before_atime=$(rb_atime_manifest "$work/abort-atime-paths")
 port=$(rb_free_port)
 if start_server "$port" "$work/abort-server.log"; then
   RUST_LOG=info "$RB_E2E_BIN" filesystem source --to "127.0.0.1:$port" --channel fs-abort --no-udp --insecure --max-rate 4194304 --root "$abort_src" >"$work/fs-abort-source.log" 2>&1 &
@@ -136,7 +137,9 @@ if start_server "$port" "$work/abort-server.log"; then
   sleep 16 # ~50% of a 128 MiB payload at 4 MiB/s, allowing relay startup.
   kill -9 "$dpid" >/dev/null 2>&1 || true
   wait "$spid" >/dev/null 2>&1 || true
-  if [[ "$before_tree" == "$(rb_tree_digest "$abort_src")" ]] && [[ "$before_atime" == "$(rb_atime_manifest "$abort_src")" ]]; then
+  # The atimes first: the digest reads every file and lists every directory.
+  after_atime=$(rb_atime_manifest "$work/abort-atime-paths")
+  if [[ "$before_tree" == "$(rb_tree_digest "$abort_src")" ]] && [[ "$before_atime" == "$after_atime" ]]; then
     pass 'mid-transfer destination abort leaves source tree and atimes unchanged'
   else fail 'mid-transfer abort changed source tree or atime'; fi
 else fail 'abort test server did not start'; fi
