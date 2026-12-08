@@ -1,7 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 — release (2026-12-08)
 
+Minor release: two changes are not backward compatible.
 **Upgrade both peers together.** A PostgreSQL source of this release renders
 every catalog definition schema-qualified (see *Security*), and a destination
 verifies against that rendering: a plan from an older source is refused at
