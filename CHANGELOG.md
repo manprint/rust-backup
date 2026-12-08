@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **dependencies:** `serde`, `serde_core` and `serde_derive` 1.0.230.
+  - 1.0.0 was built with 1.0.229, which was yanked an hour before the release
+    with no advisory and no message. `cargo audit --deny warnings` then
+    failed the security check.
+  - 1.0.230 only aligns serde's declared `rust-version` with serde_derive's
+    and drops `#[automatically_derived]` from inherent impls. Neither changes
+    what rust-backup does, and the 1.0.0 binaries are unaffected.
+
 ## 1.0.0 — release (2026-12-08)
 
 First stable release. From here on the version follows semantic versioning:
