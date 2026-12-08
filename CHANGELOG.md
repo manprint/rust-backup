@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+### Added
+
+- **deploy:** a Docker Compose kit with one compose file per host:
+  `deploy/server/` for the coordinator, and `deploy/source/` and
+  `deploy/destination/` for the four modules, one service and one channel
+  each.
+  - Settings come from `*.example` templates: `.env` for the compose, and one
+    env file per module with rust-backup's own variables, where unset means
+    commented out.
+  - Clients use the host network.
+  - The filesystem root is mounted at its host path, so the plan and the
+    overwrite confirmation name the real directory.
+  - Every container has a read-only root filesystem, drops all capabilities
+    and sets `no-new-privileges`. The filesystem services run as root with
+    only the capabilities a faithful copy uses, each one shown to be needed
+    by removing it: `DAC_READ_SEARCH` and `FOWNER` on the source; `CHOWN`,
+    `DAC_OVERRIDE`, `FOWNER`, `FSETID` and `MKNOD` on the destination.
+  - Guide in `deploy/README.md`.
+
+### Changed
+
+- **container image:** a `v*` tag publishes the image under its version
+  (`1.0.0`, `1.0`, `v1.0.0`) besides `sha-<commit>`. No version tag had
+  reached the registry before, so an image could be pinned only by commit.
+  `latest` remains the `main` branch.
+
 ### Fixed
 
 - **postgres (destination):** restoring a `serial` column of a table owned by
@@ -11,6 +37,20 @@
   table's owner; they now follow it. This is the usual shape of an
   application schema; 0.3.0 and 0.2.1 fail the same way. New matrix row
   `M-PG-SEQ-08`.
+
+### Docs
+
+- **TLS:** clients trust only the public certificate authorities built into
+  the binary (the Mozilla bundle of `webpki-roots`), not the system store. A
+  coordinator therefore needs a certificate from a public CA. The usage guide
+  used to say "system CAs".
+- **postgres:** the minimal case copies one database. A whole-cluster copy
+  carries the `postgres` database, which exists on every server, so it is
+  restored with a confirmed `--overwrite`; without one, preflight refuses it.
+- **release:** the README describes the release the workflows actually run.
+  `fast-release.yml` publishes the GitHub Release from a `v*` tag; the README
+  had credited `release.yml`, which no tag runs. `main` is fast-forwarded to
+  `dev` before tagging.
 
 ## 0.3.0 — release (2026-12-08)
 

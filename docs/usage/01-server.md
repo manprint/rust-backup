@@ -81,8 +81,12 @@ Lato client **non esiste un flag per attivare TLS**: si sceglie con lo schema di
 
 - `--to coordinatore.example:7835` → TCP in chiaro;
 - `--to https://coordinatore.example:7835` → handshake TLS con verifica del
-  certificato sulle CA di sistema (il nome in `--to` deve corrispondere al
-  certificato);
+  certificato; il nome in `--to` deve corrispondere al certificato. Le CA
+  accettate sono quelle pubbliche incorporate nel binario (il bundle Mozilla di
+  `webpki-roots`), non quelle dello store del sistema: un certificato
+  autofirmato o di una CA privata viene rifiutato con `invalid peer
+  certificate`. In produzione serve quindi un certificato di una CA pubblica,
+  per esempio Let's Encrypt;
 - `--to http://coordinatore.example:7835` → esplicitamente in chiaro.
 
 Indicare **sempre la porta**: uno schema senza porta cade sul default 443

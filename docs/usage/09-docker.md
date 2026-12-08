@@ -36,8 +36,8 @@ Tag disponibili:
 |-----|-----------|
 | `latest` | ultimo commit del ramo `main` |
 | `dev` | ultimo commit del ramo `dev` |
-| `0.0.1`, `0.0` | rilascio corrispondente al tag `v0.0.1` |
-| `v0.0.1` | il tag Git così com'è |
+| `1.0.0`, `1.0` | rilascio corrispondente al tag `v1.0.0` |
+| `v1.0.0` | il tag Git così com'è |
 | `sha-<commit>` | build di un commit specifico |
 
 ```bash
@@ -96,6 +96,43 @@ docker compose -f compose.yml -f deploy/coordination/compose.tls.yml up -d
 I client useranno `--to https://coordinatore.example:7835`. Un reverse proxy può
 terminare il TLS del TCP, ma la porta UDP 7835 deve arrivare direttamente al
 coordinatore se il percorso QUIC è abilitato.
+
+## Kit di deploy: server, sorgente, destinazione
+
+[`deploy/`](../../deploy/README.md) contiene tre compose, ciascuno per il
+proprio host:
+
+- `deploy/server/compose.yml`: il coordinatore;
+- `deploy/source/compose.yml`: i quattro moduli in ruolo sorgente (`postgres`,
+  `mongodb`, `filesystem`, `s3`), un servizio e un canale per modulo;
+- `deploy/destination/compose.yml`: gli stessi moduli in ruolo destinazione.
+
+Ogni cartella ha due tipi di modello da copiare. `.env.example` contiene le
+impostazioni del compose: immagine, coordinatore, segreto, canali, percorsi
+dell'host. I file `<modulo>.env.example` contengono le variabili
+`RUST_BACKUP_*` del programma, dove si commenta ciò che non serve: una
+variabile vuota non vale come assente.
+
+Regole del kit:
+
+- sorgente e destinazione usano la rete dell'host;
+- la directory del modulo filesystem è montata **allo stesso percorso**
+  dell'host, così piano e conferma dell'overwrite nominano la directory vera;
+- il modulo filesystem gira come root, ma con le sole capability necessarie
+  (sorgente `DAC_READ_SEARCH`, `FOWNER`; destinazione `CHOWN`, `DAC_OVERRIDE`,
+  `FOWNER`, `FSETID`, `MKNOD`);
+- gli altri moduli girano come UID 65532 senza capability.
+
+```bash
+cd deploy/destination
+docker compose run --rm postgres   # un modulo: exit code di rust-backup
+docker compose up                  # i moduli di COMPOSE_PROFILES
+```
+
+`docker compose up` esce con `0` anche quando un modulo fallisce: negli script
+usare `docker compose run --rm <modulo>`. La guida completa (TLS, privilegi,
+conferma dell'overwrite, errori frequenti) è in
+[deploy/README.md](../../deploy/README.md).
 
 ## Client in container: le tre cose da ricordare
 

@@ -263,7 +263,25 @@ docker compose -f compose.yml \
 Use `https://coordinator.example:7835` as the client `--to` value when TLS is
 enabled. Do not use `--insecure` outside isolated tests. A reverse proxy can
 terminate TCP TLS, but UDP `7835` must still reach the coordinator directly if
-the QUIC path is enabled.
+the QUIC path is enabled. Clients trust only the public certificate
+authorities built into the binary (the Mozilla bundle of `webpki-roots`), not
+the system store: the coordinator needs a certificate from a public CA.
+
+### Deploy kit: server, source and destination
+
+[`deploy/`](deploy/README.md) holds one compose file per host:
+
+- `deploy/server/` runs the coordinator;
+- `deploy/source/` runs the four modules (`postgres`, `mongodb`, `filesystem`,
+  `s3`) as sources, one service and one channel each;
+- `deploy/destination/` runs them as destinations.
+
+Each folder has `*.example` templates: `.env` for the compose settings, and one
+env file per module with rust-backup's own `RUST_BACKUP_*` variables. Run one
+module with `docker compose run --rm <module>`, whose exit code is
+rust-backup's. `docker compose up` exits 0 even when a module fails. The guide,
+in Italian like `docs/usage`, covers TLS, the minimal privileges and the
+confirmed `--overwrite`.
 
 ### Binary or systemd
 
@@ -705,20 +723,38 @@ Every push and pull request targeting `dev` or `main` runs:
   duplicate and outdated dependency checks, dependency review, workflow audit
   and CodeQL.
 - `docker.yml`: non-root image smoke test, critical Trivy scan, multi-arch GHCR
-  publishing, SBOM/provenance and GitHub attestation.
-- `release.yml`: reproducible locked Linux amd64/arm64 archives on both branches;
-  a signed `v*` tag additionally creates a GitHub Release and checksums.
+  publishing, SBOM/provenance and GitHub attestation. The image tags are `dev`
+  and `latest` for the two branches, and `sha-<commit>`.
+- `release.yml`: reproducible locked Linux amd64/arm64 archives on both branches.
+
+A `v*` tag runs two more:
+
+- `fast-release.yml`:
+  - checks that the tag matches the crate version;
+  - builds the x86_64 and aarch64 archives, for glibc and for static musl;
+  - publishes the GitHub Release with a checksum per archive and `SHA256SUMS`.
+
+  A `0.x` version, or one with a `-` suffix, is published as a prerelease. Any
+  other version becomes the latest release.
+- `docker.yml`: publishes the image as `X.Y.Z`, `X.Y` and `vX.Y.Z`.
 
 Dependabot targets `dev` weekly for Cargo, GitHub Actions and Docker updates.
 Third-party actions are pinned to immutable commit SHAs.
 
-Create a release after `dev` has been merged into `main`:
+To release, prepare the version on `dev` and wait for its CI to pass:
+
+1. bump `[workspace.package] version` in `Cargo.toml`;
+2. run `cargo update --workspace`;
+3. turn the CHANGELOG's `## Unreleased` into `## X.Y.Z — release (date)`.
+
+Then fast-forward `main` to `dev` and tag it:
 
 ```bash
 git switch main
-git pull --ff-only
-git tag -s v0.1.0 -m 'rust-backup v0.1.0'
-git push origin v0.1.0
+git merge --ff-only dev
+git push origin main
+git tag -s vX.Y.Z -m 'rust-backup X.Y.Z'
+git push origin vX.Y.Z
 ```
 
 ## More documentation

@@ -3,6 +3,9 @@ name: Container image
 on:
   push:
     branches: [dev, main]
+    # A version tag publishes the image under its version (1.0.0, 1.0,
+    # v1.0.0: the semver and tag rules below); `latest` stays the `main` branch.
+    tags: ["v*"]
   pull_request:
     branches: [dev, main]
   workflow_dispatch:

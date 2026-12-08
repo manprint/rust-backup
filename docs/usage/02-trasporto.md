@@ -91,7 +91,8 @@ Non c'è un flag: decide lo schema di `--to`.
 ```bash
 # in chiaro
 --to coordinatore.example:7835
-# TLS verificato sulle CA di sistema (il nome deve combaciare col certificato)
+# TLS verificato sulle CA pubbliche incorporate nel binario (bundle Mozilla, non
+# lo store del sistema); il nome deve combaciare col certificato
 --to https://coordinatore.example:7835
 # TLS senza verifica del certificato — SOLO test
 --to https://10.0.0.7:7835 --insecure

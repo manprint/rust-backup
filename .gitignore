@@ -14,3 +14,11 @@ skills-lock.json
 # Local coordination-server credentials and certificates.
 /deploy/coordination/coordination.secret
 /deploy/coordination/tls/
+
+# Deploy kit: filled-in settings, credentials and certificates (the *.example
+# templates stay tracked).
+/deploy/*/.env
+/deploy/*/*.env
+/deploy/*/*.secret
+/deploy/server/tls/*
+!/deploy/server/tls/.gitkeep

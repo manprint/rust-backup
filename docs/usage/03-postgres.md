@@ -14,7 +14,7 @@ Server di coordinamento già avviato, niente TLS, niente segreto:
 # sorgente (utente in SOLA LETTURA)
 RUST_BACKUP_PASSWORD='…' rust-backup postgres source \
   --to 127.0.0.1:7835 --channel pg \
-  --host pg-sorgente --user backup_readonly
+  --host pg-sorgente --user backup_readonly --database app
 
 # destinazione (utente amministrativo)
 RUST_BACKUP_PASSWORD='…' rust-backup postgres destination \
@@ -22,9 +22,14 @@ RUST_BACKUP_PASSWORD='…' rust-backup postgres destination \
   --host pg-destinazione --user postgres --admin --yes
 ```
 
-Senza `--database` viene copiato **l'intero cluster**: tutti i database
-connettibili e non-template, più i ruoli, i privilegi e le proprietà. Senza
-`--port` si usa 5432, senza `--sslmode` si usa `prefer`.
+Con `--database` viene copiato quel database, più i ruoli del cluster con le
+loro appartenenze. Senza `--database` viene copiato **l'intero cluster**: tutti
+i database connettibili e non-template, più i ruoli, i privilegi e le
+proprietà. Fra questi c'è il database `postgres`, che esiste su ogni server:
+una copia dell'intero cluster va quindi ripristinata con `--overwrite`,
+confermato con `--confirm-overwrite pg-destinazione:5432`, altrimenti il
+preflight la rifiuta con `'postgres' already exists (use --overwrite to
+replace)`. Senza `--port` si usa 5432, senza `--sslmode` si usa `prefer`.
 
 ## Caso tipico in produzione
 

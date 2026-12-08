@@ -1,0 +1,113 @@
+# rust-backup — DESTINATION host: receives what the matching service of
+# deploy/source streams, restores it into PostgreSQL, MongoDB, a directory and
+# an S3 bucket, and verifies it by reading it back.
+#
+#   cp .env.example .env                    # coordinator, secret, channels, modules
+#   cp postgres.env.example postgres.env    # one file per module this host runs
+#   docker compose run --rm postgres        # one module; exit code = rust-backup's
+#   docker compose up                       # every module of COMPOSE_PROFILES
+#
+# "docker compose up" exits 0 even when a module fails: read the exit codes
+# with "docker compose ps -a". Scripts and cron use "run --rm", one per module.
+#
+# An --overwrite (RUST_BACKUP_OVERWRITE in a module file) is confirmed by
+# naming the destination: RUST_BACKUP_CONFIRM_OVERWRITE in that file, or typed
+# at the prompt of "docker compose run". RB_YES never confirms it.
+# Guide: ../README.md · docs/usage/09-docker.md
+name: rust-backup-destination
+
+x-client: &client
+  image: ${RB_IMAGE:-ghcr.io/manprint/rust-backup:1.0.0}
+  # Host network: 127.0.0.1 is this host (local databases, a local
+  # coordinator), and the direct UDP path does not cross Docker's NAT.
+  network_mode: host
+  restart: "no"
+  read_only: true
+  tmpfs:
+    - /tmp:size=16m,mode=1777
+  cap_drop: [ALL]
+  security_opt:
+    - no-new-privileges:true
+  # The image's healthcheck probes the coordinator port; a client has none.
+  healthcheck:
+    disable: true
+  # On SIGTERM rust-backup removes what it partially restored (up to 30 s)
+  # before exiting: give it the time.
+  stop_grace_period: 45s
+  secrets:
+    - coordination
+
+x-transport: &transport
+  RUST_BACKUP_TO: ${RB_SERVER:?set RB_SERVER in .env to the coordinator, e.g. https://coordinator.example.com:7835}
+  RUST_BACKUP_SECRET_FILE: /run/secrets/coordination
+  RUST_BACKUP_CARRIERS: ${RB_CARRIERS:-1}
+  RUST_BACKUP_UDP: ${RB_UDP:-true}
+  RUST_BACKUP_YES: ${RB_YES:-true}
+  RUST_LOG: ${RB_LOG:-info}
+
+services:
+  postgres:
+    <<: *client
+    profiles: [postgres]
+    command: [postgres, destination]
+    environment:
+      <<: *transport
+      RUST_BACKUP_CHANNEL: ${RB_CHANNEL_POSTGRES:-postgres}
+    env_file:
+      - path: ./postgres.env
+        required: false
+
+  mongodb:
+    <<: *client
+    profiles: [mongodb]
+    command: [mongodb, destination]
+    environment:
+      <<: *transport
+      RUST_BACKUP_CHANNEL: ${RB_CHANNEL_MONGODB:-mongodb}
+    env_file:
+      - path: ./mongodb.env
+        required: false
+
+  filesystem:
+    <<: *client
+    profiles: [filesystem]
+    command: [filesystem, destination]
+    # Root, with the capabilities a faithful restore uses: owners (CHOWN),
+    # modes and times of entries it does not own and setgid bits (FOWNER,
+    # FSETID), writing inside restored read-only directories (DAC_OVERRIDE),
+    # device nodes (MKNOD).
+    user: "0:0"
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, FSETID, MKNOD]
+    environment:
+      <<: *transport
+      RUST_BACKUP_CHANNEL: ${RB_CHANNEL_FILESYSTEM:-filesystem}
+      RUST_BACKUP_ROOT: ${RB_FS_ROOT:-/RB_FS_ROOT-is-not-set}
+    volumes:
+      # At the same path as on the host, so the plan and the overwrite
+      # confirmation name the real directory. It must already exist (empty,
+      # or emptied by a confirmed --overwrite): a missing one is not created.
+      - type: bind
+        source: ${RB_FS_ROOT:-/RB_FS_ROOT-is-not-set}
+        target: ${RB_FS_ROOT:-/RB_FS_ROOT-is-not-set}
+        bind:
+          create_host_path: false
+    env_file:
+      - path: ./filesystem.env
+        required: false
+
+  s3:
+    <<: *client
+    profiles: [s3]
+    # create_bucket is a module param without a variable: it comes from .env.
+    command: [s3, destination, -P, "create_bucket=${RB_S3_CREATE_BUCKET:-false}"]
+    environment:
+      <<: *transport
+      RUST_BACKUP_CHANNEL: ${RB_CHANNEL_S3:-s3}
+    env_file:
+      - path: ./s3.env
+        required: false
+
+secrets:
+  # Bind-mounted as is: the file must be readable by the image's UID 65532.
+  coordination:
+    file: ${RB_SECRET_FILE:-./coordination.secret}

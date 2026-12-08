@@ -1,0 +1,50 @@
+# rust-backup — coordination server: pairs a source and a destination on a
+# channel and relays their data when the direct UDP/QUIC path is not available.
+# It stores nothing; one server serves every source/destination pair.
+#
+#   cp .env.example .env                  # image, published port, secret file
+#   cp server.env.example server.env      # optional: TLS, limits, log level
+#   openssl rand -base64 48 > coordination.secret
+#   sudo chown 65532:65532 coordination.secret && sudo chmod 400 coordination.secret
+#   docker compose up -d
+#
+# Guide: ../README.md · docs/usage/01-server.md · docs/usage/09-docker.md
+name: rust-backup-server
+
+services:
+  coordinator:
+    image: ${RB_IMAGE:-ghcr.io/manprint/rust-backup:1.0.0}
+    command: [server]
+    restart: unless-stopped
+    environment:
+      # Fixed inside the container: the published port is RB_PORT.
+      RUST_BACKUP_BIND_ADDR: 0.0.0.0
+      RUST_BACKUP_CONTROL_PORT: "7835"
+      RUST_BACKUP_SECRET_FILE: /run/secrets/coordination
+    # Program settings (TLS, --max-conns, --udp, RUST_LOG). Optional: without
+    # it the server runs with its defaults and without TLS.
+    env_file:
+      - path: ./server.env
+        required: false
+    ports:
+      # TCP carries control and relay; UDP brokers the direct path. Clients
+      # use the port of their --to for both, so the two must be the same.
+      - "${RB_PORT:-7835}:7835/tcp"
+      - "${RB_PORT:-7835}:7835/udp"
+    secrets:
+      - coordination
+    volumes:
+      # tls.crt and tls.key, used only when server.env enables TLS.
+      - ./tls:/run/tls:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 20s
+
+secrets:
+  # Bind-mounted as is: the file must be readable by the image's UID 65532.
+  coordination:
+    file: ${RB_SECRET_FILE:-./coordination.secret}

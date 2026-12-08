@@ -46,7 +46,7 @@ done: items 2/2  97.66 KiB/97.66 KiB  (100.0%)  8.86 KiB/s average, 11s in total
 | [06 — S3 / MinIO](06-s3.md) | backup/restore bucket S3-compatibili |
 | [07 — Sessioni YAML](07-sessioni-yaml.md) | `rust-backup run --config`, schema completo del file |
 | [08 — Dry-run `plan`](08-plan.md) | analisi della sorgente senza trasferire nulla |
-| [09 — Docker e Compose](09-docker.md) | uso dell'immagine per server e client |
+| [09 — Docker e Compose](09-docker.md) | uso dell'immagine per server e client; kit di deploy in [`deploy/`](../../deploy/README.md) |
 | [10 — Variabili d'ambiente](10-variabili-ambiente.md) | mappa completa flag ⇄ variabile, e le variabili senza flag |
 | [11 — Codici di uscita e diagnostica](11-codici-uscita.md) | significato degli exit code ed errori frequenti |
 

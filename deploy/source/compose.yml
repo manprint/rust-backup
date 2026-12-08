@@ -1,0 +1,109 @@
+# rust-backup — SOURCE host: reads PostgreSQL, MongoDB, a directory and an S3
+# bucket, read-only, and streams them through the coordinator to the matching
+# service of deploy/destination. Nothing is written here, nothing is staged.
+#
+#   cp .env.example .env                    # coordinator, secret, channels, modules
+#   cp postgres.env.example postgres.env    # one file per module this host runs
+#   docker compose run --rm postgres        # one module; exit code = rust-backup's
+#   docker compose up                       # every module of COMPOSE_PROFILES
+#
+# "docker compose up" exits 0 even when a module fails: read the exit codes
+# with "docker compose ps -a". Scripts and cron use "run --rm", one per module.
+#
+# Each module pairs with the destination service on the same channel; start
+# both sides (either first: each waits for the other).
+# Guide: ../README.md · docs/usage/09-docker.md
+name: rust-backup-source
+
+x-client: &client
+  image: ${RB_IMAGE:-ghcr.io/manprint/rust-backup:1.0.0}
+  # Host network: 127.0.0.1 is this host (local databases, a local
+  # coordinator), and the direct UDP path does not cross Docker's NAT.
+  network_mode: host
+  restart: "no"
+  read_only: true
+  tmpfs:
+    - /tmp:size=16m,mode=1777
+  cap_drop: [ALL]
+  security_opt:
+    - no-new-privileges:true
+  # The image's healthcheck probes the coordinator port; a client has none.
+  healthcheck:
+    disable: true
+  # On SIGTERM rust-backup unwinds the run (up to 30 s) before exiting.
+  stop_grace_period: 45s
+  secrets:
+    - coordination
+
+x-transport: &transport
+  RUST_BACKUP_TO: ${RB_SERVER:?set RB_SERVER in .env to the coordinator, e.g. https://coordinator.example.com:7835}
+  RUST_BACKUP_SECRET_FILE: /run/secrets/coordination
+  RUST_BACKUP_CARRIERS: ${RB_CARRIERS:-1}
+  RUST_BACKUP_UDP: ${RB_UDP:-true}
+  RUST_BACKUP_MAX_RATE: ${RB_MAX_RATE:-0}
+  RUST_LOG: ${RB_LOG:-info}
+
+services:
+  postgres:
+    <<: *client
+    profiles: [postgres]
+    command: [postgres, source]
+    environment:
+      <<: *transport
+      RUST_BACKUP_CHANNEL: ${RB_CHANNEL_POSTGRES:-postgres}
+    env_file:
+      - path: ./postgres.env
+        required: false
+
+  mongodb:
+    <<: *client
+    profiles: [mongodb]
+    command: [mongodb, source]
+    environment:
+      <<: *transport
+      RUST_BACKUP_CHANNEL: ${RB_CHANNEL_MONGODB:-mongodb}
+    env_file:
+      - path: ./mongodb.env
+        required: false
+
+  filesystem:
+    <<: *client
+    profiles: [filesystem]
+    command: [filesystem, source]
+    # Root, but only with what a faithful read needs: read every file and
+    # directory (DAC_READ_SEARCH) and open them with O_NOATIME although another
+    # user owns them (FOWNER), so their access times stay untouched.
+    user: "0:0"
+    cap_add: [DAC_READ_SEARCH, FOWNER]
+    environment:
+      <<: *transport
+      RUST_BACKUP_CHANNEL: ${RB_CHANNEL_FILESYSTEM:-filesystem}
+      RUST_BACKUP_ROOT: ${RB_FS_ROOT:-/RB_FS_ROOT-is-not-set}
+    volumes:
+      # Read-only, at the same path as on the host: plan and logs name the
+      # real directory. A missing directory fails instead of being created.
+      - type: bind
+        source: ${RB_FS_ROOT:-/RB_FS_ROOT-is-not-set}
+        target: ${RB_FS_ROOT:-/RB_FS_ROOT-is-not-set}
+        read_only: true
+        bind:
+          create_host_path: false
+    env_file:
+      - path: ./filesystem.env
+        required: false
+
+  s3:
+    <<: *client
+    profiles: [s3]
+    command: [s3, source]
+    environment:
+      <<: *transport
+      RUST_BACKUP_CHANNEL: ${RB_CHANNEL_S3:-s3}
+    env_file:
+      - path: ./s3.env
+        required: false
+
+secrets:
+  # Bind-mounted as is: the file must be readable by the image's UID 65532.
+  coordination:
+    file: ${RB_SECRET_FILE:-./coordination.secret}

@@ -111,4 +111,12 @@ jobs:
       - name: Validate Compose rendering
         env:
           RUST_BACKUP_SECRET_FILE: deploy/coordination/coordination.secret.example
-        run: docker compose -f compose.yml config --quiet
+        run: |
+          set -euo pipefail
+          docker compose -f compose.yml config --quiet
+          # The deploy kit, each compose rendered with its own .env template.
+          for kit in server source destination; do
+            docker compose --project-directory "deploy/$kit" \
+              --env-file "deploy/$kit/.env.example" \
+              -f "deploy/$kit/compose.yml" config --quiet
+          done
