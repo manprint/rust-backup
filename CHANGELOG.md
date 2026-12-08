@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+## 1.0.0 — release (2026-12-08)
+
+First stable release. From here on the version follows semantic versioning:
+an incompatible change to the command line, the environment variables, the
+session file, the exit codes, or the plan and wire format between peers
+bumps the major version. Nothing changes incompatibly since 0.3.0. Still run
+the same release on both peers.
 
 ### Added
 
