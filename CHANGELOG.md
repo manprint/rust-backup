@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **postgres (destination):** restoring a `serial` column of a table owned by
+  a role other than the restoring admin always failed after the data load,
+  in post-data, with `sequence must have same owner as table it is linked
+  to`. The sequence's owner and its `OWNED BY` link were applied before the
+  table's owner; they now follow it. This is the usual shape of an
+  application schema; 0.3.0 and 0.2.1 fail the same way. New matrix row
+  `M-PG-SEQ-08`.
+
 ## 0.3.0 — release (2026-12-08)
 
 Minor release: two changes are not backward compatible.

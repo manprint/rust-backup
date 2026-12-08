@@ -877,6 +877,14 @@ fn build_database_ddl(
 
     // Sequences (definitions before tables, since column defaults may reference
     // them); values/ownership after data.
+    //
+    // A sequence's owner and its `OWNED BY` link wait for the tables' owners:
+    // PostgreSQL links a sequence only to a table of the same owner ("sequence
+    // must have same owner as table it is linked to"). Emitted here, before
+    // `ALTER TABLE … OWNER TO`, they failed every restore of a `serial` column
+    // in a table owned by a role other than the restoring admin — the sequence
+    // already had the role, the table still had the admin.
+    let mut sequence_ownership = Vec::new();
     for sc in &d.schemas {
         for seq in &sc.sequences {
             let is_identity_sequence = seq
@@ -888,9 +896,9 @@ fn build_database_ddl(
             }
             let qual = quote_qualified(&seq.schema, &seq.name);
             if !is_identity_sequence {
-                post.push(alter_table_owner(&seq.schema, &seq.name, &seq.owner));
+                sequence_ownership.push(alter_table_owner(&seq.schema, &seq.name, &seq.owner));
                 if let Some(o) = sequence_owned_by(seq) {
-                    post.push(o);
+                    sequence_ownership.push(o);
                 }
             }
             if let Some(v) = sequence_setval(seq) {
@@ -927,6 +935,8 @@ fn build_database_ddl(
         }
         post.extend(grants_from_acl("TABLE", &qual, &t.acl));
     }
+    // Every table has its owner now: each sequence takes its own, then its link.
+    post.extend(sequence_ownership);
 
     // Identity generators, named and parameterised exactly as on the source.
     // Before the data load, because `COPY` supplies the column's values.
@@ -2219,6 +2229,41 @@ mod tests {
         assert!(
             db.post_data.iter().any(|s| s == &setval),
             "the identity-backed sequence must be set to the source value: {setval}"
+        );
+    }
+
+    #[test]
+    fn a_serial_sequence_is_linked_after_its_table_has_the_owner() {
+        // `serial` in a table owned by an application role: the sequence's owner
+        // and its `OWNED BY` link must come after the table's `OWNER TO`.
+        // PostgreSQL refuses the link while the two owners differ, and the
+        // other order failed every such restore at the end of the apply.
+        let mut payload = crate::model::test_fixture();
+        let schema = &mut payload.databases[0].schemas[0];
+        let id = &mut schema.tables[0].columns[0];
+        assert_eq!(id.name, "id");
+        id.identity = None;
+        id.default = Some("nextval('app.accounts_id_seq'::regclass)".to_string());
+        assert_eq!(schema.tables[0].owner, "app_owner");
+        assert_eq!(
+            schema.sequences[0].owned_by.as_deref(),
+            Some("app.accounts.id")
+        );
+        let ddl =
+            build_cluster_ddl(&payload, 16, ExtensionVersionPolicy::Source).expect("cluster DDL");
+        let post = &ddl.per_database[0].post_data;
+        let at = |statement: &str| {
+            post.iter()
+                .position(|s| s == statement)
+                .unwrap_or_else(|| panic!("missing from post-data: {statement}\n{post:#?}"))
+        };
+        let table_owner = at("ALTER TABLE \"app\".\"accounts\" OWNER TO \"app_owner\";");
+        let sequence_owner = at("ALTER TABLE \"app\".\"accounts_id_seq\" OWNER TO \"app_owner\";");
+        let link =
+            at("ALTER SEQUENCE \"app\".\"accounts_id_seq\" OWNED BY \"app\".\"accounts\".\"id\";");
+        assert!(
+            table_owner < sequence_owner && sequence_owner < link,
+            "table owner {table_owner}, sequence owner {sequence_owner}, link {link}"
         );
     }
 

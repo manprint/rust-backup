@@ -1,5 +1,6 @@
--- M-PG-SEQ-01 .. 06. SEQ-07 is the identity sequence of mx.t_tab_08
--- (10_tables.sql); this file only depends on schema mx and mx.t_tab_12.
+-- M-PG-SEQ-01 .. 06 and 08. SEQ-07 is the identity sequence of mx.t_tab_08
+-- (10_tables.sql); this file only depends on schema mx, mx.t_tab_12 and the
+-- role mx_owner (00_roles.sql).
 
 -- SEQ-01: every non-default option at once.
 CREATE SEQUENCE mx.s_seq_01 INCREMENT 5 MINVALUE 10 MAXVALUE 1000 CACHE 20 CYCLE;
@@ -26,3 +27,10 @@ SELECT setval('mx.s_seq_05', 100);
 CREATE SEQUENCE mx.s_seq_06 INCREMENT -3 MINVALUE -500 MAXVALUE -1 START -10;
 SELECT nextval('mx.s_seq_06');
 SELECT nextval('mx.s_seq_06');
+
+-- SEQ-08: a serial column in a table owned by a non-superuser role. The
+-- ALTER TABLE carries the linked sequence to mx_owner too; the restore must
+-- give the table its owner before it links the sequence to the column.
+CREATE TABLE mx.t_seq_08 (id serial PRIMARY KEY, note text);
+INSERT INTO mx.t_seq_08 (note) SELECT 'serial-' || g FROM generate_series(1, 4) g;
+ALTER TABLE mx.t_seq_08 OWNER TO mx_owner;

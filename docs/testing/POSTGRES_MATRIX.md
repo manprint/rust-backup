@@ -64,6 +64,7 @@ left behind). `Oracle` names the external check that decides the row:
 | M-PG-SEQ-05 | sequence advanced to its `MAXVALUE` | 10 | `20_sequences.sql` | round-trip | seq state |
 | M-PG-SEQ-06 | negative-increment sequence | 10 | `20_sequences.sql` | round-trip | schema diff + seq state |
 | M-PG-SEQ-07 | identity-backed sequence of TAB-08, current value identical after restore | 10 | `10_tables.sql` | round-trip | seq state |
+| M-PG-SEQ-08 | `serial` column of a table owned by a non-superuser role: the sequence keeps the role as owner and its `OWNED BY` link | 10 | `20_sequences.sql` | round-trip | schema diff + seq state |
 
 ## VIEW — views
 

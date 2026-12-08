@@ -562,6 +562,7 @@ M-PG-SEQ-04|10|mx.s_seq_04
 M-PG-SEQ-05|10|mx.s_seq_05
 M-PG-SEQ-06|10|mx.s_seq_06
 M-PG-SEQ-07|10|mx.t_tab_08_id_always_seq
+M-PG-SEQ-08|10|mx.t_seq_08,mx.t_seq_08_id_seq
 M-PG-VIEW-01|10|mx.v_view_01
 M-PG-VIEW-02|10|mx.v_view_02_a,mx.v_view_02_b,mx.v_view_02_c
 M-PG-VIEW-03|10|mx.v_view_03
