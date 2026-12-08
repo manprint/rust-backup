@@ -72,6 +72,9 @@ add `--confirm-overwrite <destination>`** (see *Changed*).
   is refused like such a file, unless `--allow-atime-updates`. Symlink access
   times still move (`readlink` has no `O_NOATIME`), and NFS ignores the flag:
   both are documented limits.
+- **dependencies:** `serde_json` 1.0.157 (RUSTSEC-2026-0649, -0650, -0659),
+  `url` 2.5.9 (RUSTSEC-2026-0592) and `pin-project-lite` 0.2.19 (0.2.17 was
+  yanked).
 
 ### Tests
 
