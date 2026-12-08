@@ -133,7 +133,7 @@ source_pid='' dst_pid=''
 "$RB_E2E_BIN" s3 source --to 127.0.0.1:7840 --channel minio-overwrite --no-udp --bucket source --prefix in/ --endpoint http://127.0.0.1:19000 --access-key minioadmin --secret-key minioadmin --path-style >"$work/overwrite-source.log" 2>&1 &
 source_pid=$!
 sleep 1
-"$RB_E2E_BIN" s3 destination --to 127.0.0.1:7840 --channel minio-overwrite --no-udp --yes --overwrite --bucket destination --prefix out/ --endpoint http://127.0.0.1:19001 --access-key minioadmin --secret-key minioadmin --path-style >"$work/overwrite-destination.log" 2>&1 &
+"$RB_E2E_BIN" s3 destination --to 127.0.0.1:7840 --channel minio-overwrite --no-udp --yes --overwrite --confirm-overwrite destination --bucket destination --prefix out/ --endpoint http://127.0.0.1:19001 --access-key minioadmin --secret-key minioadmin --path-style >"$work/overwrite-destination.log" 2>&1 &
 dst_pid=$!
 wait "$source_pid"
 wait "$dst_pid"
@@ -189,7 +189,7 @@ source_pid='' dst_pid=''
 ) &
 source_pid=$!
 sleep 1
-"$RB_E2E_BIN" s3 destination --to 127.0.0.1:7840 --channel minio-lp --no-udp --yes --overwrite --bucket destination --prefix lp/ --endpoint http://127.0.0.1:19001 --access-key minioadmin --secret-key minioadmin --path-style >"$work/lp-destination.log" 2>&1 &
+"$RB_E2E_BIN" s3 destination --to 127.0.0.1:7840 --channel minio-lp --no-udp --yes --overwrite --confirm-overwrite destination --bucket destination --prefix lp/ --endpoint http://127.0.0.1:19001 --access-key minioadmin --secret-key minioadmin --path-style >"$work/lp-destination.log" 2>&1 &
 dst_pid=$!
 wait "$source_pid"
 wait "$dst_pid"

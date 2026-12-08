@@ -34,5 +34,7 @@ pub mod verification;
 pub mod wire;
 
 pub use error::{BackupError, Phase, Result};
-pub use module::{BackupModule, Destination, ModuleRegistry, Source, TargetParams};
+pub use module::{
+    BackupModule, Destination, ModuleRegistry, OverwriteTarget, Source, TargetParams,
+};
 pub use plan::{BackupMode, BackupPlan, PlanItem, Preflight};

@@ -13,7 +13,7 @@ use rb_core::plan::{BackupMode, BackupPlan, IntegritySpec, PlanItem, PLAN_FORMAT
 use rb_core::wire::CHUNK_SIZE;
 use serde::Deserialize;
 
-use crate::walk::{checked_root, relative_path};
+use crate::walk::{checked_root, relative_path, Atime};
 use crate::{FilesystemParams, FilesystemPlan};
 
 pub(crate) fn validate_source_params(params: &FilesystemParams) -> Result<()> {
@@ -39,7 +39,7 @@ pub(crate) async fn analyze(params: &FilesystemParams) -> Result<BackupPlan> {
 
 fn analyze_tree(params: &FilesystemParams) -> Result<BackupPlan> {
     let root = checked_root(params, Phase::Analyze)?;
-    let payload = crate::walk::collect(&root)?;
+    let payload = crate::walk::collect(&root, Atime::of_source(params))?;
     let mut next_id = 1_u32;
     let items = payload
         .entries
@@ -370,6 +370,14 @@ fn changed_type(phase: Phase, path: &Path) -> BackupError {
 /// files would otherwise print a million identical lines.
 static ATIME_FALLBACK_WARNED: AtomicBool = AtomicBool::new(false);
 
+/// Record that `--allow-atime-updates` let a file or directory be read without
+/// `O_NOATIME`: one warning per run, whichever was first.
+pub(crate) fn atime_fallback_accepted() {
+    if !ATIME_FALLBACK_WARNED.swap(true, Ordering::Relaxed) {
+        tracing::warn!("atime updates on the source accepted by --allow-atime-updates");
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct NoAtimeReader {
     /// Owned: dropping the reader closes the descriptor.
@@ -432,9 +440,7 @@ impl NoAtimeReader {
                 ));
             }
             Err(Errno::EPERM) => {
-                if !ATIME_FALLBACK_WARNED.swap(true, Ordering::Relaxed) {
-                    tracing::warn!("atime updates on the source accepted by --allow-atime-updates");
-                }
+                atime_fallback_accepted();
                 opener(dir, name, flags).map_err(|error| open_error(phase, path, error))?
             }
             Err(error) => return Err(open_error(phase, path, error)),

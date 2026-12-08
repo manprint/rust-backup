@@ -21,6 +21,7 @@ use tokio::sync::mpsc;
 
 use rb_core::channel::{ChunkEvent, ChunkSource};
 use rb_core::error::{BackupError, Phase, Result};
+use rb_core::module::OverwriteTarget;
 use rb_core::plan::{human_bytes, summarize, BackupPlan, Preflight};
 
 use crate::connect::ReadOnlyConnection;
@@ -172,6 +173,57 @@ pub struct DestProbe {
     pub dest_major: u32,
     /// Existing target collections as `"database.collection"`.
     pub existing_collections: HashSet<String>,
+}
+
+/// What `--overwrite` puts at stake on this deployment, for the operator to
+/// confirm before anything is applied; `None` without `--overwrite`. Named by
+/// its hosts as configured — `host:port`, a replica set's seed list, an SRV
+/// name — and never by the URI itself, which may carry a password. The
+/// account shown is the one the connection uses: with a URI, the URI's own
+/// (`client_options` ignores the discrete user and auth database then).
+pub(crate) fn overwrite_target(params: &MongoDbParams) -> Option<OverwriteTarget> {
+    if !params.overwrite {
+        return None;
+    }
+    let (server, user, auth_db) = match params.uri.as_deref() {
+        None => (
+            format!("{}:{}", params.host, params.port),
+            params.user.clone(),
+            params.auth_db.clone(),
+        ),
+        Some(uri) => match mongodb::options::ConnectionString::parse(uri) {
+            Ok(parsed) => {
+                let hosts = match &parsed.host_info {
+                    mongodb::options::HostInfo::HostIdentifiers(hosts) => hosts
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(","),
+                    mongodb::options::HostInfo::DnsRecord(name) => name.clone(),
+                    _ => String::new(),
+                };
+                let credential = parsed.credential.unwrap_or_default();
+                (hosts, credential.username, credential.source)
+            }
+            // Nothing to name: the empty confirmation can never be given, and
+            // the connection would fail on the same URI anyway.
+            Err(_) => (String::new(), None, None),
+        },
+    };
+    Some(OverwriteTarget {
+        confirm: server.clone(),
+        identity: vec![
+            ("server".into(), server),
+            ("user".into(), user.unwrap_or_else(|| "(none)".into())),
+            (
+                "auth db".into(),
+                auth_db.unwrap_or_else(|| "(default)".into()),
+            ),
+        ],
+        effect: "each collection of the plan that already exists here is DROPPED and \
+                 recreated from the source; collections the plan does not name are left alone"
+            .into(),
+    })
 }
 
 /// Preflight the plan against the destination.
@@ -1067,6 +1119,43 @@ mod tests {
     use std::time::Duration;
 
     use rb_core::wire::CHUNK_SIZE;
+
+    fn overwrite_params(uri: Option<&str>) -> MongoDbParams {
+        serde_json::from_value(serde_json::json!({
+            "uri": uri,
+            "host": "mongo.example",
+            "port": 27018,
+            "password": "hunter2",
+            "overwrite": true,
+        }))
+        .expect("params")
+    }
+
+    /// The overwrite is confirmed by the deployment's hosts, from the discrete
+    /// fields or from the URI — never by anything that carries a credential.
+    #[test]
+    fn overwrite_target_names_the_hosts_and_never_a_credential() {
+        let plain = overwrite_target(&overwrite_params(None)).expect("overwrite is set");
+        assert_eq!(plain.confirm, "mongo.example:27018");
+
+        let uri = "mongodb://backup:s3cret@a.example:27017,b.example/?replicaSet=rs0";
+        let target = overwrite_target(&overwrite_params(Some(uri))).expect("overwrite is set");
+        assert_eq!(target.confirm, "a.example:27017,b.example:27017");
+        let shown = format!("{target:?}");
+        assert!(
+            !shown.contains("s3cret") && !shown.contains("hunter2"),
+            "{shown}"
+        );
+        assert!(shown.contains("backup"), "the account is named: {shown}");
+
+        // An unreadable URI names nothing, so nothing can confirm it.
+        let broken = overwrite_target(&overwrite_params(Some("not a uri"))).expect("set");
+        assert!(!broken.is_confirmed_by(""));
+
+        let mut off = overwrite_params(None);
+        off.overwrite = false;
+        assert_eq!(overwrite_target(&off), None);
+    }
 
     // --- the restore pipeline ------------------------------------------------
 

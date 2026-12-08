@@ -28,7 +28,7 @@ use tokio::sync::mpsc;
 
 use rb_core::channel::{ChunkEvent, ChunkSink, ChunkSource};
 use rb_core::error::{BackupError, Phase, Result};
-use rb_core::module::{BackupModule, Destination, Source, TargetParams};
+use rb_core::module::{BackupModule, Destination, OverwriteTarget, Source, TargetParams};
 use rb_core::plan::{human_bytes, summarize, BackupPlan, PlanItem, Preflight};
 use rb_core::verification::{RestoreEvidence, VerificationReport, VerificationSink};
 use rb_core::wire::CHUNK_SIZE;
@@ -212,6 +212,43 @@ pub fn module() -> Arc<dyn BackupModule> {
 }
 struct S3Destination {
     params: S3Params,
+}
+
+/// What `--overwrite` puts at stake, for the operator to confirm before
+/// anything is applied; `None` without `--overwrite`. Named by the bucket, and
+/// the prefix is spelled out, because an empty one puts the whole bucket in
+/// scope of the stale-object removal. The keys are never shown.
+fn overwrite_target(params: &S3Params) -> Option<OverwriteTarget> {
+    if !params.overwrite {
+        return None;
+    }
+    let prefix = params
+        .prefix
+        .as_deref()
+        .filter(|prefix| !prefix.is_empty())
+        .map_or_else(|| "(none: the WHOLE bucket)".to_string(), str::to_string);
+    Some(OverwriteTarget {
+        confirm: params.bucket.clone(),
+        identity: vec![
+            (
+                "endpoint".into(),
+                params
+                    .endpoint
+                    .clone()
+                    .unwrap_or_else(|| "AWS S3 (default endpoint)".into()),
+            ),
+            (
+                "region".into(),
+                params.region.clone().unwrap_or_else(|| "(default)".into()),
+            ),
+            ("bucket".into(), params.bucket.clone()),
+            ("prefix".into(), prefix),
+        ],
+        effect: "every object under the prefix that the plan does not name is DELETED before \
+                 the first payload byte, the objects it names are REPLACED as they arrive, and \
+                 a different bucket policy is replaced by the source's"
+            .into(),
+    })
 }
 
 fn validate_params(params: &S3Params) -> Result<()> {
@@ -637,6 +674,10 @@ pub(crate) fn canonical_policy_bytes(policy: Option<&str>, phase: Phase) -> Resu
 
 #[async_trait]
 impl Destination for S3Destination {
+    fn overwrite_target(&self) -> Option<OverwriteTarget> {
+        overwrite_target(&self.params)
+    }
+
     fn max_carriers(&self) -> usize {
         // One ordered multipart loop: `restore_object` consumes exactly one
         // item's events inline. Stated here because this is the value the
@@ -1848,6 +1889,41 @@ mod tests {
         let hostile = part_size_for(u64::MAX);
         assert!(hostile > 0);
         assert!(hostile.min(INITIAL_PART_RESERVE) <= INITIAL_PART_RESERVE);
+    }
+
+    /// The overwrite is confirmed by the bucket; an empty prefix is spelled out
+    /// as the whole bucket, and neither key is ever shown.
+    #[test]
+    fn overwrite_target_names_the_bucket_and_its_scope() {
+        let params = |prefix: Option<&str>| -> S3Params {
+            serde_json::from_value(serde_json::json!({
+                "bucket": "backups",
+                "prefix": prefix,
+                "endpoint": "http://minio:9000",
+                "access_key": "AKIDEXAMPLE",
+                "secret_key": "wJalrXUtnFEMI",
+                "overwrite": true,
+            }))
+            .expect("params")
+        };
+        let target = overwrite_target(&params(Some("out/"))).expect("overwrite is set");
+        assert_eq!(target.confirm, "backups");
+        let shown = format!("{target:?}");
+        assert!(
+            shown.contains("out/") && shown.contains("http://minio:9000"),
+            "{shown}"
+        );
+        assert!(
+            !shown.contains("wJalrXUtnFEMI") && !shown.contains("AKIDEXAMPLE"),
+            "{shown}"
+        );
+        for empty in [None, Some("")] {
+            let whole = overwrite_target(&params(empty)).expect("overwrite is set");
+            assert!(format!("{whole:?}").contains("WHOLE bucket"));
+        }
+        let mut off = params(None);
+        off.overwrite = false;
+        assert_eq!(overwrite_target(&off), None);
     }
 
     /// Entity headers are part of the object: their loss must be detectable.

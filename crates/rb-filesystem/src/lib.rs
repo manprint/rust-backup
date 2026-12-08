@@ -42,7 +42,7 @@ use serde::{Deserialize, Serialize};
 
 use rb_core::channel::{ChunkSink, ChunkSource};
 use rb_core::error::{BackupError, Phase, Result};
-use rb_core::module::{BackupModule, Destination, Source, TargetParams};
+use rb_core::module::{BackupModule, Destination, OverwriteTarget, Source, TargetParams};
 use rb_core::plan::{BackupPlan, Preflight};
 use rb_core::verification::{RestoreEvidence, VerificationReport, VerificationSink};
 
@@ -187,6 +187,10 @@ impl Destination for FilesystemDestination {
 
     async fn validate(&self, plan: &BackupPlan) -> Result<Preflight> {
         dest::validate(&self.params, plan).await
+    }
+
+    fn overwrite_target(&self) -> Option<OverwriteTarget> {
+        dest::overwrite_target(&self.params)
     }
 
     async fn stream_in(&self, plan: &BackupPlan, src: &mut dyn ChunkSource) -> Result<()> {
@@ -338,6 +342,31 @@ mod tests {
             allow_atime_updates: false,
             overwrite: false,
         }
+    }
+
+    /// The overwrite is confirmed by the root exactly as configured, and the
+    /// directory a relative root resolves to is shown next to it.
+    #[test]
+    fn overwrite_target_names_the_root_as_configured() {
+        let root = tempdir("overwrite-target");
+        let mut configured = params(&root);
+        assert_eq!(dest::overwrite_target(&configured), None);
+        configured.overwrite = true;
+        let target = dest::overwrite_target(&configured).expect("overwrite is set");
+        assert_eq!(target.confirm, root.display().to_string());
+        assert!(target.effect.contains("DELETED"), "{}", target.effect);
+
+        configured.root = "relative/restore".into();
+        let relative = dest::overwrite_target(&configured).expect("overwrite is set");
+        assert_eq!(relative.confirm, "relative/restore");
+        let resolved = relative
+            .identity
+            .iter()
+            .find(|(label, _)| label == "resolves to")
+            .map(|(_, value)| value.clone())
+            .expect("a relative root is resolved");
+        assert!(resolved.starts_with('/') && resolved.ends_with("relative/restore"));
+        fs::remove_dir_all(root).unwrap();
     }
 
     /// The whole-tree passes run on the blocking pool. On a single-threaded
@@ -494,6 +523,156 @@ mod tests {
         let params: FilesystemParams =
             serde_json::from_value(serde_json::json!({ "root": "/tmp" })).unwrap();
         assert!(!params.allow_atime_updates);
+    }
+
+    /// Set `path`'s access time three days back, its mtime untouched. Under
+    /// `relatime` (the usual default) a read then moves the atime, where a
+    /// fresh one — newer than mtime and ctime, younger than a day — would
+    /// hide it.
+    fn age_atime(path: &Path) {
+        use nix::sys::stat::{utimensat, UtimensatFlags};
+        use nix::sys::time::TimeSpec;
+        let aged = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            - 3 * 86_400;
+        utimensat(
+            nix::fcntl::AT_FDCWD,
+            path,
+            &TimeSpec::new(aged as i64, 0),
+            &TimeSpec::UTIME_OMIT,
+            UtimensatFlags::NoFollowSymlink,
+        )
+        .unwrap();
+    }
+
+    fn atime_of(path: &Path) -> (i64, i64) {
+        let meta = fs::symlink_metadata(path).unwrap();
+        (meta.atime(), meta.atime_nsec())
+    }
+
+    /// T-FS-ATIME for directories: the walk lists every directory of the tree
+    /// on each source pass, and must leave their access times — and the
+    /// files' — exactly as it found them. A control directory listed the
+    /// plain way proves the filesystem records directory reads at all; on a
+    /// `noatime` mount there is nothing to observe and the check says so.
+    #[test]
+    fn the_walk_leaves_directory_access_times_alone() {
+        let root = tempdir("walk-atime");
+        fs::create_dir_all(root.join("a/b")).unwrap();
+        fs::create_dir(root.join("c")).unwrap();
+        fs::write(root.join("a/b/file"), b"x").unwrap();
+        let control = tempdir("walk-atime-control");
+        let watched = [
+            root.clone(),
+            root.join("a"),
+            root.join("a/b"),
+            root.join("c"),
+            root.join("a/b/file"),
+        ];
+        for path in watched.iter().chain([&control]) {
+            age_atime(path);
+        }
+        let before: Vec<_> = watched.iter().map(|path| atime_of(path)).collect();
+
+        let plan = crate::walk::collect(&root, crate::walk::Atime::Preserve).unwrap();
+        assert_eq!(plan.entries.len(), 4, "a, a/b, a/b/file, c");
+        let after: Vec<_> = watched.iter().map(|path| atime_of(path)).collect();
+
+        let control_before = atime_of(&control);
+        fs::read_dir(&control).unwrap().for_each(drop);
+        if atime_of(&control) == control_before {
+            eprintln!("this filesystem does not record directory reads (noatime?): nothing to see");
+        } else {
+            assert_eq!(
+                before, after,
+                "listing the tree moved an access time a plain listing would"
+            );
+        }
+        fs::remove_dir_all(&root).ok();
+        fs::remove_dir_all(&control).ok();
+    }
+
+    /// A directory the kernel will not open with `O_NOATIME` gets the same
+    /// treatment as such a file: refused by default, listed the plain way
+    /// (warned) under `--allow-atime-updates`, and the destination's own
+    /// read-back never asks for `O_NOATIME` at all.
+    #[test]
+    fn a_foreign_directory_is_refused_unless_atime_updates_are_accepted() {
+        use crate::walk::{list_names, Atime};
+        use nix::fcntl::OFlag;
+        let root = tempdir("foreign-dir");
+        fs::write(root.join("x"), b"").unwrap();
+        fs::create_dir(root.join("y")).unwrap();
+        let foreign = |seen: &mut Vec<OFlag>, path: &Path, flags: OFlag| {
+            seen.push(flags);
+            if flags.contains(OFlag::O_NOATIME) {
+                return Err(nix::errno::Errno::EPERM);
+            }
+            nix::fcntl::open(path, flags, nix::sys::stat::Mode::empty())
+        };
+
+        let mut seen = Vec::new();
+        let error = list_names(&root, true, Atime::Preserve, |p, f| {
+            foreign(&mut seen, p, f)
+        })
+        .expect_err("EPERM without the flag must fail the run");
+        assert_eq!(
+            seen.len(),
+            1,
+            "the refusal must not retry without O_NOATIME"
+        );
+        let text = error.to_string();
+        assert!(text.contains("without updating its access time"), "{text}");
+        assert!(text.contains("--allow-atime-updates"), "{text}");
+
+        let mut seen = Vec::new();
+        let names = list_names(&root, true, Atime::Accept, |p, f| foreign(&mut seen, p, f))
+            .expect("the flag must allow the plain listing");
+        assert_eq!(names, ["x", "y"], "sorted, without . and ..");
+        assert_eq!(seen.len(), 2, "one O_NOATIME attempt, one fallback");
+        assert!(!seen[1].contains(OFlag::O_NOATIME));
+        assert!(
+            seen[1].contains(OFlag::O_NOFOLLOW),
+            "the fallback must keep refusing symlinks"
+        );
+
+        let mut seen = Vec::new();
+        list_names(&root, true, Atime::Ignore, |p, f| foreign(&mut seen, p, f))
+            .expect("the destination lists its own tree");
+        assert_eq!(seen.len(), 1);
+        assert!(!seen[0].contains(OFlag::O_NOATIME));
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// A directory swapped for a symlink after its parent was listed is
+    /// refused, not followed out of the root; the root itself may be a
+    /// symlink the operator named.
+    #[test]
+    fn a_directory_swapped_for_a_symlink_is_not_listed() {
+        use crate::walk::{list_names, Atime};
+        let root = tempdir("swapped-dir");
+        let outside = tempdir("swapped-dir-outside");
+        fs::write(outside.join("secret"), b"s").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("d")).unwrap();
+        let error = list_names(&root.join("d"), true, Atime::Preserve, |p, f| {
+            nix::fcntl::open(p, f, nix::sys::stat::Mode::empty())
+        })
+        .expect_err("a symlink is not a directory to list");
+        assert!(
+            error.to_string().contains("no longer a directory"),
+            "{error}"
+        );
+
+        let named = tempdir("swapped-dir-named").join("root-link");
+        std::os::unix::fs::symlink(&outside, &named).unwrap();
+        let plan = crate::walk::collect(&named, crate::walk::Atime::Preserve)
+            .expect("an operator-named symlinked root is walked");
+        assert_eq!(plan.entries.len(), 1);
+        fs::remove_dir_all(&root).ok();
+        fs::remove_dir_all(&outside).ok();
+        fs::remove_dir_all(named.parent().unwrap()).ok();
     }
 
     fn fixture(root: &Path) {
@@ -1407,7 +1586,7 @@ mod tests {
             nix::sys::stat::UtimensatFlags::NoFollowSymlink,
         )
         .unwrap();
-        let plan = crate::walk::collect(&root).unwrap();
+        let plan = crate::walk::collect(&root, crate::walk::Atime::Preserve).unwrap();
         let old = plan
             .entries
             .iter()
@@ -1453,7 +1632,7 @@ mod tests {
         let walk_root = root.clone();
         let walked = std::thread::Builder::new()
             .stack_size(32 * 1024 * 1024)
-            .spawn(move || crate::walk::collect(&walk_root))
+            .spawn(move || crate::walk::collect(&walk_root, crate::walk::Atime::Preserve))
             .unwrap()
             .join()
             .unwrap();
@@ -1644,7 +1823,7 @@ mod tests {
                 .set_times(times)
                 .unwrap();
         }
-        let mut payload = crate::walk::collect(&source_root).unwrap();
+        let mut payload = crate::walk::collect(&source_root, crate::walk::Atime::Preserve).unwrap();
         for entry in &mut payload.entries {
             if entry.kind == "dir" {
                 entry.size += 4096;

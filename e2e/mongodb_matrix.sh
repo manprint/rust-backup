@@ -282,7 +282,7 @@ run_transfer() { # src_port dst_port channel [abort|overwrite]
   local destination_args=(mongodb destination --to "127.0.0.1:${CTRL_PORT}" --channel "$channel" \
     --no-udp --insecure --yes --host 127.0.0.1 --port "$dst_port")
   if [[ $mode == overwrite ]]; then
-    destination_args+=(--overwrite)
+    destination_args+=(--overwrite --confirm-overwrite "127.0.0.1:$dst_port")
   fi
   "$BIN" "${destination_args[@]}" >/tmp/rb-mongo-dst.log 2>&1 &
   local dst_pid=$!; PIDS+=("$dst_pid")

@@ -88,6 +88,9 @@ targets:
       allow_atime_updates: false
 
     auto_accept: false         # true = come --yes; ignorato sul lato sorgente
+    # solo destinazione con overwrite: true — come --confirm-overwrite: il nome
+    # della destinazione (host:porta, bucket, radice). auto_accept NON basta.
+    confirm_overwrite: "pg-dest.internal:5432"
 
 # Una sezione `server:` può esistere nel file, ma `run` la RIFIUTA:
 # il coordinatore si avvia sempre con `rust-backup server`.
@@ -239,3 +242,5 @@ fuori dal file e si passano come variabili d'ambiente, che hanno la precedenza.
 | `YAML parse: …` (exit `2`) | errore di sintassi o campo con tipo sbagliato (per esempio `port` fra virgolette) |
 | `unknown module 'xyz'` | `module` non è uno fra `postgres`, `mongodb`, `filesystem`, `s3` |
 | la destinazione resta in attesa di conferma | manca `auto_accept: true` (o `--yes`) |
+| `--overwrite without a terminal to confirm it` (exit `2`) | target con `overwrite: true` senza `confirm_overwrite`: verificare la destinazione e aggiungere `confirm_overwrite:` con il nome indicato nel messaggio. `auto_accept` non conferma un overwrite ([dettagli](02-trasporto.md#conferma-delloverwrite---overwrite)) |
+| `--confirm-overwrite names "…", but this run would overwrite "…"` (exit `2`) | `confirm_overwrite` non corrisponde alla destinazione dei `params`: uno dei due puntamenti è sbagliato. Nulla è stato toccato |

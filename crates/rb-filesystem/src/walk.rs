@@ -1,12 +1,47 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::fs;
+use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 
+use nix::dir::Dir;
+use nix::errno::Errno;
+use nix::fcntl::{open, OFlag};
+use nix::sys::stat::Mode;
 use rb_core::error::{BackupError, Phase, Result};
 
 use crate::{FilesystemEntry, FilesystemParams, FilesystemPlan};
+
+/// How the walk treats the access times of the directories it lists. Listing
+/// a directory reads it, and the kernel moves the access time of a directory
+/// read through a plain descriptor — for every directory of the tree, on each
+/// of the three walks of a source run (analyze, and the fingerprint before and
+/// after).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Atime {
+    /// The source: every directory is listed through `O_NOATIME`, and one the
+    /// kernel will not open that way (not ours, no `CAP_FOWNER`) is refused.
+    Preserve,
+    /// The source with `--allow-atime-updates`: `O_NOATIME` wherever the kernel
+    /// allows it, a plain open (warned once per run) where it does not.
+    Accept,
+    /// The destination's read-back of its own tree, whose access times are no
+    /// part of the contract.
+    Ignore,
+}
+
+impl Atime {
+    /// The policy of a source walk with `params`.
+    pub(crate) fn of_source(params: &FilesystemParams) -> Self {
+        if params.allow_atime_updates {
+            Atime::Accept
+        } else {
+            Atime::Preserve
+        }
+    }
+}
 
 pub(crate) fn checked_root(params: &FilesystemParams, phase: Phase) -> Result<PathBuf> {
     if params.follow_symlinks {
@@ -69,10 +104,10 @@ pub(crate) fn at_root(root: &Path, path: &str, phase: Phase) -> Result<PathBuf> 
     Ok(root.join(relative_path(path, phase)?))
 }
 
-pub(crate) fn collect(root: &Path) -> Result<FilesystemPlan> {
+pub(crate) fn collect(root: &Path, atime: Atime) -> Result<FilesystemPlan> {
     let mut entries = Vec::new();
     let mut hardlinks = HashMap::new();
-    visit(root, Path::new(""), 0, &mut entries, &mut hardlinks)?;
+    visit(root, Path::new(""), 0, atime, &mut entries, &mut hardlinks)?;
     entries.sort_by(|a, b| a.path.cmp(&b.path));
     let total_bytes = entries
         .iter()
@@ -91,10 +126,16 @@ fn visit(
     root: &Path,
     rel: &Path,
     depth: usize,
+    atime: Atime,
     entries: &mut Vec<FilesystemEntry>,
     hardlinks: &mut HashMap<(u64, u64), String>,
 ) -> Result<()> {
-    let dir = root.join(rel);
+    // `root.join("")` would add a trailing slash to every message about the root.
+    let dir = if rel.as_os_str().is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(rel)
+    };
     if depth > MAX_WALK_DEPTH {
         return Err(BackupError::phase(
             Phase::Analyze,
@@ -111,13 +152,15 @@ fn visit(
     // `RLIMIT_NOFILE` then died with "Too many open files" instead of walking,
     // and `MAX_WALK_DEPTH` could never be reached to report its own refusal.
     // Nothing is lost: the entry's type comes from `symlink_metadata` below,
-    // never from the `DirEntry`.
-    let mut names: Vec<OsString> = fs::read_dir(&dir)
-        .map_err(|e| io_error(Phase::Analyze, &dir, e))?
-        .map(|child| child.map(|c| c.file_name()))
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|e| io_error(Phase::Analyze, &dir, e))?;
-    names.sort();
+    // never from the directory stream. `list_names` closes its descriptor
+    // before returning, for the same reason.
+    //
+    // The root may be a symlink the operator named; every directory below it
+    // is opened with `O_NOFOLLOW`, so one swapped for a link since its parent
+    // was listed fails instead of listing what the link points at.
+    let names = list_names(&dir, !rel.as_os_str().is_empty(), atime, |path, flags| {
+        open(path, flags, Mode::empty())
+    })?;
 
     for name in names {
         let path = dir.join(&name);
@@ -134,9 +177,13 @@ fn visit(
         if file_type.is_dir() {
             entry.kind = "dir".into();
             entries.push(entry);
-            visit(root, &child_rel, depth + 1, entries, hardlinks)?;
+            visit(root, &child_rel, depth + 1, atime, entries, hardlinks)?;
         } else if file_type.is_symlink() {
             entry.kind = "symlink".into();
+            // readlink(2) touches the link's own access time and has no
+            // `O_NOATIME`: recording a link target moves it (subject to the
+            // mount's `relatime`/`noatime`). A documented limit
+            // (docs/modules/FILESYSTEM.md), not an oversight.
             let link = fs::read_link(&path).map_err(|e| io_error(Phase::Analyze, &path, e))?;
             entry.target = Some(
                 require_utf8(&link, &path, "symlink target")?
@@ -192,6 +239,77 @@ fn visit(
         }
     }
     Ok(())
+}
+
+/// The entry names of directory `dir`, sorted, without `.` and `..`, read
+/// through a descriptor opened by `opener` and closed before returning.
+/// `nofollow` refuses a symlink in place of the directory. Under
+/// [`Atime::Preserve`] and [`Atime::Accept`] the descriptor carries
+/// `O_NOATIME`, so listing leaves the directory's access time alone — the same
+/// guard, the same refusal and the same `--allow-atime-updates` escape as for
+/// file reads (`source::NoAtimeReader`).
+///
+/// `opener` is a seam: `O_NOATIME` fails with `EPERM` only on a directory this
+/// process neither owns nor has `CAP_FOWNER` over, which a unit test cannot
+/// create without root. The tests inject that answer instead.
+pub(crate) fn list_names(
+    dir: &Path,
+    nofollow: bool,
+    atime: Atime,
+    mut opener: impl FnMut(&Path, OFlag) -> nix::Result<OwnedFd>,
+) -> Result<Vec<OsString>> {
+    let mut flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
+    if nofollow {
+        flags |= OFlag::O_NOFOLLOW;
+    }
+    let opened = match atime {
+        Atime::Ignore => opener(dir, flags),
+        Atime::Preserve | Atime::Accept => match opener(dir, flags | OFlag::O_NOATIME) {
+            Err(Errno::EPERM) if atime == Atime::Preserve => {
+                return Err(BackupError::phase(
+                    Phase::Analyze,
+                    format!(
+                        "cannot list {} without updating its access time (O_NOATIME needs \
+                         ownership or CAP_FOWNER); run as the directory owner or root, or pass \
+                         --allow-atime-updates to accept atime changes on the source",
+                        dir.display()
+                    ),
+                ));
+            }
+            Err(Errno::EPERM) => {
+                crate::source::atime_fallback_accepted();
+                opener(dir, flags)
+            }
+            other => other,
+        },
+    };
+    let fd = opened.map_err(|error| match error {
+        // A symlink under `O_NOFOLLOW`, or no longer a directory at all.
+        Errno::ELOOP | Errno::ENOTDIR => BackupError::phase(
+            Phase::Analyze,
+            format!(
+                "{} is no longer a directory below the root (it changed type since its parent \
+                 was listed)",
+                dir.display()
+            ),
+        ),
+        error => BackupError::phase(Phase::Analyze, format!("{}: {error}", dir.display())),
+    })?;
+    let listing_error =
+        |error: Errno| BackupError::phase(Phase::Analyze, format!("{}: {error}", dir.display()));
+    let mut names = Vec::new();
+    for entry in Dir::from_fd(fd).map_err(listing_error)? {
+        let name = entry
+            .map_err(listing_error)?
+            .file_name()
+            .to_bytes()
+            .to_vec();
+        if name != b"." && name != b".." {
+            names.push(OsString::from_vec(name));
+        }
+    }
+    names.sort();
+    Ok(names)
 }
 
 /// Return `path` unchanged when it is valid UTF-8, otherwise a phase-tagged

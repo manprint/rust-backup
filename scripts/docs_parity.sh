@@ -62,7 +62,7 @@ inventory_path, docs_root, allow_path, extra_docs = sys.argv[1:5]
 OWNERSHIP = {
     "02-trasporto.md": [
         "--to", "--channel", "--secret", "--secret-file", "--carriers",
-        "--udp", "--no-udp", "--insecure", "--max-rate", "--yes",
+        "--udp", "--no-udp", "--insecure", "--max-rate", "--yes", "--confirm-overwrite",
         "--config", "--param",
     ],
     "03-postgres.md": [

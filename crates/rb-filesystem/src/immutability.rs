@@ -14,7 +14,7 @@ pub(crate) async fn fingerprint(params: &FilesystemParams) -> Result<String> {
 
 fn fingerprint_tree(params: &FilesystemParams) -> Result<String> {
     let root = checked_root(params, Phase::Analyze)?;
-    let plan = crate::walk::collect(&root)?;
+    let plan = crate::walk::collect(&root, crate::walk::Atime::of_source(params))?;
     // The same opener the transfer reads with, so the audit before and after
     // a run reads exactly the objects the stream reads.
     let mut tree = Tree::open(&root, params.allow_atime_updates, Phase::Analyze)?;

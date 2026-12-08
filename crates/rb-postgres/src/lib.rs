@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 
 use rb_core::channel::{ChunkSink, ChunkSource};
 use rb_core::error::{BackupError, Phase, Result};
-use rb_core::module::{BackupModule, Destination, Source, TargetParams};
+use rb_core::module::{BackupModule, Destination, OverwriteTarget, Source, TargetParams};
 use rb_core::plan::{BackupMode, BackupPlan, Preflight};
 use rb_core::verification::{RestoreEvidence, VerificationReport, VerificationSink};
 
@@ -273,6 +273,10 @@ impl Destination for PostgresDestination {
 
     fn accepts_hot_backup(&self) -> bool {
         self.params.hot_backup
+    }
+
+    fn overwrite_target(&self) -> Option<OverwriteTarget> {
+        dest::overwrite_target(&self.params)
     }
 
     async fn stream_in(&self, plan: &BackupPlan, src: &mut dyn ChunkSource) -> Result<()> {

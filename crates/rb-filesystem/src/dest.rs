@@ -11,6 +11,7 @@ use nix::sys::time::TimeSpec;
 use nix::unistd::{fchownat, mkfifo, Gid, Uid};
 use rb_core::channel::{ChunkEvent, ChunkSource};
 use rb_core::error::{BackupError, Phase, Result};
+use rb_core::module::OverwriteTarget;
 use rb_core::plan::{BackupPlan, Preflight};
 
 use crate::source::payload;
@@ -43,6 +44,31 @@ impl Capabilities {
             mknod: has_cap_mknod(),
         }
     }
+}
+
+/// What `--overwrite` puts at stake, for the operator to confirm before
+/// anything is applied; `None` without `--overwrite`. Named by the root as
+/// configured; the directory it resolves to is shown too, because a symlink or
+/// a relative path can put a familiar name on an unexpected place.
+pub(crate) fn overwrite_target(params: &FilesystemParams) -> Option<OverwriteTarget> {
+    if !params.overwrite {
+        return None;
+    }
+    let root = Path::new(&params.root);
+    let resolved = fs::canonicalize(root)
+        .or_else(|_| std::path::absolute(root))
+        .map_or_else(|_| params.root.clone(), |path| path.display().to_string());
+    let mut identity = vec![("root".to_string(), params.root.clone())];
+    if resolved != params.root {
+        identity.push(("resolves to".to_string(), resolved));
+    }
+    Some(OverwriteTarget {
+        confirm: params.root.clone(),
+        identity,
+        effect: "every entry already under the root is DELETED before the first payload byte, \
+                 then the source tree is restored in its place"
+            .into(),
+    })
 }
 
 pub(crate) async fn validate(params: &FilesystemParams, plan: &BackupPlan) -> Result<Preflight> {
@@ -329,7 +355,7 @@ fn validate_items(items: &[rb_core::plan::PlanItem], payload: &FilesystemPlan) -
 pub(crate) fn verify_metadata(params: &FilesystemParams, plan: &BackupPlan) -> Result<()> {
     let expected = payload(plan, Phase::Verify)?;
     let root = crate::walk::checked_root(params, Phase::Verify)?;
-    let actual = crate::walk::collect(&root).map_err(|error| {
+    let actual = crate::walk::collect(&root, crate::walk::Atime::Ignore).map_err(|error| {
         BackupError::phase_src(Phase::Verify, "scan restored filesystem", error)
     })?;
     if actual.entries.len() != expected.entries.len() {

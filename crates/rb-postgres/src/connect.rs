@@ -109,13 +109,19 @@ async fn connect_inner(
     // 1.0000000000000002 and 1.0000000000000004 both as `1`, tying the sort
     // key) while PG 12+ defaults to 1, and a differing `TimeZone` reorders
     // timestamps across a DST fold — reporting a byte-perfect restore as
-    // corrupt. The same pins make the source fingerprint's `md5(t::text)`
-    // stable.
+    // corrupt. The same pins make the source fingerprint's row text stable.
+    //
+    // `standard_conforming_strings=on` belongs to the same family: it decides
+    // whether a backslash inside '…' is an escape, so it changes how
+    // `pg_get_viewdef` and friends render a literal and how the server reads
+    // our own statements — which the read-only guard parses assuming `on`.
+    // `pg_dump` opens every dump with the same setting.
     let mut options = String::from(
         "-c extra_float_digits=3 -c DateStyle=ISO,MDY -c IntervalStyle=postgres \
-         -c TimeZone=UTC -c bytea_output=hex -c lc_monetary=C",
+         -c TimeZone=UTC -c bytea_output=hex -c lc_monetary=C \
+         -c standard_conforming_strings=on",
     );
-    options.push_str(&session_timeout_options(read_only));
+    options.push_str(&session_guard_options(read_only));
     cfg.options(&options);
     // A half-open peer (a NAT that forgot the flow, a host that vanished)
     // is invisible to a connection that is waiting for a reply: without
@@ -156,13 +162,37 @@ async fn connect_inner(
 /// `idle_in_transaction_session_timeout=0` also overrides a server-wide value
 /// for a hot backup, whose snapshot transaction sits idle by design while the
 /// destination reviews the plan ([`SourcePool::snapshot`]).
-fn session_timeout_options(read_only: bool) -> String {
+///
+/// A read-only session also pins the two settings that decide whether code of
+/// the *source's users* runs inside it. Such code runs as the backup role, and
+/// one `set_config('default_transaction_read_only', 'off', false)` in it turns
+/// the session read-write for every later statement — reproduced on a live
+/// server before these pins existed, by a role holding nothing but
+/// `pg_read_all_data`:
+///
+/// * `search_path=pg_catalog,pg_temp`: every name our SQL leaves unqualified —
+///   `md5`, `count`, `left`, an operator, `COLLATE "C"` — resolves in
+///   `pg_catalog`, never in a schema the source's users can create objects in.
+///   Without it, a database owner's `ALTER DATABASE … SET search_path = public,
+///   pg_catalog` and a `public.md5(text)` of their own ran inside the
+///   fingerprint. A startup option outranks every `ALTER DATABASE/ROLE … SET`.
+///   It also makes `pg_get_viewdef`, `format_type` and friends schema-qualify
+///   every object outside `pg_catalog`, so the plan's DDL no longer depends on
+///   the destination's search path, and the destination's read-back — the same
+///   kind of session — renders exactly what the source rendered.
+/// * `row_security=off`: a statement on a table whose row-level-security policy
+///   applies to the backup role fails instead of evaluating the policy — an
+///   arbitrary expression of the table owner's (`USING (public.f())`) — and
+///   instead of copying only the rows the policy lets through.
+fn session_guard_options(read_only: bool) -> String {
     if read_only {
         // `default_transaction_read_only=on`: every transaction in this session
         // is read-only, so an accidental write fails at the server (defensive
         // I-IMMUT).
         [
             " -c default_transaction_read_only=on",
+            " -c search_path=pg_catalog,pg_temp",
+            " -c row_security=off",
             " -c lock_timeout=30s",
             " -c statement_timeout=0",
             " -c idle_in_transaction_session_timeout=0",
@@ -271,84 +301,164 @@ fn driver_error(e: tokio_postgres::Error) -> BackupError {
 ///
 /// `ANALYZE` and `SET` are denied even though neither writes user data: the
 /// source session pins its GUCs at startup (see [`connect_inner`]) and never
-/// needs to change one, and `ANALYZE` writes catalog statistics.
-const DENY_WORDS: [&str; 32] = [
+/// needs to change one, and `ANALYZE` writes catalog statistics. `SHARE` is the
+/// row lock of `SELECT … FOR SHARE` / `FOR KEY SHARE` (`FOR UPDATE` and
+/// `FOR NO KEY UPDATE` already carry `UPDATE`): a lock on a row is written into
+/// the row.
+const DENY_WORDS: [&str; 33] = [
     "INSERT", "UPDATE", "DELETE", "MERGE", "TRUNCATE", "CREATE", "ALTER", "DROP", "GRANT",
     "REVOKE", "COMMENT", "REFRESH", "CLUSTER", "VACUUM", "ANALYZE", "REINDEX", "LOCK", "SET",
     "RESET", "BEGIN", "START", "COMMIT", "ROLLBACK", "PREPARE", "CALL", "DO", "LISTEN", "NOTIFY",
-    "UNLISTEN", "DISCARD", "SECURITY", "IMPORT",
+    "UNLISTEN", "DISCARD", "SECURITY", "IMPORT", "SHARE",
 ];
 
-/// Functions that mutate (sequence state, large objects, advisory locks) or
-/// change server/session state, even inside a plain `SELECT`. Matched as a word
-/// immediately followed by `(`.
-const DENY_FUNCTIONS: [&str; 20] = [
-    "NEXTVAL",
-    "SETVAL",
-    "LASTVAL",
-    "PG_ADVISORY_LOCK",
-    "PG_ADVISORY_XACT_LOCK",
-    "PG_TRY_ADVISORY_LOCK",
-    "LO_CREATE",
-    "LO_IMPORT",
-    "LO_UNLINK",
-    "LO_OPEN",
-    "LOWRITE",
-    "PG_TERMINATE_BACKEND",
-    "PG_CANCEL_BACKEND",
-    "PG_RELOAD_CONF",
-    "PG_EXPORT_SNAPSHOT",
-    "PG_CREATE_RESTORE_POINT",
-    "PG_SWITCH_WAL",
-    "TXID_CURRENT",
-    "PG_CURRENT_XACT_ID",
-    "PG_LOGICAL_EMIT_MESSAGE",
+/// The functions a source statement may call, and nothing else.
+///
+/// An allowlist, not a deny list: PostgreSQL ships thousands of functions and
+/// every major adds some, and the ones that write or change the session are not
+/// a list anyone keeps complete — the deny list this replaced let
+/// `set_config`, `pg_notify`, `lo_from_bytea`, `pg_try_advisory_xact_lock`,
+/// `pg_stat_reset` and `pg_create_logical_replication_slot` through. Every name
+/// here reads the catalog or computes a value from its arguments; none writes,
+/// changes session state or takes a lock beyond the reads around it.
+///
+/// A call matches on its bare name, unqualified or qualified with
+/// `pg_catalog`. Both reach the same built-in, because the session's
+/// `search_path` is pinned to `pg_catalog` (see [`session_guard_options`]).
+/// Adding a function means adding it here, and
+/// `every_statement_the_source_sends_passes_the_guard` fails until then.
+const ALLOWED_FUNCTIONS: [&str; 28] = [
+    "ARRAY_AGG",
+    "COL_DESCRIPTION",
+    "COUNT",
+    "CURRENT_DATABASE",
+    "CURRENT_SETTING",
+    "FORMAT_TYPE",
+    "GENERATE_SERIES",
+    "HAS_SEQUENCE_PRIVILEGE",
+    "LEFT",
+    "MAX",
+    "MD5",
+    "OBJ_DESCRIPTION",
+    "OCTET_LENGTH",
+    "PG_BACKEND_PID",
+    "PG_ENCODING_TO_CHAR",
+    "PG_GET_CONSTRAINTDEF",
+    "PG_GET_EXPR",
+    "PG_GET_FUNCTIONDEF",
+    "PG_GET_FUNCTION_IDENTITY_ARGUMENTS",
+    "PG_GET_INDEXDEF",
+    "PG_GET_PARTKEYDEF",
+    "PG_GET_USERBYID",
+    "PG_GET_VIEWDEF",
+    "PG_HAS_ROLE",
+    "PG_TABLESPACE_LOCATION",
+    "PG_TOTAL_RELATION_SIZE",
+    "SHOBJ_DESCRIPTION",
+    "UNNEST",
+];
+
+/// Keywords that stand before `(` without calling a function: `IN (…)`,
+/// `EXISTS (…)`, `ROW(…)`, `COALESCE(…)`. Each is a reserved keyword or one
+/// PostgreSQL never accepts as an unqualified function name, so `in(…)` cannot
+/// reach a function of somebody else's making. Qualified (`pg_catalog.coalesce`)
+/// it is an ordinary call again, and checked as one.
+const PAREN_KEYWORDS: [&str; 37] = [
+    "ALL",
+    "AND",
+    "ANY",
+    "ARRAY",
+    "AS",
+    "BETWEEN",
+    "CASE",
+    "CAST",
+    "COALESCE",
+    "DISTINCT",
+    "ELSE",
+    "EXCEPT",
+    "EXISTS",
+    "FROM",
+    "GREATEST",
+    "GROUP",
+    "HAVING",
+    "IN",
+    "INTERSECT",
+    "LATERAL",
+    "LEAST",
+    "LIMIT",
+    "NOT",
+    "NULLIF",
+    "OFFSET",
+    "ON",
+    "OR",
+    "ROW",
+    "SELECT",
+    "SOME",
+    "THEN",
+    "UNION",
+    "USING",
+    "VALUES",
+    "WHEN",
+    "WHERE",
+    "WITH",
 ];
 
 /// Refuse any statement that is not a read.
 ///
 /// The check runs on the statement text with every single-quoted literal,
-/// dollar-quoted literal, double-quoted identifier and comment replaced by a
-/// space, so a table named `"delete"` or a literal `'DROP TABLE x'` is data,
-/// not syntax. What remains must be a single statement whose head is
-/// `SELECT`/`WITH`/`SHOW`/`TABLE`/`VALUES` or a `COPY … TO STDOUT` (either
-/// shape this crate emits), and must contain no denied word or function.
+/// dollar-quoted literal and comment replaced by a space and every
+/// double-quoted identifier by a lone `"`, so a table named `"delete"` or a
+/// literal `'DROP TABLE x'` is data, not syntax. What remains must be a single
+/// statement whose head is `SELECT`/`WITH`/`SHOW`/`TABLE`/`VALUES` or a
+/// `COPY … TO STDOUT` (either shape this crate emits), must contain no denied
+/// word, and may call only the functions in [`ALLOWED_FUNCTIONS`].
 pub(crate) fn guard_read_only(sql: &str) -> Result<()> {
     let stripped = strip_literals_and_comments(sql);
     if stripped.contains(';') {
-        return Err(guard_refusal(sql));
+        return Err(guard_refusal(sql, "more than one statement"));
     }
-    let upper = stripped.to_uppercase();
+    // ASCII only, as PostgreSQL itself folds keywords and unquoted names: a
+    // non-ASCII letter that a full Unicode upper-casing would turn into ASCII
+    // (`ﬆ` into `ST`) must not make a name match a list entry it is not.
+    let upper = stripped.to_ascii_uppercase();
     let upper = upper.trim();
-    if !head_is_allowed(upper) {
-        return Err(guard_refusal(sql));
+    let Some(body) = allowed_statement_body(upper) else {
+        return Err(guard_refusal(
+            sql,
+            "not a read: SELECT, WITH, SHOW, TABLE, VALUES or COPY … TO STDOUT",
+        ));
+    };
+    if let Some(word) = words(upper).find(|word| DENY_WORDS.contains(word)) {
+        return Err(guard_refusal(sql, &format!("{word} is refused")));
     }
-    for (word, followed_by_paren) in words(upper) {
-        if DENY_WORDS.contains(&word) {
-            return Err(guard_refusal(sql));
-        }
-        if followed_by_paren && DENY_FUNCTIONS.contains(&word) {
-            return Err(guard_refusal(sql));
-        }
+    if let Some(call) = first_refused_call(body) {
+        return Err(guard_refusal(
+            sql,
+            &format!("{call} is outside the function allowlist"),
+        ));
     }
     Ok(())
 }
 
 /// The refusal carries the head of the *original* statement (not the stripped
-/// one) so the operator sees what was actually sent.
-fn guard_refusal(sql: &str) -> BackupError {
+/// one) so the operator sees what was actually sent, and why it was refused.
+fn guard_refusal(sql: &str, reason: &str) -> BackupError {
     let head: String = sql.trim().chars().take(120).collect();
     BackupError::Other(anyhow::anyhow!(
-        "I-IMMUT guard refused a statement on the source: {head}"
+        "I-IMMUT guard refused a statement on the source ({reason}): {head}"
     ))
 }
 
-/// Replace every literal, quoted identifier and comment with a single space.
+/// Replace every literal and comment with a single space and every quoted
+/// identifier with a lone `"`, which keeps a quoted name visible as *a* name —
+/// `"nextval"(…)` is still a call — without letting its text read as syntax.
 ///
-/// Backslashes are not escapes: PostgreSQL has had
-/// `standard_conforming_strings = on` by default since 9.1, so `'a\'` is a
-/// complete literal. Treating `\'` as an escape here would swallow the rest of
-/// the statement instead of ending the literal — the opposite of safe.
+/// A backslash escapes the next character only inside an escape string
+/// (`E'…'`). Everywhere else it is an ordinary character, because the session
+/// pins `standard_conforming_strings=on` (see [`connect_inner`]): `'a\'` is a
+/// complete literal. Getting either case wrong would end a literal in the wrong
+/// place and hide the text after it — `E'\'' , set_config(…)` read as one
+/// literal is a call the guard never sees.
 fn strip_literals_and_comments(sql: &str) -> String {
     let chars: Vec<char> = sql.chars().collect();
     let mut out = String::with_capacity(sql.len());
@@ -358,8 +468,13 @@ fn strip_literals_and_comments(sql: &str) -> String {
         let next = chars.get(i + 1).copied();
         match c {
             '\'' | '"' => {
+                let escapes = c == '\'' && starts_escape_string(&chars, i);
                 i += 1;
                 while i < chars.len() {
+                    if escapes && chars[i] == '\\' {
+                        i += 2;
+                        continue;
+                    }
                     if chars[i] == c {
                         // A doubled quote is an escaped quote, not the end.
                         if chars.get(i + 1) == Some(&c) {
@@ -371,7 +486,7 @@ fn strip_literals_and_comments(sql: &str) -> String {
                     }
                     i += 1;
                 }
-                out.push(' ');
+                out.push(if c == '"' { '"' } else { ' ' });
             }
             '$' => match dollar_tag(&chars, i) {
                 Some(tag) => {
@@ -424,6 +539,14 @@ fn strip_literals_and_comments(sql: &str) -> String {
     out
 }
 
+/// Whether the `'` at `quote` opens an escape string: it follows an `E` that is
+/// a token of its own, not the last letter of a word (`WHERE'x'` is not one).
+fn starts_escape_string(chars: &[char], quote: usize) -> bool {
+    quote >= 1
+        && matches!(chars[quote - 1], 'E' | 'e')
+        && (quote < 2 || !is_word_char(chars[quote - 2]))
+}
+
 /// The dollar-quote tag starting at `start` (`$$`, `$body$`), or `None` when
 /// the `$` is not one (a placeholder, an operator).
 fn dollar_tag(chars: &[char], start: usize) -> Option<String> {
@@ -458,49 +581,52 @@ fn find_from(chars: &[char], from: usize, needle: &str) -> Option<usize> {
     (from..=chars.len() - needle.len()).find(|&i| chars[i..i + needle.len()] == needle[..])
 }
 
-/// Whether the statement head is one of the allowed shapes. `s` is the
+/// The part of an allowed statement whose function calls are checked, or
+/// `None` when the statement head is not one of the allowed shapes. `s` is the
 /// stripped, uppercased, trimmed text.
-fn head_is_allowed(s: &str) -> bool {
+///
+/// For `COPY (query) TO STDOUT` that is the query. The table form `COPY
+/// relation [(columns)] TO STDOUT` has nothing to check: a relation, a column
+/// list and the options after `STDOUT` cannot call a function, and `t (a, b)`
+/// would otherwise read as one.
+fn allowed_statement_body(s: &str) -> Option<&str> {
     for keyword in ["SELECT", "WITH", "SHOW", "TABLE", "VALUES"] {
         if starts_with_word(s, keyword) {
-            return true;
+            return Some(s);
         }
     }
     if !starts_with_word(s, "COPY") {
-        return false;
+        return None;
     }
     let rest = s["COPY".len()..].trim_start();
-    // `COPY (query) TO STDOUT` or `COPY relation [(columns)] TO STDOUT`. A
-    // quoted relation name became a space, so the relation may be as little as
-    // the `.` between a stripped schema and a stripped table.
-    let rest = if rest.starts_with('(') {
-        match skip_parenthesized(rest) {
-            Some(rest) => rest,
-            None => return false,
-        }
+    // A quoted relation name became a lone `"`, so the relation may be as
+    // little as `"."`.
+    let (body, rest) = if rest.starts_with('(') {
+        let after = skip_parenthesized(rest)?;
+        // Between the opening parenthesis and the one that closes it.
+        let query = rest.get(1..rest.len() - after.len() - 1)?;
+        (query, after)
     } else {
         let end = rest
             .find(|c: char| c.is_whitespace() || c == '(')
             .unwrap_or(rest.len());
         if end == 0 {
-            return false;
+            return None;
         }
         let after = rest[end..].trim_start();
-        if after.starts_with('(') {
-            match skip_parenthesized(after) {
-                Some(after) => after,
-                None => return false,
-            }
+        let after = if after.starts_with('(') {
+            skip_parenthesized(after)?
         } else {
             after
-        }
+        };
+        ("", after)
     };
     let rest = rest.trim_start();
     if !starts_with_word(rest, "TO") {
-        return false;
+        return None;
     }
     let rest = rest["TO".len()..].trim_start();
-    starts_with_word(rest, "STDOUT")
+    starts_with_word(rest, "STDOUT").then_some(body)
 }
 
 /// `s` begins with `word` and the word ends there (SQL identifier characters).
@@ -524,7 +650,7 @@ fn skip_parenthesized(s: &str) -> Option<&str> {
         match c {
             '(' => depth += 1,
             ')' => {
-                depth -= 1;
+                depth = depth.checked_sub(1)?;
                 if depth == 0 {
                     return Some(&s[index + 1..]);
                 }
@@ -535,24 +661,112 @@ fn skip_parenthesized(s: &str) -> Option<&str> {
     None
 }
 
-/// Every identifier-shaped word of `s`, with a flag saying whether a `(`
-/// follows it (a function call).
-fn words(s: &str) -> Vec<(&str, bool)> {
-    let mut out = Vec::new();
-    let mut start = None;
-    for (index, c) in s.char_indices() {
-        if is_word_char(c) {
-            start.get_or_insert(index);
-            continue;
+/// Every identifier-shaped word of `s`.
+fn words(s: &str) -> impl Iterator<Item = &str> {
+    s.split(|c: char| !is_word_char(c))
+        .filter(|word| !word.is_empty())
+}
+
+/// The first call in `body` to a function outside [`ALLOWED_FUNCTIONS`].
+///
+/// A call is a name followed by `(`, with any whitespace or comment in between
+/// — the server accepts both, and `nextval ('s')` is as much a call as
+/// `nextval('s')`. A quoted name (`"nextval"(…)`), a quoted or multi-part
+/// qualifier, and any schema but `pg_catalog` are refused outright.
+///
+/// Returns the first refused call as it reads in the folded text — `LOWER(`,
+/// `PG_CATALOG.SET_CONFIG(`, `"(` for a quoted name — or `None` when every
+/// call is allowed.
+fn first_refused_call(body: &str) -> Option<String> {
+    let chars: Vec<char> = body.chars().collect();
+    let paren = (0..chars.len()).find(|&i| chars[i] == '(' && !paren_is_allowed(&chars, i))?;
+    let end = trim_back(&chars, paren).unwrap_or(paren);
+    let start = chars[..end]
+        .iter()
+        .rposition(|c| c.is_whitespace() || matches!(c, ',' | '(' | '=' | '<' | '>'))
+        .map_or(0, |at| at + 1);
+    Some(chars[start..end].iter().copied().chain(['(']).collect())
+}
+
+/// Judge what stands in front of the `(` at `paren`.
+fn paren_is_allowed(chars: &[char], paren: usize) -> bool {
+    let Some(end) = trim_back(chars, paren) else {
+        return true;
+    };
+    let last = chars[end - 1];
+    if last == '"' {
+        // A quoted name: `"nextval"(…)`, or a quoted alias's column list,
+        // which this crate never writes.
+        return false;
+    }
+    if !is_word_char(last) {
+        // A parenthesized sub-expression: `((…))`, `, (…)`, `= (…)`.
+        return true;
+    }
+    let start = word_start(chars, end);
+    let name: String = chars[start..end].iter().collect();
+    let mut schema: Option<String> = None;
+    let mut before = trim_back(chars, start);
+    if let Some(dot) = before.filter(|&b| chars[b - 1] == '.') {
+        let Some(qualifier_end) = trim_back(chars, dot - 1) else {
+            return false;
+        };
+        if !is_word_char(chars[qualifier_end - 1]) {
+            return false;
         }
-        if let Some(from) = start.take() {
-            out.push((&s[from..index], c == '('));
+        let qualifier_start = word_start(chars, qualifier_end);
+        before = trim_back(chars, qualifier_start);
+        if before.is_some_and(|b| chars[b - 1] == '.') {
+            return false;
+        }
+        schema = Some(chars[qualifier_start..qualifier_end].iter().collect());
+    }
+    let in_pg_catalog = schema.as_deref().is_none_or(|s| s == "PG_CATALOG");
+    // `x::numeric(10, 2)`: a type modifier, not a call.
+    if before.is_some_and(|b| b >= 2 && chars[b - 2..b] == [':', ':']) {
+        return in_pg_catalog;
+    }
+    let previous_word = before
+        .filter(|&b| is_word_char(chars[b - 1]))
+        .map(|b| chars[word_start(chars, b)..b].iter().collect::<String>());
+    // `AS u(a, b)`: the column list of an alias.
+    if previous_word.as_deref() == Some("AS") {
+        return schema.is_none();
+    }
+    if schema.is_none() {
+        if PAREN_KEYWORDS.contains(&name.as_str()) {
+            return true;
+        }
+        // `ORDER BY (…)`: `BY` is not reserved, so only in that company.
+        if name == "BY"
+            && matches!(
+                previous_word.as_deref(),
+                Some("ORDER" | "GROUP" | "PARTITION")
+            )
+        {
+            return true;
         }
     }
-    if let Some(from) = start {
-        out.push((&s[from..], false));
+    in_pg_catalog && ALLOWED_FUNCTIONS.contains(&name.as_str())
+}
+
+/// Index just past the last non-whitespace character before `end`, or `None`
+/// when only whitespace precedes it.
+fn trim_back(chars: &[char], end: usize) -> Option<usize> {
+    let mut i = end;
+    while i > 0 && chars[i - 1].is_whitespace() {
+        i -= 1;
     }
-    out
+    (i > 0).then_some(i)
+}
+
+/// Start index of the word that ends just before `end`.
+fn word_start(chars: &[char], end: usize) -> usize {
+    let mut i = end;
+    while i > 0 && is_word_char(chars[i - 1]) {
+        i -= 1;
+    }
+    i
 }
 
 /// Does the role we connect as have any way to write the source? Answered on
@@ -946,7 +1160,7 @@ mod tests {
 
     #[test]
     fn read_only_options_include_lock_and_statement_timeouts() {
-        let options = session_timeout_options(true);
+        let options = session_guard_options(true);
         assert!(
             options.contains("-c default_transaction_read_only=on"),
             "{options}"
@@ -964,13 +1178,36 @@ mod tests {
         // The destination takes locks on purpose (DDL, REFRESH): a lock timeout
         // there would abort legitimate work, and a read-only default would
         // abort all of it.
-        let options = session_timeout_options(false);
+        let options = session_guard_options(false);
         assert!(options.contains("-c statement_timeout=0"), "{options}");
         assert!(!options.contains("lock_timeout"), "{options}");
         assert!(
             !options.contains("default_transaction_read_only"),
             "{options}"
         );
+        // The destination runs the plan's DDL and refreshes materialized views
+        // under its own search path, exactly as before the source pinned one.
+        assert!(!options.contains("search_path"), "{options}");
+        assert!(!options.contains("row_security"), "{options}");
+    }
+
+    /// The pins that keep the source's users' code out of a read-only session:
+    /// every unqualified name resolves in `pg_catalog`, and a row-level-security
+    /// policy is refused rather than evaluated. Both are startup options, which
+    /// outrank any `ALTER DATABASE/ROLE … SET` an owner of the source can issue.
+    #[test]
+    fn read_only_options_pin_search_path_and_row_security() {
+        let options = session_guard_options(true);
+        assert!(
+            options.contains(" -c search_path=pg_catalog,pg_temp"),
+            "{options}"
+        );
+        assert!(options.contains(" -c row_security=off"), "{options}");
+        // The startup packet splits `options` on whitespace: a pin whose value
+        // contained a space would silently become two broken arguments.
+        for pin in options.split(" -c ").filter(|pin| !pin.is_empty()) {
+            assert!(!pin.contains(' '), "pin {pin:?} would be split");
+        }
     }
 
     /// Live check that the pool hands out one connection per database instead
@@ -1173,10 +1410,10 @@ mod tests {
             "COPY \"public\".\"t\" (\"id\", \"delete\") TO STDOUT (FORMAT binary)",
             "COPY \"public\".\"t\" TO STDOUT (FORMAT binary)",
             "COPY (SELECT * FROM \"ext\".\"cfg\" WHERE tenant = 'a') TO STDOUT (FORMAT binary)",
-            // `table_stat`, with and without a condition and `ONLY`.
-            "COPY (SELECT md5(t::text) FROM \"public\".\"t\" t) TO STDOUT",
-            "COPY (SELECT md5(t::text) FROM ONLY \"public\".\"t\" t) TO STDOUT",
-            "COPY (SELECT md5(t::text) FROM \"ext\".\"cfg\" t WHERE keep) TO STDOUT",
+            // `checksum_sql`, with and without a condition and `ONLY`.
+            "COPY (SELECT md5(ROW(t.*)::text) FROM \"public\".\"t\" t) TO STDOUT",
+            "COPY (SELECT md5(ROW(t.*)::text) FROM ONLY \"public\".\"t\" t) TO STDOUT",
+            "COPY (SELECT md5(ROW(t.*)::text) FROM \"ext\".\"cfg\" t WHERE keep) TO STDOUT",
             "COPY t TO STDOUT",
         ] {
             assert!(guard_read_only(sql).is_ok(), "rejected: {sql}");
@@ -1229,6 +1466,257 @@ mod tests {
         ] {
             assert!(guard_read_only(sql).is_err(), "accepted: {sql}");
         }
+    }
+
+    /// Each of these passed the old function deny list. Every one is refused
+    /// now because it is not on the allowlist — whatever its spelling.
+    #[test]
+    fn guard_refuses_every_function_outside_the_allowlist() {
+        for sql in [
+            // Session state: the two-statement write the search_path pin closes.
+            "SELECT set_config('default_transaction_read_only', 'off', false)",
+            "SELECT pg_catalog.set_config('transaction_read_only', 'off', true)",
+            "SELECT pg_notify('c', 'x')",
+            "SELECT lo_creat(-1)",
+            "SELECT lo_from_bytea(0, '\\x00')",
+            "SELECT lo_put(1, 0, '\\x00')",
+            "SELECT pg_try_advisory_xact_lock(1)",
+            "SELECT pg_advisory_lock_shared(1)",
+            "SELECT pg_stat_reset()",
+            "SELECT pg_create_logical_replication_slot('s', 'test_decoding')",
+            "SELECT * FROM pg_logical_slot_get_changes('s', NULL, NULL)",
+            "SELECT pg_rotate_logfile()",
+            "SELECT pg_promote()",
+            "SELECT dblink_exec('dbname=x', 'DELETE FROM t')",
+            // Spellings the server accepts and a word-followed-by-`(` match missed.
+            "SELECT nextval ('s')",
+            "SELECT nextval/* comment */('s')",
+            "SELECT nextval\n('s')",
+            "SELECT \"nextval\"('s')",
+            "SELECT pg_catalog . set_config('a', 'b', false)",
+            "SELECT \"pg_catalog\".set_config('a', 'b', false)",
+            "SELECT pg_catalog.\"set_config\"('a', 'b', false)",
+            "SELECT app.pg_catalog.md5('x')",
+            // An allowed name in someone else's schema is someone else's code.
+            "SELECT public.md5('x')",
+            "SELECT \"public\".count(*) FROM t",
+            "SELECT 1 OPERATOR(public.+) 2",
+            // A keyword that is a call once qualified.
+            "SELECT pg_catalog.coalesce(1)",
+            // An escape string must not swallow the call behind it.
+            "SELECT E'\\'' , set_config('a', 'b', false)",
+            "SELECT e'\\'' , set_config('a', 'b', false)",
+            // Row locks are writes to the locked row.
+            "SELECT * FROM t FOR SHARE",
+            "SELECT * FROM t FOR KEY SHARE",
+            "SELECT * FROM t FOR NO KEY UPDATE",
+            // A function inside the query of a `COPY` is checked too.
+            "COPY (SELECT set_config('a', 'b', false)) TO STDOUT",
+            "COPY (SELECT * FROM t WHERE public.f()) TO STDOUT (FORMAT binary)",
+        ] {
+            assert!(guard_read_only(sql).is_err(), "accepted: {sql}");
+        }
+    }
+
+    /// What must keep working: an allowed function in each spelling, and every
+    /// keyword or construct that stands before `(` without calling anything.
+    #[test]
+    fn guard_accepts_allowed_calls_and_parenthesized_syntax() {
+        for sql in [
+            "SELECT md5('x')",
+            "SELECT pg_catalog.md5('x')",
+            "SELECT pg_catalog . md5 ('x')",
+            "SELECT COUNT(*)::int8 FROM t",
+            "SELECT left(n.nspname, 3) <> 'pg_' FROM pg_namespace n",
+            "SELECT x::numeric(10, 2), y::pg_catalog.varchar(3) FROM t",
+            "SELECT CAST(x AS varchar(3)) FROM t",
+            "SELECT u.a FROM unnest(ARRAY[1], ARRAY[2]) AS u(a, b)",
+            "SELECT 1 WHERE 1 IN (1, 2) AND EXISTS (SELECT 1) AND NOT (false)",
+            "SELECT COALESCE(a, b), NULLIF(a, ''), ROW(a, b) FROM t",
+            "SELECT a FROM t ORDER BY (ROW(a)::text) COLLATE \"C\"",
+            "SELECT a = ANY ($1) FROM t",
+            "SELECT array_agg(DISTINCT (a || b)::text) FROM t",
+            "SELECT name FROM (SELECT 1 AS name UNION ALL (SELECT 2)) AS s",
+            "WITH r AS (SELECT 1) SELECT * FROM r",
+            "SELECT E'it\\'s' AS s, 'a\\' AS t",
+            "COPY (SELECT md5(ROW(t.*)::text) FROM \"public\".\"t\" t) TO STDOUT",
+            "COPY \"public\".\"t\" (\"id\", \"md5\") TO STDOUT (FORMAT binary)",
+            "COPY t (a, b) TO STDOUT (FORMAT binary)",
+        ] {
+            assert!(guard_read_only(sql).is_ok(), "rejected: {sql}");
+        }
+    }
+
+    /// The census: every SQL statement written into the source side — the
+    /// introspection, the data stream, the fingerprint, the role probe — read
+    /// out of the source files themselves and run through the guard, so a
+    /// statement added tomorrow that calls a function the allowlist lacks fails
+    /// here rather than in a customer's first backup. Format placeholders are
+    /// filled with a plain name; the builders that assemble statements at run
+    /// time are covered by their own modules' tests.
+    #[test]
+    fn every_statement_the_source_sends_passes_the_guard() {
+        let mut statements = Vec::new();
+        for (file, source) in [
+            ("connect.rs", include_str!("connect.rs")),
+            ("immutability.rs", include_str!("immutability.rs")),
+            ("introspect.rs", include_str!("introspect.rs")),
+            ("lib.rs", include_str!("lib.rs")),
+            ("source.rs", include_str!("source.rs")),
+        ] {
+            // The production code only: the tests feed the guard refusals on
+            // purpose.
+            let code = source.split("\n#[cfg(test)]").next().unwrap_or(source);
+            for literal in rust_string_literals(code) {
+                let sql = fill_format_placeholders(&literal);
+                let head = sql.trim().to_ascii_uppercase();
+                let first = head
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .next()
+                    .unwrap_or_default();
+                // A bare keyword is a list entry (`["SELECT", "WITH", …]`),
+                // not a statement.
+                if ["SELECT", "WITH", "COPY", "SHOW"].contains(&first) && head.len() > first.len() {
+                    statements.push((file, sql));
+                }
+            }
+        }
+        // A census that finds nothing proves nothing: the extractor must keep
+        // seeing the introspection's statements.
+        assert!(
+            statements.len() >= 50,
+            "only {} statements found",
+            statements.len()
+        );
+        let refused: Vec<String> = statements
+            .iter()
+            .filter(|(_, sql)| guard_read_only(sql).is_err())
+            .map(|(file, sql)| format!("{file}: {sql}"))
+            .collect();
+        assert!(refused.is_empty(), "refused:\n{}", refused.join("\n"));
+    }
+
+    /// `{scope}`, `{}` and `{0:?}` become `x`; `{{` and `}}` become braces.
+    fn fill_format_placeholders(text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '{' if chars.peek() == Some(&'{') => {
+                    chars.next();
+                    out.push('{');
+                }
+                '}' if chars.peek() == Some(&'}') => {
+                    chars.next();
+                    out.push('}');
+                }
+                '{' => {
+                    for inner in chars.by_ref() {
+                        if inner == '}' {
+                            break;
+                        }
+                    }
+                    out.push('x');
+                }
+                _ => out.push(c),
+            }
+        }
+        out
+    }
+
+    /// Every string literal of Rust source `code`, escapes resolved — enough
+    /// of a lexer for this crate: comments, char literals versus lifetimes,
+    /// raw strings and the `\`-newline continuation the SQL is written with.
+    fn rust_string_literals(code: &str) -> Vec<String> {
+        let chars: Vec<char> = code.chars().collect();
+        let mut literals = Vec::new();
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
+            let next = chars.get(i + 1).copied();
+            let starts_token = i == 0 || !(chars[i - 1].is_alphanumeric() || chars[i - 1] == '_');
+            if c == '/' && next == Some('/') {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+            } else if c == '/' && next == Some('*') {
+                i += 2;
+                while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                    i += 1;
+                }
+                i += 2;
+            } else if c == '\'' {
+                // `'x'`, `'\n'`, `'\u{1F600}'` — or the lifetime `'a`.
+                if next == Some('\\') {
+                    i += 3;
+                    while i < chars.len() && chars[i] != '\'' {
+                        i += 1;
+                    }
+                    i += 1;
+                } else if chars.get(i + 2) == Some(&'\'') {
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+            } else if c == 'r' && starts_token && matches!(next, Some('"' | '#')) {
+                let mut j = i + 1;
+                while chars.get(j) == Some(&'#') {
+                    j += 1;
+                }
+                let hashes = j - i - 1;
+                if chars.get(j) != Some(&'"') {
+                    i += 1;
+                    continue;
+                }
+                let body_start = j + 1;
+                let mut k = body_start;
+                while k < chars.len() {
+                    if chars[k] == '"' && (1..=hashes).all(|h| chars.get(k + h) == Some(&'#')) {
+                        break;
+                    }
+                    k += 1;
+                }
+                literals.push(chars[body_start..k.min(chars.len())].iter().collect());
+                i = k + 1 + hashes;
+            } else if c == '"' {
+                let mut literal = String::new();
+                i += 1;
+                while i < chars.len() && chars[i] != '"' {
+                    if chars[i] == '\\' {
+                        let escaped = chars.get(i + 1).copied().unwrap_or('\\');
+                        i += 2;
+                        match escaped {
+                            '\n' => {
+                                while i < chars.len() && chars[i].is_whitespace() {
+                                    i += 1;
+                                }
+                            }
+                            'n' => literal.push('\n'),
+                            't' => literal.push('\t'),
+                            'r' => literal.push('\r'),
+                            '0' => literal.push('\0'),
+                            'u' => {
+                                // `\u{…}`: the code point is never SQL syntax.
+                                while i < chars.len() && chars[i] != '}' {
+                                    i += 1;
+                                }
+                                i += 1;
+                                literal.push('?');
+                            }
+                            other => literal.push(other),
+                        }
+                    } else {
+                        literal.push(chars[i]);
+                        i += 1;
+                    }
+                }
+                i += 1;
+                literals.push(literal);
+            } else {
+                i += 1;
+            }
+        }
+        literals
     }
 
     #[test]
@@ -1324,6 +1812,22 @@ mod tests {
         let error = guard_read_only("DROP TABLE very_important").expect_err("must refuse");
         let text = error.to_string();
         assert!(text.contains("I-IMMUT guard refused"), "{text}");
+        for (sql, reason) in [
+            ("SELECT 1; SELECT 2", "(more than one statement)"),
+            ("DELETE FROM t", "(not a read"),
+            ("SELECT * FROM t FOR SHARE", "(SHARE is refused)"),
+            (
+                "SELECT lower(x) FROM t",
+                "(LOWER( is outside the function allowlist)",
+            ),
+            (
+                "SELECT pg_catalog.set_config('a', 'b', false)",
+                "(PG_CATALOG.SET_CONFIG( is outside the function allowlist)",
+            ),
+        ] {
+            let text = guard_read_only(sql).expect_err(sql).to_string();
+            assert!(text.contains(reason), "{sql}: {text}");
+        }
         assert!(text.contains("DROP TABLE very_important"), "{text}");
     }
 }

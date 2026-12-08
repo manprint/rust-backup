@@ -314,6 +314,57 @@ mod tests {
         );
     }
 
+    /// Every shape `copy_out_sql` builds passes the read-only guard, with
+    /// column names that are SQL keywords and function names.
+    #[test]
+    fn every_copy_shape_passes_the_read_only_guard() {
+        let meta = |kind: &str, columns: &[&str], only: bool, condition: Option<&str>| ItemMeta {
+            kind: kind.into(),
+            database: "d".into(),
+            schema: "app".into(),
+            table: "t".into(),
+            columns: columns.iter().map(|c| c.to_string()).collect(),
+            only,
+            condition: condition.map(str::to_string),
+            expected_rows: None,
+        };
+        let columns = ["id", "delete", "md5", "set_config"];
+        let shapes = [
+            meta("table", &columns, false, None),
+            meta("table", &columns, true, None),
+            meta("table", &[], false, None),
+            meta("table", &[], true, None),
+            meta("extension_config", &[], false, Some("WHERE k >= 1000")),
+            meta("extension_config", &[], false, None),
+            // PostGIS registers `spatial_ref_sys` with a condition of this shape.
+            meta(
+                "extension_config",
+                &[],
+                false,
+                Some("WHERE NOT (srid BETWEEN 2000 AND 2217 OR srid BETWEEN 2219 AND 2220)"),
+            ),
+        ];
+        for meta in &shapes {
+            let sql = copy_out_sql(meta);
+            assert!(
+                crate::connect::guard_read_only(&sql).is_ok(),
+                "refused: {sql}"
+            );
+        }
+        // A registered condition is the extension's own SQL, evaluated by the
+        // backup role: one that calls a function outside the allowlist is
+        // refused, naming it, rather than run (documented in POSTGRES.md).
+        let calling = meta(
+            "extension_config",
+            &[],
+            false,
+            Some("WHERE lower(name) <> 'default'"),
+        );
+        let refused = crate::connect::guard_read_only(&copy_out_sql(&calling))
+            .expect_err("an unlisted function in a condition is refused");
+        assert!(refused.to_string().contains("LOWER"), "{refused}");
+    }
+
     #[tokio::test]
     async fn chunks_split_offsets_and_hash() {
         let big = vec![7u8; 2_500_000];

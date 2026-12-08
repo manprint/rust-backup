@@ -35,6 +35,7 @@ vince sul default compilato nel programma.
 | `RUST_BACKUP_INSECURE` | `--insecure` | disattivo |
 | `RUST_BACKUP_MAX_RATE` | `--max-rate` | illimitato |
 | `RUST_BACKUP_YES` | `--yes` | disattivo |
+| `RUST_BACKUP_CONFIRM_OVERWRITE` | `--confirm-overwrite` | nessuno |
 | `RUST_BACKUP_CONFIG` | `--config` | — |
 
 ## Server di coordinamento

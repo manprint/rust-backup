@@ -215,20 +215,7 @@ async fn table_stat(
     condition: Option<&str>,
 ) -> Result<TableStat> {
     let qual = quote_qualified(schema, table);
-    let scope = if only {
-        format!("ONLY {qual}")
-    } else {
-        qual.clone()
-    };
-    // An extension configuration table's condition (`WHERE …`, verbatim from
-    // `pg_extension.extcondition`); empty for an ordinary table.
-    let cond = condition.map(|c| format!(" {c}")).unwrap_or_default();
-
-    // No `ORDER BY` and no aggregate: the server streams one hash per row, the
-    // fold happens here, and neither side ever holds the table — so the source
-    // writes no temporary file on our behalf (I-NOTEMP). The row count comes
-    // out of the same scan instead of a second one.
-    let copy_sql = format!("COPY (SELECT md5(t::text) FROM {scope} t{cond}) TO STDOUT");
+    let copy_sql = checksum_sql(schema, table, only, condition);
     let stream = client
         .copy_out(&copy_sql)
         .await
@@ -248,6 +235,35 @@ async fn table_stat(
         rows,
         commitment,
     })
+}
+
+/// The statement behind [`table_stat`]: one `md5` per row, streamed.
+///
+/// No `ORDER BY` and no aggregate: the server streams one hash per row, the
+/// fold happens here, and neither side ever holds the table — so the source
+/// writes no temporary file on our behalf (I-NOTEMP). The row count comes out
+/// of the same scan instead of a second one.
+///
+/// The row is rendered as `ROW(t.*)::text`, never `t::text`. The two print the
+/// same text, but `t` is a value of the *table's own* row type, and its owner
+/// may `CREATE CAST (t AS text) WITH FUNCTION …` — a cast is found by type,
+/// not by name, so no search path keeps it out, and its function then ran as
+/// the backup role on every row of the fingerprint (reproduced: two rows
+/// written to the source by a role holding only `pg_read_all_data`). `ROW(…)`
+/// is an anonymous `record`, and a cast from `record` can only be created by a
+/// superuser.
+pub(crate) fn checksum_sql(
+    schema: &str,
+    table: &str,
+    only: bool,
+    condition: Option<&str>,
+) -> String {
+    let qual = quote_qualified(schema, table);
+    let scope = if only { format!("ONLY {qual}") } else { qual };
+    // An extension configuration table's condition (`WHERE …`, verbatim from
+    // `pg_extension.extcondition`); empty for an ordinary table.
+    let cond = condition.map(|c| format!(" {c}")).unwrap_or_default();
+    format!("COPY (SELECT md5(ROW(t.*)::text) FROM {scope} t{cond}) TO STDOUT")
 }
 
 #[cfg(test)]
@@ -417,5 +433,30 @@ mod tests {
         renamed.databases[0].schemas[0].tables[0].name = "renamed".to_string();
         normalize(&mut renamed);
         assert_ne!(h0, hash_catalog(&renamed), "schema change must change hash");
+    }
+
+    /// The fingerprint never casts the table's own row type: a cast from it is
+    /// the table owner's to define, and its function would run as the backup
+    /// role on every row.
+    #[test]
+    fn checksum_sql_renders_rows_through_an_anonymous_record() {
+        for (only, condition) in [
+            (false, None),
+            (true, None),
+            (false, Some("WHERE k >= 1000")),
+        ] {
+            let sql = checksum_sql("public", "t", only, condition);
+            assert!(sql.contains("md5(ROW(t.*)::text)"), "{sql}");
+            assert!(!sql.contains("t::text"), "{sql}");
+            assert!(crate::connect::guard_read_only(&sql).is_ok(), "{sql}");
+        }
+        assert_eq!(
+            checksum_sql("ext", "cfg", false, Some("WHERE k >= 1000")),
+            "COPY (SELECT md5(ROW(t.*)::text) FROM \"ext\".\"cfg\" t WHERE k >= 1000) TO STDOUT"
+        );
+        assert_eq!(
+            checksum_sql("public", "t", true, None),
+            "COPY (SELECT md5(ROW(t.*)::text) FROM ONLY \"public\".\"t\" t) TO STDOUT"
+        );
     }
 }

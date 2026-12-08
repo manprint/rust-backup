@@ -55,7 +55,7 @@ RUST_BACKUP_PASSWORD="$DEST_PG_PASSWORD" rust-backup postgres destination \
 | `--database <nome>` | `RUST_BACKUP_DATABASE` | nessuno | entrambi | sorgente: limita la copia a quel database (se assente: tutto il cluster). È anche il database di aggancio per l'introspezione globale; in mancanza si usa `postgres` |
 | `--sslmode <modo>` | `RUST_BACKUP_SSLMODE` | `prefer` | entrambi | `disable`, `allow`, `prefer`, `require`, `verify-ca`, `verify-full`. `prefer`/`allow` cifrano se il server lo consente ma **non** ne verificano l'identità; da `require` in su catena e hostname sono verificati |
 | `--admin[=bool]` | `RUST_BACKUP_ADMIN` | falso | destinazione | dichiara che la connessione è amministrativa: serve per creare ruoli, database e applicare le proprietà |
-| `--overwrite[=bool]` | `RUST_BACKUP_OVERWRITE` | falso | destinazione | autorizza il ripristino sopra database già esistenti. Senza, il preflight fallisce |
+| `--overwrite[=bool]` | `RUST_BACKUP_OVERWRITE` | falso | destinazione | autorizza il ripristino sopra database già esistenti. Senza, il preflight fallisce. Va confermato con `host:porta` (vedi `--overwrite` più sotto) |
 | `--hot-backup[=bool]` | `RUST_BACKUP_HOT_BACKUP` | falso | entrambi | backup **a caldo** di una sorgente che resta in linea: la sorgente legge ogni database da un solo snapshot e non viene sottoposta all'audit di immutabilità; la destinazione deve passarlo anch'essa per accettare il piano. Vedi [Backup a caldo](#backup-a-caldo---hot-backup) |
 | `--extension-version <source\|default>` | `RUST_BACKUP_EXTENSION_VERSION` | `source` | destinazione | quale versione installare per ogni estensione della sorgente. `source`: esattamente quella della sorgente, e il preflight rifiuta il piano se la destinazione non ce l'ha. `default`: la versione predefinita della destinazione, registrata come `deviation:` nella riga `RESTORE VERIFIED` |
 | `-P sslrootcert=<file.pem>` | — | nessuno | entrambi | CA privata per `require`/`verify-ca`/`verify-full` |
@@ -369,9 +369,40 @@ WARN source role app_owner can write to the source; a read-only role is recommen
 ```
 
 La sorgente resta comunque protetta dal lato del programma — il codice sorgente
-non compila una scrittura, ogni statement passa da una allowlist e la sessione
-è aperta con `default_transaction_read_only=on` — ma un ruolo a soli privilegi
-di lettura è la difesa che non dipende da questo programma.
+non compila una scrittura, ogni statement passa da una allowlist (di comandi e
+di funzioni chiamabili) e la sessione è aperta con
+`default_transaction_read_only=on` — ma un ruolo a soli privilegi di lettura è
+la difesa che non dipende da questo programma.
+
+**Codice piantato nel database sorgente.** Il proprietario di un database, senza
+alcun privilegio sul ruolo di backup, può far eseguire il proprio codice a
+quel ruolo: una funzione `public.md5(text)` più
+`ALTER DATABASE app SET search_path = public, pg_catalog`, un `CREATE CAST`
+dal tipo riga di una tabella a `text`, una policy RLS che chiama una sua
+funzione. Quel codice, eseguito dentro la sessione di backup, potrebbe
+riaprirla in scrittura (`set_config('default_transaction_read_only', 'off',
+false)`). La sessione sorgente quindi parte con `search_path=pg_catalog,pg_temp`
+e `row_security=off` nelle opzioni di avvio (che prevalgono su `ALTER DATABASE`
+e `ALTER ROLE … SET`) e calcola l'impronta delle righe su `ROW(t.*)::text`, che
+nessun cast utente può intercettare. Effetti visibili:
+
+- le definizioni (viste, default, tipi) compaiono con lo schema esplicito,
+  `public.clienti` invece di `clienti`; anche la destinazione rilegge così,
+  e un piano prodotto da un'altra release viene rifiutato al preflight
+  (`catalog_rendering`): **usare la stessa release sui due lati**;
+- una tabella con una policy RLS che si applica al ruolo di backup fa
+  **fallire** la corsa (`query would be affected by row-level security policy
+  for table "…"`) invece di valutare la policy e copiare in silenzio solo le
+  righe che lascia vedere. Per quelle tabelle serve un ruolo che la policy non
+  tocca: il proprietario, un superutente o un ruolo `BYPASSRLS`
+  (`pg_read_all_data` **non** basta).
+
+Difesa aggiuntiva a costo zero, che il proprietario di un database non può
+annullare:
+
+```sql
+ALTER ROLE backup_readonly SET search_path = pg_catalog;
+```
 
 **Destinazione — utente amministrativo.** Crea ruoli e database, applica
 proprietà e privilegi: in pratica `CREATEROLE` + `CREATEDB`, e superutente se si
@@ -395,6 +426,18 @@ Conseguenze da mettere in conto:
 Se il contenuto precedente deve sopravvivere a un tentativo fallito: fare prima
 uno snapshot proprio, oppure ripristinare su un nome di database nuovo e
 commutare dopo.
+
+L'overwrite va **confermato con il nome del server**, `host:porta` così come
+passati a `--host`/`--port` (per esempio `pg-dest.internal:5432`): al terminale,
+scrivendolo dopo aver controllato il riquadro di conferma, oppure in anticipo
+con `--confirm-overwrite pg-dest.internal:5432`. `--yes` da solo non basta: un
+overwrite non confermato viene rifiutato prima di toccare il cluster. Dettagli in
+[Conferma dell'overwrite](02-trasporto.md#conferma-delloverwrite---overwrite).
+
+```bash
+rust-backup postgres destination --to coord:7835 --channel pg --host pg-dest.internal \
+  --user postgres --admin --yes --overwrite --confirm-overwrite pg-dest.internal:5432
+```
 
 ## TLS verso PostgreSQL
 
@@ -484,6 +527,9 @@ Schema completo in [07 — Sessioni YAML](07-sessioni-yaml.md).
 | exit `3`, privilegi insufficienti | l'utente di destinazione non è amministrativo: aggiungere `--admin` e i diritti `CREATEROLE`/`CREATEDB` |
 | analisi rifiutata per una sequenza | manca `SELECT`/`USAGE` sulla sequenza indicata sul lato sorgente |
 | analisi rifiutata per oggetti non supportati | vedi la sezione dedicata: valutare `-P allow_unsupported_objects=true` sapendo cosa si perde |
+| `query would be affected by row-level security policy for table "…"` | la tabella ha una policy RLS che si applica al ruolo di backup, e la sorgente non la valuta mai (`row_security=off`): usare per quella tabella un ruolo che la policy non tocca — proprietario, superutente o `BYPASSRLS` |
+| `I-IMMUT guard refused a statement on the source (… is outside the function allowlist)` | quasi sempre la condizione che un'estensione ha registrato con `pg_extension_config_dump` chiama una funzione: la sorgente non la esegue. Segnalare il caso (nome dell'estensione e condizione) |
+| exit `3`, preflight `catalog_rendering` | sorgente e destinazione sono di release diverse e rendono le definizioni in modo diverso: aggiornare entrambi i lati alla stessa release |
 | analisi rifiutata per `default privileges (ALTER DEFAULT PRIVILEGES)` | regole sui privilegi degli oggetti *futuri*, quelli esistenti sono copiati: vedi [Caso frequente: `ALTER DEFAULT PRIVILEGES`](#caso-frequente-alter-default-privileges) |
 | exit `6` | la sorgente è cambiata durante l'esecuzione: fermare la scrittura sul cluster di origine e ripetere, oppure — se la sorgente deve restare in linea — usare [`--hot-backup`](#backup-a-caldo---hot-backup) su entrambi i lati |
 | exit `3`, `pass --hot-backup to the destination` | la sorgente ha fatto un backup a caldo: aggiungere `--hot-backup` anche alla destinazione |

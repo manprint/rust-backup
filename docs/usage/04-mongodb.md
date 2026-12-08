@@ -44,7 +44,7 @@ rust-backup mongodb destination \
 | `--password <pw>` | `RUST_BACKUP_PASSWORD` | nessuna | entrambi | password, usata solo senza `--uri`. Passarla come variabile d'ambiente |
 | `--database <nome>` | `RUST_BACKUP_DATABASE` | nessuno | entrambi | limita la copia a un solo database. Se assente: tutti i database non di sistema |
 | `--auth-db <nome>` | `RUST_BACKUP_AUTH_DB` | nessuno | entrambi | database di autenticazione (di norma `admin`). È anche il database su cui vengono eseguiti i comandi di cluster (`buildInfo`, `usersInfo`); in mancanza si usa il database di destinazione della copia, altrimenti `admin` |
-| `--overwrite[=bool]` | `RUST_BACKUP_OVERWRITE` | falso | destinazione | autorizza il ripristino su collection già esistenti, eliminandole prima |
+| `--overwrite[=bool]` | `RUST_BACKUP_OVERWRITE` | falso | destinazione | autorizza il ripristino su collection già esistenti, eliminandole prima. Va confermato con gli host (vedi `--overwrite` più sotto) |
 | `-P allow_skipped_namespaces=true` | — | falso | sorgente | accetta una copia parziale che omette i namespace non riproducibili (viste, collection time-series) |
 
 Valgono inoltre tutti i flag di trasporto di [02 — Trasporto](02-trasporto.md).
@@ -83,6 +83,16 @@ documento. Un'esecuzione fallita a metà quindi non lascia il contenuto
 precedente: il modulo rimuove anche ciò che aveva creato. Se i dati precedenti
 devono sopravvivere a un tentativo fallito, ripristinare su un nome nuovo e
 commutare dopo.
+
+L'overwrite va **confermato con gli host della destinazione**: `host:porta` da
+`--host`/`--port`, oppure gli host della `--uri` nella forma `host:porta`
+separati da virgola (`mongo-a:27017,mongo-b:27017`; la porta assente vale
+`27017`), oppure il nome SRV di una URI `mongodb+srv://`. Il riquadro di
+conferma mostra anche utente e database di autenticazione effettivamente usati
+(con una URI, quelli della URI); la password non fa parte del nome e non viene
+mai mostrata. Si conferma al
+terminale o in anticipo con `--confirm-overwrite`; `--yes` da solo non basta.
+Dettagli in [Conferma dell'overwrite](02-trasporto.md#conferma-delloverwrite---overwrite).
 
 ## Privilegi
 

@@ -18,6 +18,7 @@ use tokio_postgres::{Client, CopyInSink};
 
 use rb_core::channel::{ChunkEvent, ChunkSource};
 use rb_core::error::{BackupError, Phase, Result};
+use rb_core::module::OverwriteTarget;
 use rb_core::plan::{human_bytes, BackupPlan, Preflight};
 use rb_core::progress::Stage;
 
@@ -40,6 +41,30 @@ pub struct DestProbe {
     /// `(extension, version)` pairs the destination can install, from
     /// `pg_available_extension_versions`.
     pub available_extensions: Vec<(String, String)>,
+}
+
+/// What `--overwrite` puts at stake on this server, for the operator to confirm
+/// before anything is applied; `None` without `--overwrite`. Named by the
+/// server as configured, `host:port`, which is what tells a restore into the
+/// right cluster from one into production — or into the source.
+pub(crate) fn overwrite_target(params: &PostgresParams) -> Option<OverwriteTarget> {
+    if !params.overwrite {
+        return None;
+    }
+    let server = format!("{}:{}", params.host, params.port);
+    Some(OverwriteTarget {
+        confirm: server.clone(),
+        identity: vec![
+            ("server".into(), server),
+            ("user".into(), params.user.clone()),
+            ("sslmode".into(), params.sslmode.clone()),
+        ],
+        effect: "each database of the plan that already exists on this server is DROPPED \
+                 (its open sessions terminated first) and recreated from the source; \
+                 databases the plan does not name are left alone, and the roles it names are \
+                 created or, when they exist, given the source's settings"
+            .into(),
+    })
 }
 
 /// Preflight the plan against the destination (ADMIN connection).
@@ -66,6 +91,25 @@ pub fn assess(
     extension_version: ExtensionVersionPolicy,
 ) -> Preflight {
     let mut pf = Preflight::pass();
+
+    // Both peers render the catalog the same way, or the read-back can never
+    // match the plan — a failure that would otherwise surface only after the
+    // copy, with `--overwrite` after the drop.
+    let rendering_ok = payload.catalog_rendering == crate::model::CATALOG_RENDERING;
+    pf = pf.check(
+        "catalog_rendering",
+        rendering_ok,
+        if rendering_ok {
+            "the plan's definitions are rendered as this destination reads them back".to_string()
+        } else {
+            format!(
+                "the plan's definitions are rendered the way of another rust-backup release \
+                 (rendering {}, this destination verifies {}): run the same release on both peers",
+                payload.catalog_rendering,
+                crate::model::CATALOG_RENDERING
+            )
+        },
+    );
 
     let version_ok = probe.dest_major >= payload.server_major;
     pf = pf.check(
@@ -572,6 +616,7 @@ pub async fn verify_catalog(params: &PostgresParams, plan: &BackupPlan) -> Resul
             destination_major = observed.server_major;
             actual.server_version = expected.server_version.clone();
             actual.server_major = expected.server_major;
+            actual.catalog_rendering = observed.catalog_rendering;
             actual.roles = observed
                 .roles
                 .into_iter()
@@ -916,7 +961,32 @@ fn view_comparison_note(
 }
 
 /// The destination's own rendering of `definition`, via a temporary view.
+///
+/// Parsed and rendered under the search path every read-only session pins
+/// (`pg_catalog, pg_temp`) — the path the source rendered `definition` under
+/// and the read-back renders the restored view under. Under this admin
+/// session's own path, `pg_get_viewdef` left `public.t` unqualified while the
+/// read-back qualified it, and every view in `public` differed; and a name the
+/// restored database shadows (`public.md5` in front of `pg_catalog` in its
+/// search path) would bind here exactly as it bound in the restored view, so a
+/// view that now calls somebody else's function compared equal.
 async fn render_view_definition(client: &Client, definition: &str) -> Result<String> {
+    client
+        .batch_execute("SET search_path = pg_catalog, pg_temp")
+        .await
+        .map_err(|e| BackupError::phase_src(Phase::Verify, "pin the probe's search path", e))?;
+    let rendered = render_view_definition_pinned(client, definition).await;
+    // Back to the session's own path whatever the probe did.
+    let reset = client
+        .batch_execute("RESET search_path")
+        .await
+        .map_err(|e| BackupError::phase_src(Phase::Verify, "reset the probe's search path", e));
+    let rendered = rendered?;
+    reset?;
+    Ok(rendered)
+}
+
+async fn render_view_definition_pinned(client: &Client, definition: &str) -> Result<String> {
     const PROBE: &str = "__rb_viewdef_probe";
     let body = definition.trim_end();
     let body = body.strip_suffix(';').unwrap_or(body);
@@ -1556,6 +1626,25 @@ mod tests {
         }
     }
 
+    /// `--overwrite` names the server it puts at stake, by `host:port`, and
+    /// never prints the password; without `--overwrite` nothing is at stake.
+    #[test]
+    fn overwrite_target_names_the_server_and_hides_the_password() {
+        let mut params = params(Some("app"));
+        params.host = "db.example".into();
+        params.port = 6432;
+        params.password = Some("hunter2".into());
+        let target = overwrite_target(&params).expect("overwrite is set");
+        assert_eq!(target.confirm, "db.example:6432");
+        assert!(target.is_confirmed_by("  db.example:6432\n"));
+        assert!(!target.is_confirmed_by("db.example"));
+        assert!(!format!("{target:?}").contains("hunter2"));
+        assert!(target.effect.contains("DROPPED"), "{}", target.effect);
+
+        params.overwrite = false;
+        assert_eq!(overwrite_target(&params), None);
+    }
+
     /// A pre-16 grant restored on 16+ reads back with the options that keep
     /// its old meaning; a 16+ grant keeps exactly what the source had.
     #[test]
@@ -2035,6 +2124,28 @@ mod tests {
     /// `CREATE EXTENSION … VERSION '1.0'` on a destination that only ships 1.1
     /// is an error, and it happens after roles and databases already exist. The
     /// preflight decides it instead, and names what the destination does have.
+    #[test]
+    fn assess_refuses_a_plan_rendered_by_another_release() {
+        let mut payload = crate::model::test_fixture();
+        let dest = probe(16, true, true, true);
+        let rendering = |payload: &PgPlanPayload| {
+            assess(payload, &dest, false, 0, ExtensionVersionPolicy::Source)
+                .checks
+                .into_iter()
+                .find(|check| check.name == "catalog_rendering")
+                .expect("the rendering is checked")
+        };
+        assert!(rendering(&payload).passed);
+        payload.catalog_rendering = 0;
+        let refused = rendering(&payload);
+        assert!(!refused.passed);
+        assert!(
+            refused.detail.contains("same release on both peers"),
+            "{}",
+            refused.detail
+        );
+    }
+
     #[test]
     fn assess_refuses_missing_extension_version() {
         let payload = crate::model::test_fixture();

@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 
 use rb_core::channel::{ChunkSink, ChunkSource};
 use rb_core::error::{BackupError, Phase, Result};
-use rb_core::module::{BackupModule, Destination, Source, TargetParams};
+use rb_core::module::{BackupModule, Destination, OverwriteTarget, Source, TargetParams};
 use rb_core::plan::{BackupPlan, Preflight};
 use rb_core::verification::{RestoreEvidence, VerificationReport, VerificationSink};
 
@@ -181,6 +181,10 @@ struct MongoDbDestination {
 impl Destination for MongoDbDestination {
     async fn validate(&self, plan: &BackupPlan) -> Result<Preflight> {
         dest::validate(&self.params, plan).await
+    }
+
+    fn overwrite_target(&self) -> Option<OverwriteTarget> {
+        dest::overwrite_target(&self.params)
     }
 
     async fn stream_in(&self, plan: &BackupPlan, src: &mut dyn ChunkSource) -> Result<()> {

@@ -11,12 +11,12 @@ return non-zero on any failure.
 | `session_two_targets.sh` | T-SESSION-2 | 7 | parallel YAML pairs, progress, fail-fast |
 | `transport_netns_test.sh` | T-NET1 | 1 | direct path, setup fallback, active-loss fail-safe |
 | `postgres_introspect.sh` | T-PG-INTROSPECT | 2.2 | seed a pg, run the gated live introspection test |
-| `postgres_matrix.sh` | T-PG-MATRIX, T-PG-IMMUT, T-IMMUT-PG-LP | 2.8, 4.7 | pg 10..18 same/cross-major restore + catalog/data proof + abort immutability + a full run as a read-only role, proven from the server log |
+| `postgres_matrix.sh` | T-PG-MATRIX, T-PG-IMMUT, T-IMMUT-PG-LP, T-IMMUT-PG-HIJACK, T-IMMUT-PG-RLS | 2.8, 4.7 | pg 10..18 same/cross-major restore + catalog/data proof + abort immutability + a full run as a read-only role, proven from the server log + a database whose unprivileged owner planted `search_path`-shadowing functions, a row-type cast and an RLS policy: neither peer runs them (overwrite confirmed with `--confirm-overwrite`) |
 | `postgres_large_table.sh` | T-PG-RSS | 3.4 | one 2 GiB table end to end, peak RSS of both peers sampled and capped |
 | `postgres_hot_backup.sh` | T-PG-HOT | — | `--hot-backup` under concurrent writes: consistent snapshot restored and verified, no orphan children, no sequence behind its table; cold run still exit 6, no destination consent exit 3, unsupported module exit 2 |
 | `mongodb_matrix.sh` | T-MONGO-IMMUT, T-IMMUT-MONGO-LP | 3, 4.7 | mongo 4..8 same/cross-major restore + catalog/BSON proof + abort/overwrite + a full run as a `read`-only user, proven from the mongod command log |
 | `filesystem_netns_test.sh` | T-FS-OWN, T-FS-IMMUT | 4 | ownership (root vs non-root) + immutability |
-| `filesystem_matrix.sh` | T-FS-MATRIX, T-FS-SPECIAL, T-FS-ATIME | 5.3 | every `M-FS-*` row: a privileged pass and an unprivileged one over the whole fixture, the three refusals, the access-time guard and the xattr refusal. Root only |
+| `filesystem_matrix.sh` | T-FS-MATRIX, T-FS-SPECIAL, T-FS-ATIME | 5.3 | every `M-FS-*` row: a privileged pass and an unprivileged one over the whole fixture, the three refusals, the access-time guard (files and directories, atimes aged then compared by `lstat` alone), the `--overwrite` confirmation and the xattr refusal. Root only |
 | `filesystem_disk_full.sh` | T-FS-ENOSPC | F2.4 | real ext4 ENOSPC, abort propagation, cleanup + immutability |
 | `bandwidth_netem.sh` | T-BW | 6 | asymmetric bandwidth/RTT, backpressure proof |
 | `s3_minio_test.sh` | T-S3-IMMUT, T-IMMUT-S3-LP | 5, 4.7 | MinIO 1:1 + a full run under a read-only policy, proven from `mc admin trace` and by a refused write |

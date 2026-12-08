@@ -148,7 +148,12 @@ The source needs read access to listed databases/collections and catalog command
 such as `listCollections`; user visibility may require `usersInfo` privileges.
 The destination needs permission to create/drop collections and indexes. Use
 `--overwrite` (or `overwrite: true` in YAML) only when replacing existing
-collections is intended. The drop happens **before** the first document arrives,
+collections is intended; it is confirmed by naming the deployment's hosts —
+`host:port`, or the URI's hosts as `host:port` joined by commas, or the SRV
+name — typed at the prompt or given ahead with `--confirm-overwrite`. The
+prompt also shows the account and authentication database the connection
+uses (with a URI, the URI's own); the password is never part of the name nor
+shown. `--yes` never confirms it. The drop happens **before** the first document arrives,
 so a failed run does not leave the previous contents behind — restore into a
 fresh collection name and switch over if they must survive a failed attempt.
 

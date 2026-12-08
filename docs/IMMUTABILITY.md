@@ -42,18 +42,18 @@ documented as harmless.
 | DDL (`CREATE` / `ALTER` / `DROP` / `COMMENT`) | no (by guard) | same allowlist; all DDL lives in the destination module | `guard_rejects_each_denied_statement`, T-PG-IMMUT, IMMUT-READONLY-LOG |
 | A second statement smuggled into one string (`SELECT 1; DROP …`) | no (by guard) | the guard refuses any `;` left after literals, dollar-quoted bodies, quoted identifiers and comments are removed | `guard_rejects_multi_statement`, `guard_ignores_literals_and_comments` |
 | `CREATE TEMP TABLE` and other temp objects | no (by guard) | never issued, refused by the allowlist, and a read-only transaction refuses it at the server | `guard_rejects_each_denied_statement`, IMMUT-READONLY-LOG |
-| `nextval` / `setval` / `lastval` | no (by guard) | sequence values are read from `pg_sequence` and `pg_sequences`, never advanced; the three functions are on the guard's deny list | `guard_rejects_each_denied_statement`, T-PG-ORACLE (sequence rows compared) |
-| Advisory locks (`pg_advisory_lock`, …) | no (by guard) | never issued; nothing in the source path needs cross-session coordination | `guard_rejects_each_denied_statement`, IMMUT-READONLY-LOG |
-| Large-object writes (`lo_import`, `lo_create`, `lowrite`, …) | no (by guard) | never issued; on the guard's function deny list | `guard_rejects_each_denied_statement` |
-| Backend control (`pg_terminate_backend`, `pg_cancel_backend`, `pg_reload_conf`) | no (by guard) | never issued; on the guard's function deny list | `guard_rejects_each_denied_statement` |
-| `LISTEN` / `NOTIFY` / `UNLISTEN` | no (by guard) | never issued; on the deny list | `guard_rejects_each_denied_statement`, IMMUT-READONLY-LOG |
-| `SET` / `RESET` of a session GUC | no (by guard) | the session pins every GUC it needs in the startup options and never changes one afterwards | `guard_rejects_each_denied_statement`, `read_only_options_include_lock_and_statement_timeouts` |
+| A function with a side effect (`nextval`, `set_config`, `pg_notify`, `lo_creat` / `lo_from_bytea` / `lo_put`, `pg_advisory_lock*`, `pg_stat_reset`, `pg_create_logical_replication_slot`, `pg_logical_slot_get_changes`, `pg_terminate_backend`, `pg_reload_conf`, `dblink_exec`, …) | no (by guard) | **function allowlist**: every `name(` in a source statement must be one of the 28 functions the source actually calls (`count`, `md5`, `pg_get_viewdef`, `format_type`, …), unqualified or `pg_catalog.`-qualified; anything else is refused, including a function the guard has never heard of and a quoted or otherwise-qualified name. Parenthesized syntax (`IN (`, `EXISTS (`, `ROW(`, `CAST(`, `ARRAY(`, `::numeric(10,2)`, `AS t(a, b)`) is recognised separately. A read-only transaction does **not** stop most of these at the server: `set_config` (and then an `INSERT`), `pg_notify`, advisory locks and `pg_stat_reset` succeed in one, and `lo_creat` / `lo_from_bytea` wrote on PostgreSQL 13 and 15 — the guard is what stops them. Sequence values are read from `pg_sequence` / `pg_sequences`, never advanced | `guard_refuses_every_function_outside_the_allowlist`, `guard_accepts_allowed_calls_and_parenthesized_syntax`, `every_statement_the_source_sends_passes_the_guard` (census: every SQL literal of the source modules, ≥ 50 statements), `assembled_statements_pass_the_read_only_guard`, `every_copy_shape_passes_the_read_only_guard`, T-PG-ORACLE (sequence rows compared) |
+| Advisory locks, large objects, backend control, replication slots | no (by guard) | never issued; outside the function allowlist (see the row above) | `guard_refuses_every_function_outside_the_allowlist` |
+| `LISTEN` / `NOTIFY` / `UNLISTEN` / `DISCARD` / `SECURITY LABEL` / `IMPORT FOREIGN SCHEMA` / `LOCK … IN SHARE MODE` | no (by guard) | never issued; their keywords are on the statement deny list | `guard_rejects_each_denied_statement`, IMMUT-READONLY-LOG |
+| `SET` / `RESET` of a session GUC | no (by guard) | the session pins every GUC it needs in the startup options and never changes one afterwards; `SET` / `RESET` are on the deny list and `set_config` is outside the function allowlist | `guard_rejects_each_denied_statement`, `guard_refuses_every_function_outside_the_allowlist`, `read_only_options_include_lock_and_statement_timeouts` |
+| **Code planted in the source database**, run with the backup role's privileges: a `public.md5(text)` / `public.left(…)` / `public.count(…)` shadowing the built-in through `ALTER DATABASE … SET search_path = public, pg_catalog` (or `ALTER ROLE … SET`), a user-defined cast of a table's row type to `text`, an operator, a row-level-security policy whose expression calls a function | no (pinned) | a database owner can plant these with no privilege on the backup role, and each one runs as the backup role inside its read-only session — where `set_config('default_transaction_read_only', 'off', false)` reopens writing (reproduced on PostgreSQL 16 with a role holding only `pg_read_all_data`). The source session therefore starts with `search_path=pg_catalog,pg_temp` and `row_security=off` in its **startup options**, which outrank `ALTER DATABASE/ROLE … SET`, so every unqualified name resolves to `pg_catalog`; rows are rendered as `md5(ROW(t.*)::text)`, whose anonymous record type no user cast can target (only a superuser can create a cast from `record`); and a table whose row-level security would apply to the backup role **fails the run** (`query would be affected by row-level security policy`) instead of evaluating the owner's expression and silently copying a subset. Such a table needs a role that bypasses RLS (`BYPASSRLS`, the owner, or a superuser — `pg_read_all_data` does not) | `read_only_options_pin_search_path_and_row_security`, `checksum_sql_renders_rows_through_an_anonymous_record`, T-IMMUT-PG-HIJACK, T-IMMUT-PG-RLS (matrix) |
 | `ANALYZE` / `VACUUM` / `REINDEX` / `CLUSTER` | no (by guard) | never issued; on the deny list, because they write catalog statistics or rewrite storage | `guard_rejects_each_denied_statement` |
 | `pg_export_snapshot` | no (by guard) | the source never exports a snapshot. A cold run's statements are each their own implicit transaction; a hot backup holds one `REPEATABLE READ, READ ONLY` transaction per connection and shares it with nobody | `guard_rejects_each_denied_statement`, IMMUT-READONLY-LOG |
 | A source role that *could* write (superuser, `INSERT` grants) | accepted, warned | the role is probed once per run and a warning names it; the tool never refuses a role the operator chose | `role_probe_query_text_is_read_only`, T-IMMUT-PG-LP |
 | Spill to the source's `pgsql_tmp` | accepted, reduced | the fingerprint no longer sorts (order-independent commitment, § "Fingerprint contract"); the data stream still sorts by the C-collated row text, which the destination read-back depends on | NOTEMP (matrix, reporting), T-PG-FP2 |
 | Prepared transactions (`PREPARE TRANSACTION`) | no (by guard) | never issued; `PREPARE` is on the deny list | `guard_rejects_each_denied_statement`, IMMUT-READONLY-LOG |
-| Replication slots / `pg_switch_wal` / restore points | no (by guard) | the module is logical and never touches WAL; the functions are on the deny list | `guard_rejects_each_denied_statement`, IMMUT-READONLY-LOG |
+| Replication slots / `pg_switch_wal` / restore points | no (by guard) | the module is logical and never touches WAL; the functions are outside the allowlist | `guard_refuses_every_function_outside_the_allowlist`, IMMUT-READONLY-LOG |
+| Row locks (`FOR UPDATE` / `FOR SHARE` / `FOR KEY SHARE`) | no (by guard) | never issued; `UPDATE` and `SHARE` are on the deny list (the server would also refuse them in a read-only transaction) | `guard_rejects_each_denied_statement` |
 | `BEGIN READ WRITE` overriding the read-only default | no (by guard) | the allowlist refuses every transaction-control statement. The only one the source ever sends is the constant `BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY` of a hot backup, through `ReadOnlyClient::begin_read_only_snapshot` — a method that takes no SQL | `guard_rejects_each_denied_statement`, `read_only_client_has_no_write_methods`, `the_snapshot_begin_is_read_only_and_refused_by_the_guard`, runtime-model review item (j), `docs/modules/POSTGRES.md` |
 | Statistics counters (`pg_stat_*`) | accepted | reading moves them; the fingerprint normalizes planner estimates so autovacuum and `ANALYZE` cannot look like user mutation | `catalog_hash_ignores_estimate_drift_but_not_structure` |
 | `ACCESS SHARE` locks held while `COPY` runs | accepted | a plain read lock. It does not change data, but it does block a concurrent `ALTER TABLE` / `DROP` for the duration of the copy, and a `lock_timeout` of 30 s bounds the opposite direction. A hot backup holds every lock it took until the run ends, because its snapshot transaction does | T-PG-TIMEOUT, T-PG-HOT |
@@ -89,7 +89,7 @@ documented as harmless.
 
 | Vector | Reachable by our code? | Guard | Evidence |
 |--------|------------------------|-------|----------|
-| Access time (atime) | no, unless allowed | files are opened `O_RDONLY | O_NOATIME`; when the kernel refuses that (not the owner, no `CAP_FOWNER`) the run fails during the first fingerprint — before any transfer — unless `--allow-atime-updates` (`RUST_BACKUP_ALLOW_ATIME_UPDATES`, `allow_atime_updates` in YAML) accepts the change, which also logs `atime updates on the source accepted by --allow-atime-updates` once | `noatime_eperm_is_refused_without_flag`, `noatime_eperm_falls_back_with_flag`, `noatime_open_succeeds_for_owner`, T-FS-ATIME |
+| Access time (atime) | no, unless allowed (symlinks excepted) | files are opened `O_RDONLY | O_NOATIME` and directories are listed through a descriptor opened `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NOATIME` — listing is a read, and the walk lists every directory on each of the three source passes, which through a plain descriptor moved every directory's atime. When the kernel refuses `O_NOATIME` (not the owner, no `CAP_FOWNER`) the run fails during analysis or the first fingerprint — before any transfer — unless `--allow-atime-updates` (`RUST_BACKUP_ALLOW_ATIME_UPDATES`, `allow_atime_updates` in YAML) accepts the change, which also logs `atime updates on the source accepted by --allow-atime-updates` once. Two limits remain: `readlink(2)` touches a symlink's own atime and has no `O_NOATIME`, and NFS (and some FUSE filesystems) ignore the flag; a `noatime` mount is the remedy for both | `the_walk_leaves_directory_access_times_alone`, `a_foreign_directory_is_refused_unless_atime_updates_are_accepted`, `noatime_eperm_is_refused_without_flag`, `noatime_eperm_falls_back_with_flag`, `noatime_open_succeeds_for_owner`, T-FS-ATIME (`M-FS-32`, `M-FS-32/root-pass`: every file and directory atime aged three days back, then compared by `lstat` alone) |
 | Content, mode, ownership, mtime | no | the source opens read-only and never writes; the destination writes only under its own root | T-FS-IMMUT |
 | Change time (ctime) | no | nothing in the source path changes an inode | T-FS-IMMUT |
 | Extended attributes | no | read-only; xattrs are copied, never written on the source | T-FS-IMMUT |
@@ -183,6 +183,21 @@ GRANT SELECT ON ALL TABLES IN SCHEMA public TO rb_ro;
 GRANT SELECT ON ALL SEQUENCES IN SCHEMA public TO rb_ro;
 ```
 
+Optionally, pin the role's own `search_path` too. The session already pins it
+in its startup options, which no `ALTER DATABASE … SET` can override; this
+second pin is one a database owner cannot change at all (`permission denied
+to alter role`):
+
+```sql
+ALTER ROLE rb_ro SET search_path = pg_catalog;
+```
+
+Tables with a row-level-security policy that applies to `rb_ro` cannot be
+read by it: the session runs with `row_security=off`, so such a table fails
+the run rather than have the policy's expression — the table owner's code —
+evaluated by the backup role. Back them up with the owner, a superuser or a
+`BYPASSRLS` role; `pg_read_all_data` does not bypass RLS.
+
 The role needs no superuser attribute, no `CREATEDB` and no `CREATEROLE`. The
 run warns when the source role has any of them, or any write grant, because a
 guard you can verify beats a guard you trust: `warn_if_role_can_write`
@@ -274,10 +289,15 @@ invariant:
    (MongoDB) and `ReadOnlyS3` (S3).
 2. **Allowlists.** Where the backend takes a statement or a command name as
    data, the text is checked before it is sent: a statement head that is not
-   `SELECT` / `WITH` / `SHOW` / `TABLE` / `VALUES` / `COPY … TO STDOUT`, or a
-   command name outside the read list, is refused with a named error
+   `SELECT` / `WITH` / `SHOW` / `TABLE` / `VALUES` / `COPY … TO STDOUT`, a call
+   to a function outside the 28 the PostgreSQL source uses, or a command name
+   outside the read list, is refused with a named error that says why
    (`I-IMMUT guard refused …`). PostgreSQL's `guard_read_only` and MongoDB's
-   `guard_read_command` are both in place.
+   `guard_read_command` are both in place, and a census test feeds every SQL
+   statement of the PostgreSQL source modules through the guard. On
+   PostgreSQL the session also pins `search_path=pg_catalog,pg_temp` and
+   `row_security=off`, so no name in an allowed statement can resolve to code
+   the database's owner planted.
 3. **A lint in the gates.** `scripts/source_readonly_lint.sh` greps every
    source-side file — the wrappers included — for write calls, so a new call
    site is caught even if it type-checks. It runs inside `scripts/gates.sh`,
@@ -297,6 +317,31 @@ invariant:
 
 Test IDs: `T-PG-IMMUT`, `T-MONGO-IMMUT`, `T-S3-IMMUT`, `T-FS-IMMUT`,
 `T-FS-OWN`, `T-PG-FP2`, `T-PG-TIMEOUT`, `T-FS-ATIME`, `T-IMMUT-PG-LP`,
-`T-IMMUT-MONGO-LP`, `T-IMMUT-S3-LP`, `T-IMMUT-LINT`, `T-IMMUT-PANIC`. The
+`T-IMMUT-PG-HIJACK`, `T-IMMUT-PG-RLS`, `T-IMMUT-MONGO-LP`, `T-IMMUT-S3-LP`,
+`T-IMMUT-LINT`, `T-IMMUT-PANIC`.
+
+## A destination pointed at the source
+
+Nothing above can stop the one operator error that destroys a source outright:
+a **destination** whose parameters name the source host, bucket or directory,
+run with `--overwrite`. The destination drops the plan's PostgreSQL databases
+(terminating their sessions), drops MongoDB collections, deletes S3 objects
+under the prefix or empties a filesystem root — before the first payload byte.
+
+An overwrite is therefore confirmed by name, never by `--yes`. After preflight
+the destination shows what it is about to overwrite — module, server, bucket
+or root, account, and what overwriting does on that backend (from the module's
+`Destination::overwrite_target`, never carrying a credential) — next to the
+source the plan comes from and what preflight found there, and the operator
+types the destination's own name back (`host:port`, the bucket, the root).
+Unattended runs give that name ahead with `--confirm-overwrite`
+(`RUST_BACKUP_CONFIRM_OVERWRITE`, `confirm_overwrite:` in YAML); a name that
+does not match, or no name and no terminal, stops the run before the transport
+opens. A caller of the session library that cannot show the operator the
+target (`run_destination`, `run_destination_with_accept`) has every overwrite
+refused. Tests: `an_overwrite_is_refused_by_a_policy_that_cannot_show_it`,
+`a_reviewed_overwrite_is_shown_the_target_and_the_preflight`,
+`an_overwrite_is_confirmed_by_name_or_refused_before_connecting`,
+`the_overwrite_prompt_wants_the_destination_typed_back`, `M-FS-OVERWRITE`. The
 matrix documents `docs/testing/POSTGRES_MATRIX.md` and
 `docs/testing/FILESYSTEM_MATRIX.md` carry the per-row detail.

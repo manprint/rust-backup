@@ -80,6 +80,7 @@ pub async fn introspect_cluster(pool: &SourcePool) -> Result<PgPlanPayload> {
         memberships,
         tablespaces,
         databases,
+        catalog_rendering: crate::model::CATALOG_RENDERING,
     })
 }
 
@@ -1422,12 +1423,19 @@ fn expected_rows_delta() -> i64 {
 /// The `count(*)` statement for one item's scope. `only` is the inheritance
 /// parent rule the item's `COPY` uses; `condition` is an extension
 /// configuration table's registered `WHERE …`.
+///
+/// `pg_catalog.count`, qualified: the destination counts its materialized views
+/// with this statement on an admin session in the *restored* database, whose
+/// search path is the source's (`ALTER DATABASE … SET search_path`), and an
+/// aggregate `public.count(*)` brought along by the source would otherwise run
+/// there with the destination admin's privileges. The source's own session
+/// resolves either spelling in `pg_catalog` (its search path is pinned).
 pub(crate) fn count_sql(schema: &str, table: &str, only: bool, condition: Option<&str>) -> String {
     let qual = quote_qualified(schema, table);
     let scope = if only { format!("ONLY {qual}") } else { qual };
     match condition {
-        Some(condition) => format!("SELECT count(*)::int8 FROM {scope} {condition}"),
-        None => format!("SELECT count(*)::int8 FROM {scope}"),
+        Some(condition) => format!("SELECT pg_catalog.count(*)::int8 FROM {scope} {condition}"),
+        None => format!("SELECT pg_catalog.count(*)::int8 FROM {scope}"),
     }
 }
 
@@ -1861,20 +1869,48 @@ mod tests {
     fn count_sql_uses_only_and_condition() {
         assert_eq!(
             count_sql("app", "accounts", false, None),
-            "SELECT count(*)::int8 FROM \"app\".\"accounts\""
+            "SELECT pg_catalog.count(*)::int8 FROM \"app\".\"accounts\""
         );
         assert_eq!(
             count_sql("app", "log", true, None),
-            "SELECT count(*)::int8 FROM ONLY \"app\".\"log\""
+            "SELECT pg_catalog.count(*)::int8 FROM ONLY \"app\".\"log\""
         );
         assert_eq!(
             count_sql("public", "rbtest_cfg", false, Some("WHERE k >= 1000")),
-            "SELECT count(*)::int8 FROM \"public\".\"rbtest_cfg\" WHERE k >= 1000"
+            "SELECT pg_catalog.count(*)::int8 FROM \"public\".\"rbtest_cfg\" WHERE k >= 1000"
         );
         assert_eq!(
             count_sql("public", "spatial_ref_sys", false, None),
-            "SELECT count(*)::int8 FROM \"public\".\"spatial_ref_sys\""
+            "SELECT pg_catalog.count(*)::int8 FROM \"public\".\"spatial_ref_sys\""
         );
+    }
+
+    /// The statements assembled at run time pass the read-only guard in the
+    /// exact shape they are sent: every probe of every supported major, with
+    /// the `ORDER BY` the caller appends, and every `count(*)` scope.
+    #[test]
+    fn assembled_statements_pass_the_read_only_guard() {
+        for major in crate::connect::MIN_PG_MAJOR..=19 {
+            for (what, sql) in unsupported_probes(major) {
+                let sent = format!("{sql} ORDER BY 1");
+                assert!(
+                    crate::connect::guard_read_only(&sent).is_ok(),
+                    "probe {what:?} (major {major}) refused: {sent}"
+                );
+            }
+            let memberships = membership_options_projection(major);
+            let sql =
+                format!("SELECT g.rolname::text, {memberships} FROM pg_catalog.pg_auth_members am");
+            assert!(crate::connect::guard_read_only(&sql).is_ok(), "{sql}");
+        }
+        for (only, condition) in [
+            (false, None),
+            (true, None),
+            (false, Some("WHERE k >= 1000")),
+        ] {
+            let sql = count_sql("public", "t", only, condition);
+            assert!(crate::connect::guard_read_only(&sql).is_ok(), "{sql}");
+        }
     }
 
     /// An extension configuration table is a data item of its own: the relation

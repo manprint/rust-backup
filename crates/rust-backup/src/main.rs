@@ -17,14 +17,14 @@
 
 mod board;
 
+use std::io::IsTerminal;
 use std::sync::Arc;
 use tracing::Instrument;
 
 use anyhow::{anyhow, Context};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use rb_core::config::{Role, ServerConfig, SessionConfig, TargetSpec, TransportConfig};
-use rb_core::module::{ModuleRegistry, TargetParams};
-use rb_core::plan::BackupPlan;
+use rb_core::module::{ModuleRegistry, OverwriteTarget, TargetParams};
 use rb_core::progress::Progress;
 use rb_core::session;
 
@@ -300,12 +300,35 @@ struct TargetArgs {
     /// Aggregate payload limit in bytes/second (0/unset means unlimited).
     #[arg(long, env = "RUST_BACKUP_MAX_RATE")]
     max_rate: Option<u64>,
-    /// Auto-accept the plan (destination only).
+    /// Auto-accept the plan (destination only). Never confirms an overwrite.
     #[arg(long = "yes", env = "RUST_BACKUP_YES", value_parser = boolish())]
     yes: bool,
+    /// Destination with --overwrite: confirm the overwrite without a prompt by naming the destination it replaces, exactly as the confirmation shows it (host:port, bucket, root).
+    #[arg(long = "confirm-overwrite", env = "RUST_BACKUP_CONFIRM_OVERWRITE")]
+    confirm_overwrite: Option<String>,
 
     #[command(flatten)]
     module: ModuleParamArgs,
+}
+
+/// How the destination's operator decides on a plan.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Acceptance {
+    /// `--yes`: approve the plan without asking. It never approves an
+    /// overwrite, which is confirmed by name.
+    auto_accept: bool,
+    /// `--confirm-overwrite`: the destination an overwrite was confirmed for
+    /// ahead of time.
+    confirm_overwrite: Option<String>,
+}
+
+impl Acceptance {
+    fn of(target: &TargetSpec) -> Self {
+        Acceptance {
+            auto_accept: target.auto_accept,
+            confirm_overwrite: target.confirm_overwrite.clone(),
+        }
+    }
 }
 
 #[derive(Args)]
@@ -407,7 +430,7 @@ fn resolve_target(
     a: &TargetArgs,
     module: &str,
     role: Role,
-) -> anyhow::Result<(TransportConfig, TargetParams, bool)> {
+) -> anyhow::Result<(TransportConfig, TargetParams, Acceptance)> {
     let underlay = a.module.underlay(module, role)?;
     let mut transport = underlay
         .as_ref()
@@ -462,8 +485,14 @@ fn resolve_target(
     }
 
     let params = merge_params(underlay.as_ref().map(|t| &t.params), a.module.overlay()?);
-    let auto_accept = a.yes || underlay.as_ref().is_some_and(|t| t.auto_accept);
-    Ok((transport, params, auto_accept))
+    let acceptance = Acceptance {
+        auto_accept: a.yes || underlay.as_ref().is_some_and(|t| t.auto_accept),
+        confirm_overwrite: a
+            .confirm_overwrite
+            .clone()
+            .or_else(|| underlay.as_ref().and_then(|t| t.confirm_overwrite.clone())),
+    };
+    Ok((transport, params, acceptance))
 }
 
 /// Type a `-P key=value` escape.
@@ -712,13 +741,13 @@ async fn run_target(reg: &ModuleRegistry, module: &str, a: &TargetArgs) -> anyho
         .get(module)
         .ok_or_else(|| anyhow!("unknown module '{module}'"))?;
     let role: Role = a.role.into();
-    let (transport, params, auto_accept) = resolve_target(a, module, role)?;
+    let (transport, params, acceptance) = resolve_target(a, module, role)?;
     execute(
         &m,
         role,
         &transport,
         &params,
-        auto_accept,
+        &acceptance,
         Progress::default(),
     )
     .await
@@ -796,7 +825,7 @@ async fn run_session_sequential(reg: &ModuleRegistry, cfg: &SessionConfig) -> an
             t.role,
             &t.transport,
             &params,
-            t.auto_accept,
+            &Acceptance::of(t),
             Progress::default(),
         )
         .await
@@ -830,7 +859,7 @@ async fn run_session_parallel(reg: &ModuleRegistry, cfg: &SessionConfig) -> anyh
                     target.role,
                     &target.transport,
                     &params,
-                    target.auto_accept,
+                    &Acceptance::of(&target),
                     board.progress(i),
                 )
                 .await
@@ -1071,7 +1100,7 @@ async fn execute(
     role: Role,
     transport: &TransportConfig,
     params: &TargetParams,
-    auto_accept: bool,
+    acceptance: &Acceptance,
     progress: Progress,
 ) -> anyhow::Result<()> {
     refuse_unsupported_hot_backup(module, params)?;
@@ -1107,6 +1136,16 @@ async fn execute(
                     .open_destination(params)
                     .await
                     .map_err(anyhow::Error::new)?;
+                // Decided before the transport opens: an overwrite nobody can
+                // confirm, or one confirmed for another destination, stops
+                // here — before the source is waited for, and long before
+                // anything is touched.
+                let confirmation = overwrite_confirmation(
+                    dst.overwrite_target().as_ref(),
+                    acceptance.confirm_overwrite.as_deref(),
+                    std::io::stdin().is_terminal(),
+                )
+                .map_err(anyhow::Error::new)?;
                 let ch = rb_transport::connect_destination(transport)
                     .await
                     .map_err(|e| {
@@ -1116,20 +1155,44 @@ async fn execute(
                             e,
                         ))
                     })?;
-                let mut accept = move |plan: &BackupPlan| -> std::pin::Pin<
+                let auto_accept = acceptance.auto_accept;
+                let module_name = module.name();
+                let mut review = move |review: &session::PlanReview<'_>| -> std::pin::Pin<
                     Box<dyn std::future::Future<Output = bool> + Send>,
                 > {
+                    if let Some(target) = review.overwrite {
+                        let banner =
+                            target.render_confirmation(module_name, review.plan, review.preflight);
+                        if confirmation == OverwriteConfirmation::Given {
+                            tracing::warn!(
+                                "\n{banner}\noverwrite of {} confirmed ahead of time by \
+                                 --confirm-overwrite",
+                                target.confirm
+                            );
+                        } else {
+                            // The formal confirmation replaces the plan prompt:
+                            // the plan summary is part of what it shows.
+                            let target = target.clone();
+                            return Box::pin(async move {
+                                tokio::task::spawn_blocking(move || {
+                                    prompt_overwrite(&banner, &target)
+                                })
+                                .await
+                                .unwrap_or(false)
+                            });
+                        }
+                    }
                     if auto_accept {
                         return Box::pin(async { true });
                     }
-                    let rendered = plan.render_summary();
+                    let rendered = review.plan.render_summary();
                     Box::pin(async move {
                         tokio::task::spawn_blocking(move || prompt_yes_rendered(&rendered))
                             .await
                             .unwrap_or(false)
                     })
                 };
-                session::run_destination_with_accept(&*dst, &ch, &progress, &mut accept)
+                session::run_destination_reviewed(&*dst, &ch, &progress, &mut review)
                     .await
                     .map_err(anyhow::Error::new)?;
             }
@@ -1149,6 +1212,74 @@ async fn execute(
     result
 }
 
+/// How an overwrite is confirmed in this run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OverwriteConfirmation {
+    /// The destination overwrites nothing: there is nothing to confirm.
+    NotNeeded,
+    /// `--confirm-overwrite` named this very destination.
+    Given,
+    /// The operator types the destination's name at the terminal, once the
+    /// plan has arrived and the preflight has said what is there.
+    Prompt,
+}
+
+/// Decide, before the transport opens, how the overwrite `target` gets
+/// confirmed — and refuse the run when it cannot be: confirmed for another
+/// destination, or with nobody at a terminal to type it. `--yes` plays no part.
+fn overwrite_confirmation(
+    target: Option<&OverwriteTarget>,
+    given: Option<&str>,
+    interactive: bool,
+) -> Result<OverwriteConfirmation, rb_core::BackupError> {
+    let Some(target) = target else {
+        return Ok(OverwriteConfirmation::NotNeeded);
+    };
+    if target.confirm.is_empty() {
+        return Err(rb_core::BackupError::Config(
+            "--overwrite: the destination parameters name no destination that could be \
+             confirmed; check them (nothing was touched)"
+                .into(),
+        ));
+    }
+    match given {
+        Some(given) if target.is_confirmed_by(given) => Ok(OverwriteConfirmation::Given),
+        Some(given) => Err(rb_core::BackupError::Config(format!(
+            "--confirm-overwrite names {:?}, but this run would overwrite {:?}: check the \
+             destination parameters (nothing was touched)",
+            given.trim(),
+            target.confirm
+        ))),
+        None if interactive => Ok(OverwriteConfirmation::Prompt),
+        None => Err(rb_core::BackupError::Config(format!(
+            "--overwrite without a terminal to confirm it: check that {:?} is the destination \
+             you mean to overwrite, then pass --confirm-overwrite={:?} \
+             (RUST_BACKUP_CONFIRM_OVERWRITE, or confirm_overwrite in the session file); \
+             --yes does not confirm an overwrite (nothing was touched)",
+            target.confirm, target.confirm
+        ))),
+    }
+}
+
+/// The formal overwrite confirmation: the destination, the source and what the
+/// preflight found there, then the destination's name typed back. Anything
+/// else — `yes` included — aborts.
+fn prompt_overwrite(banner: &str, target: &OverwriteTarget) -> bool {
+    use std::io::Write;
+    prompt_one_at_a_time(
+        || {
+            print!(
+                "\n{banner}\nType the destination to overwrite it — {} — or anything else to \
+                 abort: ",
+                target.confirm
+            );
+            let _ = std::io::stdout().flush();
+        },
+        read_stdin_line,
+        |answer| target.is_confirmed_by(answer),
+    )
+}
+
 /// Interactive async-accept: show the plan and read `yes`/`no` from stdin.
 fn prompt_yes_rendered(rendered: &str) -> bool {
     use std::io::Write;
@@ -1157,23 +1288,34 @@ fn prompt_yes_rendered(rendered: &str) -> bool {
             print!("\n{rendered}\nProceed with restore? [yes/no] ");
             let _ = std::io::stdout().flush();
         },
-        || {
-            let mut line = String::new();
-            std::io::stdin().read_line(&mut line).ok().map(|_| line)
-        },
+        read_stdin_line,
+        is_yes,
     )
+}
+
+fn read_stdin_line() -> Option<String> {
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).ok().map(|_| line)
+}
+
+fn is_yes(answer: &str) -> bool {
+    matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
 /// Ask one question and read its answer with every other prompt of this
 /// process held off: parallel targets of one `run` share a single stdin, and an
 /// answer typed under two interleaved questions would approve the wrong plan.
-fn prompt_one_at_a_time(ask: impl FnOnce(), read: impl FnOnce() -> Option<String>) -> bool {
+fn prompt_one_at_a_time(
+    ask: impl FnOnce(),
+    read: impl FnOnce() -> Option<String>,
+    accepts: impl FnOnce(&str) -> bool,
+) -> bool {
     static PROMPT: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _turn = PROMPT
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     ask();
-    read().is_some_and(|line| matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes"))
+    read().is_some_and(|line| accepts(&line))
 }
 
 /// The crates whose events reach the log by default: every crate of this
@@ -1369,6 +1511,7 @@ targets:
     transport: { to: yaml-coord:7835, channel: yaml-ch }
     params: { host: yaml-db-b, admin: true }
     auto_accept: true
+    confirm_overwrite: "yaml-db-b:5432"
 "#;
 
     fn parse(args: &[&str]) -> Cli {
@@ -1426,6 +1569,7 @@ targets:
                             log.lock().unwrap().push(format!("read {name}"));
                             Some(answer.to_string())
                         },
+                        is_yes,
                     );
                     (name, accepted)
                 })
@@ -1442,7 +1586,7 @@ targets:
                 "a second question was printed before the first was answered: {log:?}"
             );
         }
-        assert!(!prompt_one_at_a_time(|| {}, || None));
+        assert!(!prompt_one_at_a_time(|| {}, || None, is_yes));
     }
 
     #[tokio::test]
@@ -1543,7 +1687,7 @@ targets:
         let Cmd::Postgres(a) = cli.cmd else {
             panic!("expected postgres subcommand")
         };
-        let (transport, params, auto_accept) =
+        let (transport, params, acceptance) =
             resolve_target(&a, "postgres", Role::Source).expect("resolve");
         // From YAML (not set on the CLI):
         assert_eq!(transport.to, "yaml-coord:7835");
@@ -1553,7 +1697,8 @@ targets:
         // Overridden on the CLI:
         assert_eq!(transport.channel, "cli-ch");
         assert_eq!(params.0["host"], "cli-db");
-        assert!(!auto_accept);
+        assert!(!acceptance.auto_accept);
+        assert_eq!(acceptance.confirm_overwrite, None);
         std::fs::remove_file(yaml).ok();
     }
 
@@ -1572,12 +1717,20 @@ targets:
         let Cmd::Postgres(a) = cli.cmd else {
             panic!("expected postgres subcommand")
         };
-        let (transport, params, auto_accept) =
+        let (transport, params, acceptance) =
             resolve_target(&a, "postgres", Role::Destination).expect("resolve");
         assert_eq!(transport.channel, "yaml-ch");
         assert_eq!(params.0["host"], "yaml-db-b");
         assert_eq!(params.0["admin"], true);
-        assert!(auto_accept, "auto_accept comes from the YAML target");
+        assert!(
+            acceptance.auto_accept,
+            "auto_accept comes from the YAML target"
+        );
+        assert_eq!(
+            acceptance.confirm_overwrite.as_deref(),
+            Some("yaml-db-b:5432"),
+            "confirm_overwrite comes from the YAML target"
+        );
         std::fs::remove_file(yaml).ok();
     }
 
@@ -1778,15 +1931,99 @@ targets:
             "--admin",
             "--yes",
             "--overwrite",
+            "--confirm-overwrite",
+            "db:5432",
         ]);
         let Cmd::Postgres(a) = cli.cmd else {
             panic!("expected postgres subcommand")
         };
-        let (_, params, auto_accept) =
+        let (_, params, acceptance) =
             resolve_target(&a, "postgres", Role::Destination).expect("resolve");
         assert_eq!(params.0["overwrite"], true);
         assert_eq!(params.0["admin"], true);
-        assert!(auto_accept);
+        assert!(acceptance.auto_accept);
+        assert_eq!(acceptance.confirm_overwrite.as_deref(), Some("db:5432"));
+        assert!(
+            params.0.get("confirm_overwrite").is_none(),
+            "the confirmation is the operator's, never a module parameter"
+        );
+    }
+
+    fn overwrite_target(confirm: &str) -> OverwriteTarget {
+        OverwriteTarget {
+            confirm: confirm.into(),
+            identity: vec![("server".into(), confirm.into())],
+            effect: "replaced".into(),
+        }
+    }
+
+    /// The overwrite is decided before the transport opens: confirmed ahead of
+    /// time for this very destination, prompted for at a terminal, or refused
+    /// with an error that names the destination and touches nothing. `--yes`
+    /// has no say in it.
+    #[test]
+    fn an_overwrite_is_confirmed_by_name_or_refused_before_connecting() {
+        use OverwriteConfirmation::{Given, NotNeeded, Prompt};
+        let target = overwrite_target("db.example:5432");
+        let decide = |given: Option<&str>, interactive| {
+            overwrite_confirmation(Some(&target), given, interactive)
+        };
+
+        assert_eq!(
+            overwrite_confirmation(None, None, false).unwrap(),
+            NotNeeded
+        );
+        assert_eq!(
+            overwrite_confirmation(None, Some("anything"), false).unwrap(),
+            NotNeeded,
+            "a confirmation with nothing to overwrite is moot, not an error"
+        );
+        assert_eq!(decide(Some("db.example:5432"), false).unwrap(), Given);
+        assert_eq!(decide(Some(" db.example:5432\n"), false).unwrap(), Given);
+        assert_eq!(decide(None, true).unwrap(), Prompt);
+
+        for wrong in ["db.example", "DB.EXAMPLE:5432", "yes", ""] {
+            let error = decide(Some(wrong), true).expect_err("a wrong name never confirms");
+            assert!(matches!(error, rb_core::BackupError::Config(_)), "{error}");
+            assert!(error.to_string().contains("db.example:5432"), "{error}");
+            assert!(error.to_string().contains("nothing was touched"), "{error}");
+        }
+
+        let unattended = decide(None, false).expect_err("nobody can type it");
+        let message = unattended.to_string();
+        assert!(
+            message.contains("--confirm-overwrite=\"db.example:5432\""),
+            "{message}"
+        );
+        assert!(message.contains("--yes does not confirm"), "{message}");
+
+        let nameless = overwrite_target("");
+        let error = overwrite_confirmation(Some(&nameless), Some(""), true)
+            .expect_err("an empty name confirms nothing");
+        assert!(error.to_string().contains("name no destination"), "{error}");
+    }
+
+    /// The typed confirmation accepts the destination's name and nothing else:
+    /// not `yes`, not a prefix, not a different case.
+    #[test]
+    fn the_overwrite_prompt_wants_the_destination_typed_back() {
+        let target = overwrite_target("backups");
+        let answer = |line: &'static str| {
+            prompt_one_at_a_time(|| {}, || Some(line.into()), |a| target.is_confirmed_by(a))
+        };
+        assert!(answer("backups\n"));
+        assert!(answer("  backups  \n"));
+        for refused in ["yes\n", "y\n", "backup\n", "Backups\n", "\n"] {
+            assert!(
+                !answer(refused),
+                "{refused:?} must not confirm the overwrite"
+            );
+        }
+        assert!(!prompt_one_at_a_time(
+            || {},
+            || None,
+            |a| target.is_confirmed_by(a)
+        ));
     }
 
     /// `--hot-backup` reaches the module as `hot_backup` on either side, and is

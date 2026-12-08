@@ -185,9 +185,10 @@ fs_case() { # label victim when
   local slog="$work/$label-source.log" dlog="$work/$label-destination.log"
   mkdir -p "$src" "$dst"
   rb_seed_filesystem_fixture "$src" "$FS_PAYLOAD_BYTES"
-  local before before_atime
+  local before before_atime atime_paths="$work/$label.atime-paths"
   before=$(rb_tree_digest "$src")
-  before_atime=$(rb_atime_manifest "$src")
+  rb_atime_prepare "$src" "$atime_paths"
+  before_atime=$(rb_atime_manifest "$atime_paths")
   start_server "$work/$label-server.log" || { fail "$label server did not start"; return; }
   local port=$RB_SERVER_PORT server_pid=$RB_SERVER_PID
 
@@ -223,9 +224,12 @@ fs_case() { # label victim when
   kill -9 "$server_pid" >/dev/null 2>&1
   reap "$server_pid"
 
+  # The atimes first: the digest reads every file and lists every directory.
+  local after_atime
+  after_atime=$(rb_atime_manifest "$atime_paths")
   assert_source_unchanged "$label" "$before" "$(rb_tree_digest "$src")"
-  if [[ "$before_atime" != "$(rb_atime_manifest "$src")" ]]; then
-    fail "$label [A] source atimes changed"
+  if [[ "$before_atime" != "$after_atime" ]]; then
+    fail "$label [A] source atimes changed (files or directories)"
   fi
 
   # B. The surviving peer must have removed its active partial file; a SIGKILLed
@@ -452,6 +456,7 @@ SQL
       RUST_LOG=info RUST_BACKUP_PASSWORD="$PG_PASSWORD" \
         "$RB_E2E_BIN" postgres destination --to "127.0.0.1:$port" --channel "$label" \
         --no-udp --insecure --yes --admin --overwrite --host 127.0.0.1 --port "$pg_dst_port" \
+        --confirm-overwrite "127.0.0.1:$pg_dst_port" \
         --user postgres --sslmode disable >"$dlog" 2>&1 &
       local destination_pid=$!; PIDS+=("$destination_pid")
 
@@ -523,6 +528,7 @@ SQL
       RUST_LOG=info RUST_BACKUP_PASSWORD="$PG_PASSWORD" \
         "$RB_E2E_BIN" postgres destination --to "127.0.0.1:$port" --channel "$label" \
         --no-udp --insecure --yes --admin --overwrite --host 127.0.0.1 --port "$pg_dst_port" \
+        --confirm-overwrite "127.0.0.1:$pg_dst_port" \
         --user postgres --sslmode disable >"$dlog" 2>&1 &
       local destination_pid=$!; PIDS+=("$destination_pid")
 
@@ -567,6 +573,7 @@ SQL
       RUST_LOG=info RUST_BACKUP_PASSWORD="$PG_PASSWORD" \
         "$RB_E2E_BIN" postgres destination --to "127.0.0.1:$port" --channel "$label" \
         --no-udp --insecure --yes --admin --overwrite --host 127.0.0.1 --port "$pg_dst_port" \
+        --confirm-overwrite "127.0.0.1:$pg_dst_port" \
         --user postgres --sslmode disable >"$dlog" 2>&1 &
       local destination_pid=$!; PIDS+=("$destination_pid")
       if ! wait_for_progress "$dlog"; then
@@ -619,6 +626,7 @@ SQL
       RUST_LOG=info RUST_BACKUP_PASSWORD="$PG_PASSWORD" \
         "$RB_E2E_BIN" postgres destination --to "127.0.0.1:$port" --channel "$label" \
         --no-udp --insecure --yes --admin --overwrite --host 127.0.0.1 --port "$pg_dst_port" \
+        --confirm-overwrite "127.0.0.1:$pg_dst_port" \
         --user postgres --sslmode disable >"$dlog" 2>&1 &
       local destination_pid=$!; PIDS+=("$destination_pid")
       if ! wait_for_progress "$dlog"; then
@@ -792,6 +800,7 @@ SQL
       RUST_LOG=info RUST_BACKUP_PASSWORD="$PG_PASSWORD" \
         "$RB_E2E_BIN" postgres destination --to "127.0.0.1:$port" --channel "$label-retry" \
         --no-udp --insecure --yes --admin --overwrite --host 127.0.0.1 --port "$pg_dst_port" \
+        --confirm-overwrite "127.0.0.1:$pg_dst_port" \
         --user postgres --sslmode disable >"$dlog" 2>&1 &
       local destination_pid=$!; PIDS+=("$destination_pid")
       local retry_src_rc retry_dst_rc
@@ -862,6 +871,7 @@ SQL
       sleep .5
       RUST_LOG=info "$RB_E2E_BIN" mongodb destination --to "127.0.0.1:$port" --channel "$label" \
         --no-udp --insecure --yes --overwrite \
+        --confirm-overwrite "127.0.0.1:$mg_dst_port" \
         --uri "mongodb://127.0.0.1:$mg_dst_port" >"$dlog" 2>&1 &
       local destination_pid=$!; PIDS+=("$destination_pid")
 
@@ -981,7 +991,8 @@ SQL
       sleep .5
       RUST_LOG=info RUST_BACKUP_ACCESS_KEY=minioadmin RUST_BACKUP_SECRET_KEY=minioadmin \
         "$RB_E2E_BIN" s3 destination --to "127.0.0.1:$port" --channel "$label" \
-        --no-udp --insecure --yes --overwrite --bucket destination --prefix "$label/" \
+        --no-udp --insecure --yes --overwrite --confirm-overwrite destination \
+        --bucket destination --prefix "$label/" \
         --endpoint "http://127.0.0.1:$s3_dst_port" --path-style >"$dlog" 2>&1 &
       local destination_pid=$!; PIDS+=("$destination_pid")
 

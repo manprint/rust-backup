@@ -46,7 +46,8 @@ mount -o loop "$image" "$mount_dir"
 mkdir -p "$destination_root"
 rb_seed_filesystem_fixture "$source_root" $((24 * 1024 * 1024))
 before_tree=$(rb_tree_digest "$source_root")
-before_atime=$(rb_atime_manifest "$source_root")
+rb_atime_prepare "$source_root" "$work/atime-paths"
+before_atime=$(rb_atime_manifest "$work/atime-paths")
 
 port=$(rb_free_port)
 RUST_LOG=info "$RB_E2E_BIN" server --bind-addr 127.0.0.1 --control-port "$port" --udp=false \
@@ -83,7 +84,9 @@ if grep -q 'destination aborted:' "$work/source.log"; then
 else
   fail 'source did not receive destination abort reason'
 fi
-if [[ "$before_tree" == "$(rb_tree_digest "$source_root")" && "$before_atime" == "$(rb_atime_manifest "$source_root")" ]]; then
+# The atimes first: the digest reads every file and lists every directory.
+after_atime=$(rb_atime_manifest "$work/atime-paths")
+if [[ "$before_tree" == "$(rb_tree_digest "$source_root")" && "$before_atime" == "$after_atime" ]]; then
   pass 'source tree and atimes remain immutable after ENOSPC'
 else
   fail 'source tree or atimes changed after ENOSPC'

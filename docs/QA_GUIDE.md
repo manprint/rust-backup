@@ -75,7 +75,10 @@ parameter has an env var (`RUST_BACKUP_PASSWORD`, `RUST_BACKUP_URI`,
 
 **postgres** — source needs a read-only account that can read the catalogs, the
 copied tables *and every sequence*; destination needs cluster administration
-(`--admin`), plus `--overwrite` to replace an existing target database.
+(`--admin`), plus `--overwrite` to replace an existing target database —
+confirmed by naming the destination server: typed at the prompt, or
+`--confirm-overwrite host:port` when nobody is at a terminal (`--yes` never
+confirms an overwrite).
 
 ```bash
 RUST_BACKUP_PASSWORD=… target/release/rust-backup postgres source \
@@ -83,7 +86,8 @@ RUST_BACKUP_PASSWORD=… target/release/rust-backup postgres source \
   --host pg-source --port 5432 --user backup_readonly --database appdb --sslmode require
 
 RUST_BACKUP_PASSWORD=… target/release/rust-backup postgres destination \
-  --to coordinator:7839 --channel qa-pg --yes --admin --overwrite \
+  --to coordinator:7839 --channel qa-pg --yes --admin \
+  --overwrite --confirm-overwrite pg-destination:5432 \
   --host pg-destination --port 5432 --user postgres --sslmode require
 ```
 

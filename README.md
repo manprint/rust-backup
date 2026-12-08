@@ -98,6 +98,18 @@ secret. Start the source first; it waits for the destination. A destination
 prints the plan and asks for confirmation unless `--yes` or
 `auto_accept: true` is set.
 
+`--overwrite` is confirmed separately, by name, and `--yes` never confirms it.
+After preflight the destination shows what it is about to overwrite — module,
+server/bucket/root, account, what overwriting does there — next to the source
+the data comes from and what preflight found, and the operator types the
+destination's name back: `host:port` (PostgreSQL, MongoDB), the bucket (S3),
+the root (filesystem). Unattended runs name it ahead with
+`--confirm-overwrite <name>` (`RUST_BACKUP_CONFIRM_OVERWRITE`,
+`confirm_overwrite:` in YAML); a name that does not match, or no name and no
+terminal, stops the run before it connects, with nothing touched. A
+destination that by mistake points at the wrong cluster — or at the source —
+is caught there, not after the drop.
+
 ## Verified completion
 
 Exit code `0` is issued only after both sides complete the formal proof. The
@@ -429,7 +441,9 @@ passes a read-only allowlist, and the session is opened with
 `default_transaction_read_only=on`. The destination account needs the rights
 reported by preflight (normally cluster administration, role and database
 creation). Existing target databases are rejected unless `--overwrite` (or the
-equivalent `overwrite: true` YAML parameter) is explicitly configured.
+equivalent `overwrite: true` YAML parameter) is explicitly configured, and the
+overwrite is then confirmed by naming the destination server, `host:port`
+(typed at the prompt, or `--confirm-overwrite host:port`).
 
 A source that cannot be stopped — an application that keeps writing — is copied
 with `--hot-backup` on **both** peers. Each database is then read through one

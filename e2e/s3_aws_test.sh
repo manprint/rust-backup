@@ -58,6 +58,7 @@ sleep .5
 RUST_LOG=info "$RB_E2E_BIN" s3 destination --to "127.0.0.1:$port" --channel "$token" \
   --no-udp --insecure --yes --bucket "$RUST_BACKUP_AWS_DEST_BUCKET" \
   --prefix "$destination_prefix" --region "$region" -P overwrite=true \
+  --confirm-overwrite "$RUST_BACKUP_AWS_DEST_BUCKET" \
   >"$work/destination.log" 2>&1 &
 destination_pid=$!
 wait "$source_pid"

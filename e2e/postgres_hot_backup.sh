@@ -214,7 +214,7 @@ fi
 
 # --- HOT-03: the same writes under a cold backup ------------------------------
 start_writer
-transfer hot03 -- --overwrite
+transfer hot03 -- --overwrite --confirm-overwrite "127.0.0.1:$DST_PORT"
 stop_writer
 if (( SRC_RC == 6 )); then
   pass "HOT-03 a cold backup of the written source fails the immutability audit (exit 6)"

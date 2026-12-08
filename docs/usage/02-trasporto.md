@@ -29,7 +29,8 @@ Se il server è stato avviato con un segreto, diventano tre:
 | `--no-udp` | — | — | negazione esplicita di `--udp`: forza il solo relay. **Vince su `--udp` e sulla variabile d'ambiente** |
 | `--insecure` | `RUST_BACKUP_INSECURE` | disattivo | salta la verifica del certificato TLS. Solo per test isolati: annulla la protezione contro un coordinatore ostile |
 | `--max-rate <byte/s>` | `RUST_BACKUP_MAX_RATE` | illimitato | tetto aggregato al payload prodotto dalla sorgente. `0` o assente = nessun limite. Si imposta sul lato sorgente, dove i dati vengono generati |
-| `--yes` *(solo destinazione)* | `RUST_BACKUP_YES` | disattivo | accetta automaticamente il piano, senza prompt interattivo. Indispensabile in cron, systemd e CI |
+| `--yes` *(solo destinazione)* | `RUST_BACKUP_YES` | disattivo | accetta automaticamente il piano, senza prompt interattivo. Indispensabile in cron, systemd e CI. **Non conferma mai un `--overwrite`** |
+| `--confirm-overwrite <nome>` *(solo destinazione)* | `RUST_BACKUP_CONFIRM_OVERWRITE` | nessuno | conferma in anticipo un `--overwrite` nominando la destinazione che verrà sovrascritta, esattamente come la mostra la conferma: `host:porta` (PostgreSQL, MongoDB), il bucket (S3), la radice (filesystem). Un nome diverso blocca l'esecuzione prima di connettersi. Vedi [Conferma dell'overwrite](#conferma-delloverwrite---overwrite) |
 | `--config <file.yml>` | `RUST_BACKUP_CONFIG` | — | file YAML usato come **strato sottostante**: i valori non passati da CLI/ambiente vengono presi da lì |
 | `-P`, `--param chiave=valore` | — | — | parametro di modulo senza flag dedicato; ripetibile; vince sui flag tipizzati |
 | `-v`, `-vv` | — | `info` | verbosità dei log |
@@ -123,6 +124,82 @@ Proceed with restore? [yes/no]
 
 In esecuzioni non interattive serve `--yes` (o `auto_accept: true` nello YAML),
 altrimenti il processo resta in attesa fino al timeout.
+
+## Conferma dell'overwrite (`--overwrite`)
+
+`--overwrite` cancella o sostituisce dati sulla destinazione: database
+PostgreSQL eliminati e ricreati, collezioni MongoDB eliminate, oggetti S3
+rimossi o sostituiti, il contenuto della radice filesystem cancellato. Un errore
+di puntamento — host, porta, bucket o directory sbagliati, fino al caso peggiore
+di una destinazione che punta alla sorgente — è irreversibile. Per questo un
+overwrite si conferma **scrivendo il nome della destinazione**, e `--yes` (o
+`auto_accept: true`) non basta mai.
+
+Il nome da scrivere è quello della destinazione così come è configurata:
+
+| Modulo | Nome da confermare | Esempio |
+|--------|--------------------|---------|
+| `postgres` | `host:porta` | `pg-dest.internal:5432` |
+| `mongodb` | gli host, `host:porta` separati da virgola (o il nome SRV) | `mongo-a:27017,mongo-b:27017` |
+| `s3` | il bucket | `backup-collaudo` |
+| `filesystem` | la radice, esattamente come passata a `--root` | `/srv/restore` |
+
+**Interattivo.** Con un terminale, dopo il preflight la destinazione mostra un
+riquadro con tutto ciò che serve a verificare i puntamenti: la destinazione che
+verrà toccata (modulo, server o bucket o radice, utente, e cosa fa l'overwrite
+su quel backend), la sorgente da cui arrivano i dati (come la descrive il piano)
+e ciò che il preflight ha trovato sulla destinazione. Poi chiede di scrivere il
+nome. Qualunque altra risposta — `yes` compreso — annulla: exit code `4`,
+nessuna modifica.
+
+```text
+==========================================================================
+  OVERWRITE — CONFIRM THE DESTINATION
+==========================================================================
+  This restore runs with --overwrite: it DELETES or REPLACES data on the
+  destination below, as its effect line says. Check that these are the
+  server, account and location you mean to overwrite.
+
+  DESTINATION  (will be overwritten)
+    module  filesystem
+    root    /srv/restore
+    effect  every entry already under the root is DELETED before the first payload byte, then the source tree is restored in its place
+
+  SOURCE  (what it will be replaced with, as the source describes it)
+    filesystem tree /srv/data (3 entries)
+    2 item(s), about 12 B, plan created 2026-12-08T18:29:47Z
+
+  FOUND ON THE DESTINATION  (preflight)
+    - destination-empty: --overwrite: the 1 existing entries in /srv/restore will be deleted before the first payload byte
+    - estimated-bytes: 12 bytes to restore
+==========================================================================
+Type the destination to overwrite it — /srv/restore — or anything else to abort:
+```
+
+**Non interattivo** (cron, systemd, CI, `run` senza terminale). La conferma si
+dà in anticipo con `--confirm-overwrite <nome>` (oppure
+`RUST_BACKUP_CONFIRM_OVERWRITE`, oppure `confirm_overwrite:` nel target YAML).
+Il nome viene confrontato con la destinazione **prima di aprire il trasporto**:
+
+- se coincide, il riquadro finisce comunque nel log (livello `WARN`) con la riga
+  `overwrite of <nome> confirmed ahead of time by --confirm-overwrite`;
+- se non coincide, l'esecuzione si ferma subito (exit code `2`) senza toccare
+  nulla;
+- se manca e non c'è un terminale, idem (exit code `2`): il messaggio indica il
+  nome esatto da passare.
+
+```text
+configuration error: --confirm-overwrite names "/srv/restor", but this run would overwrite "/srv/restore": check the destination parameters (nothing was touched)
+configuration error: --overwrite without a terminal to confirm it: check that "/srv/restore" is the destination you mean to overwrite, then pass --confirm-overwrite="/srv/restore" (RUST_BACKUP_CONFIRM_OVERWRITE, or confirm_overwrite in the session file); --yes does not confirm an overwrite (nothing was touched)
+```
+
+La conferma riguarda solo l'overwrite: senza `--yes` il piano va comunque
+accettato (con il prompt `yes/no`, o rifiutato se non c'è un terminale). Senza
+`--overwrite`, `--confirm-overwrite` non ha effetto. Il confronto è esatto
+(maiuscole comprese), ignorando solo gli spazi ai lati.
+
+La sorgente vede il rifiuto come `plan rejected: rejected by operator: the
+overwrite was not confirmed` (exit code `4`).
 
 ## Booleani a tre stati
 

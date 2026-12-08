@@ -97,6 +97,26 @@ transfer() { # source dest port channel [run-as-user] [no-preserve]
     rb_assert_formal_verification "$work/$channel-source.log" "$work/$channel-destination.log"
 }
 
+# An --overwrite destination that must be refused before it connects: nothing
+# listens on the port it is given, so getting as far as the transport would
+# fail with another exit code. The root keeps its stale marker.
+assert_overwrite_refused() { # id root channel expected-text [extra destination args...]
+  local id=$1 dst=$2 channel=$3 expected=$4; shift 4
+  local rc=0
+  timeout 60 env RUST_LOG=info "$RB_E2E_BIN" filesystem destination \
+    --to "127.0.0.1:$(rb_free_port)" --channel "$channel" --no-udp --insecure --yes \
+    --root "$dst" --overwrite "$@" </dev/null >"$work/$channel-destination.log" 2>&1 || rc=$?
+  if (( rc != 2 )); then
+    fail_row "$id" "exit $rc, expected the configuration refusal (2)"
+  elif ! grep -qF -- "$expected" "$work/$channel-destination.log"; then
+    fail_row "$id" "the refusal does not say \"$expected\""
+  elif [[ ! -e $dst/stale-marker ]]; then
+    fail_row "$id" 'the refused run touched the root'
+  else
+    pass_row "$id"
+  fi
+}
+
 # A source-only run that must be refused before anything is transferred: the
 # message names the offending path, and no destination root is created.
 assert_refusal() { # id root dst port channel expected-text [extra source args...]
@@ -149,8 +169,21 @@ ROWS_ROOT=(09 10 12 13 25 26)
 root_src="$work/root-source"; root_dst="$work/root-destination"
 mkdir -p "$root_src"
 rb_seed_filesystem_matrix_fixture "$root_src" root
+# T-FS-ATIME on the owner path: root may use O_NOATIME on every entry, so the
+# three walks and two reads of the run must leave every file AND directory
+# atime exactly where `rb_atime_prepare` aged it.
+rb_atime_prepare "$root_src" "$work/root-atime-paths"
+root_before_atime=$(rb_atime_manifest "$work/root-atime-paths")
 port=$(rb_free_port)
 if start_server "$port" "$work/root-server.log" && transfer "$root_src" "$root_dst" "$port" fs-matrix-root; then
+  # Before `rb_tree_manifest`, which reads every file and lists every directory.
+  if [[ "$root_before_atime" == "$(rb_atime_manifest "$work/root-atime-paths")" ]]; then
+    pass_row 'M-FS-32/root-pass'
+  else
+    fail_row 'M-FS-32/root-pass' 'the run moved a file or directory atime on the source'
+    diff <(printf '%s\n' "$root_before_atime") \
+      <(rb_atime_manifest "$work/root-atime-paths") >&2 || true
+  fi
   rb_tree_manifest "$root_src" >"$work/root-source.manifest"
   rb_tree_manifest "$root_dst" >"$work/root-destination.manifest"
   for row in "${ROWS_COMMON[@]}" "${ROWS_ROOT[@]}"; do
@@ -187,8 +220,22 @@ if [[ -d $root_dst ]]; then
   else
     fail_row 'M-FS-OVERWRITE/refused' 'the refusal does not name --overwrite or touched the root'
   fi
-  DEST_EXTRA=(--overwrite)
+  # --overwrite is confirmed by naming the root: --yes alone is not enough
+  # with nobody at a terminal, and a different name is a refusal — both
+  # before the transport opens.
+  assert_overwrite_refused 'M-FS-OVERWRITE/unconfirmed' "$root_dst" fs-matrix-unconfirmed \
+    "--confirm-overwrite=\"$root_dst\""
+  assert_overwrite_refused 'M-FS-OVERWRITE/wrong-name' "$root_dst" fs-matrix-wrong-name \
+    'nothing was touched' --confirm-overwrite "$root_dst-elsewhere"
+  DEST_EXTRA=(--overwrite --confirm-overwrite "$root_dst")
   if transfer "$root_src" "$root_dst" "$port" fs-matrix-overwrite; then
+    if grep -qF 'OVERWRITE — CONFIRM THE DESTINATION' "$work/fs-matrix-overwrite-destination.log" &&
+        grep -qF 'confirmed ahead of time by --confirm-overwrite' \
+          "$work/fs-matrix-overwrite-destination.log"; then
+      pass_row 'M-FS-OVERWRITE/confirmed'
+    else
+      fail_row 'M-FS-OVERWRITE/confirmed' 'the destination log does not record the confirmation'
+    fi
     rb_tree_manifest "$root_dst" >"$work/overwrite-destination.manifest"
     if diff -q "$work/root-source.manifest" "$work/overwrite-destination.manifest" >/dev/null &&
         [[ ! -e $root_dst/stale-marker && ! -L $root_dst/stale-link ]]; then
@@ -274,11 +321,13 @@ rb_seed_filesystem_fixture "$atime_src" $((64 * 1024))
 chown -R 0:0 "$atime_src"
 chmod -R a+rX "$atime_src"
 find "$atime_src" -type f -exec chmod 0644 {} +
-# Order matters: `rb_tree_digest` opens and reads every regular file, so it
-# moves their access times. Snapshot the atimes AFTER it, or the comparison
-# below reports the digest's own reads as drift caused by the run.
+# Order matters: `rb_tree_digest` opens and reads every regular file and lists
+# every directory, so it moves their access times. Age and snapshot the atimes
+# AFTER it (see `rb_atime_prepare`), or the comparison below would report the
+# digest's own reads as drift caused by the run, or miss the run's reads.
 before_tree=$(rb_tree_digest "$atime_src")
-before_atime=$(rb_atime_manifest "$atime_src")
+rb_atime_prepare "$atime_src" "$work/atime-paths"
+before_atime=$(rb_atime_manifest "$work/atime-paths")
 port=$(rb_free_port)
 start_server "$port" "$work/atime-server.log"
 atime_rc=0
@@ -289,7 +338,7 @@ if (( atime_rc == 0 )); then
   fail_row 'M-FS-32' 'a non-owner source ran without accepting atime updates'
 elif ! grep -q 'without updating its access time' "$work/fs-matrix-atime-source.log"; then
   fail_row 'M-FS-32' 'the atime refusal lacks the documented diagnostic'
-elif [[ "$before_atime" != "$(rb_atime_manifest "$atime_src")" ]]; then
+elif [[ "$before_atime" != "$(rb_atime_manifest "$work/atime-paths")" ]]; then
   fail_row 'M-FS-32' 'the refused run moved the source atimes anyway'
 elif [[ -e $atime_dst ]]; then
   fail_row 'M-FS-32' 'the refused run created the destination root'

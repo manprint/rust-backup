@@ -13,6 +13,14 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+/// The catalog rendering this build produces and verifies against: every
+/// definition is read under `search_path = pg_catalog, pg_temp`, so each name
+/// outside `pg_catalog` comes out schema-qualified. The destination renders its
+/// read-back the same way, so a plan rendered otherwise — by a source that
+/// predates the pin, or postdates this build — could never verify; preflight
+/// refuses it before anything is dropped or copied.
+pub const CATALOG_RENDERING: u32 = 1;
+
 /// Top-level payload describing a PostgreSQL cluster slice for 1:1 restore.
 ///
 /// Roles/memberships/tablespaces are cluster-global; `databases` carries one
@@ -31,6 +39,10 @@ pub struct PgPlanPayload {
     pub tablespaces: Vec<PgTablespace>,
     /// Target databases with their full schema trees.
     pub databases: Vec<PgDatabase>,
+    /// How the definitions were rendered (`CATALOG_RENDERING`); `0` in a
+    /// plan from a source that predates the field.
+    #[serde(default)]
+    pub catalog_rendering: u32,
 }
 
 /// A cluster role. Passwords are NOT captured: reading `pg_authid.rolpassword`
@@ -587,12 +599,26 @@ pub(crate) fn test_fixture() -> PgPlanPayload {
                     }],
                 }],
             }],
+            catalog_rendering: CATALOG_RENDERING,
         }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A plan from a source that predates the rendering marker reads as
+    /// rendering `0`, which no destination of this build verifies against.
+    #[test]
+    fn a_plan_without_the_rendering_marker_reads_as_rendering_zero() {
+        let mut json = serde_json::to_value(super::test_fixture()).expect("serialize");
+        json.as_object_mut()
+            .expect("object")
+            .remove("catalog_rendering");
+        let old: PgPlanPayload = serde_json::from_value(json).expect("deserialize");
+        assert_eq!(old.catalog_rendering, 0);
+        assert_ne!(old.catalog_rendering, CATALOG_RENDERING);
+    }
 
     #[test]
     fn payload_serde_roundtrip() {

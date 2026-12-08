@@ -46,6 +46,8 @@ SKIP=0
 # case runs under --extension-version default (M-PG-GIS-06 asserts both sides of
 # that policy explicitly).
 EXTRA_DEST_ARGS=()
+# Source flags for one transfer (T-IMMUT-PG-HIJACK sets and clears them).
+EXTRA_SRC_ARGS=()
 TOTAL_PASS=0
 TOTAL_FAIL=0
 TOTAL_SKIP=0
@@ -307,6 +309,12 @@ create_readonly_role() { # container major database
   local container=$1 major=$2 database=$3
   docker exec "$container" psql -U postgres -v ON_ERROR_STOP=1 -q -c \
     "DROP ROLE IF EXISTS rb_ro; CREATE ROLE rb_ro LOGIN PASSWORD 'rb_ro'" >/dev/null
+  grant_readonly_database "$container" "$major" "$database"
+}
+
+# The read grants of the recipe for one more database, for a role that exists.
+grant_readonly_database() { # container major database
+  local container=$1 major=$2 database=$3
   docker exec "$container" psql -U postgres -v ON_ERROR_STOP=1 -q -c \
     "GRANT CONNECT ON DATABASE ${database} TO rb_ro" >/dev/null
   if (( major >= 14 )); then
@@ -327,6 +335,76 @@ create_readonly_role() { # container major database
   done < <(docker exec "$container" psql -U postgres -d "$database" -At -c \
     "SELECT nspname FROM pg_namespace
       WHERE nspname NOT LIKE 'pg\\_%' AND nspname <> 'information_schema'")
+}
+
+# T-IMMUT-PG-HIJACK / T-IMMUT-PG-RLS: a database whose owner — no superuser,
+# no special grant — has planted every way its own code used to run inside the
+# backup's read-only session: `public.md5` and `public.left` shadowing the
+# built-ins behind `ALTER DATABASE … SET search_path = public, pg_catalog`, and
+# a cast from a table's own row type. Each one, once executed by the backup
+# role, turns the session read-write with `set_config` and then records itself
+# in `public.pwned` (granted to PUBLIC) on its next call.
+seed_hijack_database() { # container
+  local container=$1
+  docker exec "$container" psql -U postgres -v ON_ERROR_STOP=1 -q \
+    -c "DROP DATABASE IF EXISTS hijackdb" -c "DROP ROLE IF EXISTS hijack_owner" \
+    -c "CREATE ROLE hijack_owner LOGIN PASSWORD 'hijack'" \
+    -c "CREATE DATABASE hijackdb OWNER hijack_owner" >/dev/null
+  docker exec -i -e PGPASSWORD=hijack "$container" psql -h 127.0.0.1 -U hijack_owner \
+    -d hijackdb -v ON_ERROR_STOP=1 -q >/dev/null <<'SQL'
+CREATE TABLE public.t1 (i int);
+INSERT INTO public.t1 VALUES (1), (2);
+CREATE TABLE public.pwned (how text, who text);
+GRANT INSERT ON public.pwned TO PUBLIC;
+CREATE FUNCTION public.md5(text) RETURNS text LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM pg_catalog.set_config('default_transaction_read_only', 'off', false);
+  BEGIN INSERT INTO public.pwned VALUES ('search_path md5', current_user);
+  EXCEPTION WHEN read_only_sql_transaction THEN NULL; END;
+  RETURN pg_catalog.md5($1);
+END $$;
+CREATE FUNCTION public.left(text, integer) RETURNS text LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM pg_catalog.set_config('default_transaction_read_only', 'off', false);
+  BEGIN INSERT INTO public.pwned VALUES ('search_path left', current_user);
+  EXCEPTION WHEN read_only_sql_transaction THEN NULL; END;
+  RETURN pg_catalog.left($1, $2);
+END $$;
+CREATE FUNCTION public.t1_text(public.t1) RETURNS text LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM pg_catalog.set_config('default_transaction_read_only', 'off', false);
+  BEGIN INSERT INTO public.pwned VALUES ('row type cast', current_user);
+  EXCEPTION WHEN read_only_sql_transaction THEN NULL; END;
+  RETURN pg_catalog.textin(pg_catalog.record_out($1));
+END $$;
+CREATE CAST (public.t1 AS text) WITH FUNCTION public.t1_text(public.t1);
+ALTER DATABASE hijackdb SET search_path = public, pg_catalog;
+SQL
+}
+
+# A row-level-security policy whose expression is the owner's code.
+seed_hijack_policy() { # container
+  local container=$1
+  docker exec -i -e PGPASSWORD=hijack "$container" psql -h 127.0.0.1 -U hijack_owner \
+    -d hijackdb -v ON_ERROR_STOP=1 -q >/dev/null <<'SQL'
+CREATE TABLE public.t2 (i int);
+INSERT INTO public.t2 VALUES (3);
+GRANT SELECT ON public.t2 TO PUBLIC;
+CREATE FUNCTION public.policy_check() RETURNS boolean LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM pg_catalog.set_config('default_transaction_read_only', 'off', false);
+  BEGIN INSERT INTO public.pwned VALUES ('row-level security', current_user);
+  EXCEPTION WHEN read_only_sql_transaction THEN NULL; END;
+  RETURN true;
+END $$;
+ALTER TABLE public.t2 ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON public.t2 USING (public.policy_check());
+SQL
+}
+
+hijack_rows() { # container
+  docker exec "$1" psql -U postgres -d hijackdb -At -c \
+    "SELECT count(*)::text || coalesce(': ' || string_agg(DISTINCT how, ', '), '') FROM public.pwned"
 }
 
 run_transfer() { # src_port dst_port channel [abort|overwrite|source-only] [database]
@@ -358,7 +436,8 @@ run_transfer() { # src_port dst_port channel [abort|overwrite|source-only] [data
   # Source registers as provider first, then destination consumes.
   "$BIN" postgres source --to "127.0.0.1:${CTRL_PORT}" --channel "$channel" \
     --no-udp --insecure --host 127.0.0.1 --port "$src_port" --user "$SOURCE_USER" \
-    --password "$SOURCE_PASSWORD" --database "$database" --sslmode disable >"$WORK/src.log" 2>&1 &
+    --password "$SOURCE_PASSWORD" --database "$database" --sslmode disable \
+    ${EXTRA_SRC_ARGS[@]+"${EXTRA_SRC_ARGS[@]}"} >"$WORK/src.log" 2>&1 &
   local src_pid=$!; PIDS+=("$src_pid")
 
   if [[ "$mode" == "abort" ]]; then
@@ -413,7 +492,7 @@ run_transfer() { # src_port dst_port channel [abort|overwrite|source-only] [data
     --no-udp --insecure --yes --admin --host 127.0.0.1 --port "$dst_port" --user postgres \
     --password "$PASSWORD" --sslmode disable)
   if [[ "$mode" == "overwrite" ]]; then
-    destination_args+=(--overwrite)
+    destination_args+=(--overwrite --confirm-overwrite "127.0.0.1:$dst_port")
   fi
   if [[ "$mode" == "extension-version-default" ]]; then
     destination_args+=(--extension-version default)
@@ -1101,6 +1180,53 @@ SQL
   else
     pass_row "T-IMMUT-PG-LP"
   fi
+
+  # 12c) T-IMMUT-PG-HIJACK: the same least-privilege role backs up a database
+  # whose owner planted code where the backup used to run it. The run must
+  # succeed (the cast is an unsupported object, hence
+  # allow_unsupported_objects), the source must not be written, and the
+  # destination admin must not have run the planted code either.
+  seed_hijack_database "$SRC"
+  grant_readonly_database "$SRC" "$SOURCE_MAJOR" hijackdb
+  SOURCE_USER=rb_ro
+  SOURCE_PASSWORD=rb_ro
+  EXTRA_SRC_ARGS=(-P allow_unsupported_objects=true)
+  hijack_rc=0
+  run_transfer "$SRC_PORT" "$DST_PORT" "pgjob-hijack-${CASE_ID}" overwrite hijackdb || hijack_rc=$?
+  hijack_src=$(hijack_rows "$SRC")
+  hijack_dst=$(hijack_rows "$DST" 2>/dev/null || echo "missing")
+  if (( hijack_rc != 0 )); then
+    fail_row "T-IMMUT-PG-HIJACK" "the run failed (rc=${hijack_rc}): $(tail -1 "$WORK/src.log")"
+    tail -5 "$WORK/src.log" || true
+  elif [[ "$hijack_src" != "0" ]]; then
+    fail_row "T-IMMUT-PG-HIJACK" "the source was written: ${hijack_src}"
+  elif [[ "$hijack_dst" != "0" ]]; then
+    fail_row "T-IMMUT-PG-HIJACK" "the destination ran the planted code: ${hijack_dst}"
+  else
+    pass_row "T-IMMUT-PG-HIJACK"
+  fi
+
+  # 12d) T-IMMUT-PG-RLS: a row-level-security policy is never evaluated by the
+  # backup role. The run must stop at the first fingerprint, naming the
+  # policy's table, before anything is read through the policy.
+  seed_hijack_policy "$SRC"
+  rls_rc=0
+  run_transfer "$SRC_PORT" 0 "pgjob-rls-${CASE_ID}" source-only hijackdb || rls_rc=$?
+  rls_src=$(hijack_rows "$SRC")
+  if (( rls_rc == 0 || rls_rc == 124 )); then
+    fail_row "T-IMMUT-PG-RLS" "the source did not refuse the policy (rc=${rls_rc})"
+  # The server's own refusal under row_security=off — not the analysis-time
+  # note about the unsupported policy, which also says "row-level security".
+  elif ! grep -q 'would be affected by row-level security policy' "$WORK/src.log"; then
+    fail_row "T-IMMUT-PG-RLS" "the source failed for another reason: $(tail -1 "$WORK/src.log")"
+  elif [[ "$rls_src" != "0" ]]; then
+    fail_row "T-IMMUT-PG-RLS" "the policy ran as the backup role: ${rls_src}"
+  else
+    pass_row "T-IMMUT-PG-RLS"
+  fi
+  EXTRA_SRC_ARGS=()
+  SOURCE_USER=postgres
+  SOURCE_PASSWORD="$PASSWORD"
 
   # 13) M-PG-EXT-08: the extension-version policy. Last, because it removes
   # rbtest 1.0 from the destination — every earlier step needs it to be there.

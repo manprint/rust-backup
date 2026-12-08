@@ -32,7 +32,11 @@ data and are streamed and restored (PostGIS `spatial_ref_sys` is the usual
 case). The destination clears exactly that scope — `DELETE` with the registered
 condition, `TRUNCATE` when the extension registered none — before loading the
 source's rows, so the rows `CREATE EXTENSION` inserted are replaced rather than
-merged with. A
+merged with. The registered condition is the extension's own SQL, run by the
+backup role on the source, so it passes the read-only guard like every other
+statement: comparisons, `BETWEEN`, `IN (…)`, `NOT (…)` (PostGIS's shape) pass;
+a condition that calls a function outside the guard's allowlist is refused,
+naming the function, rather than run. A
 materialized view the source left unpopulated (`WITH NO DATA`, never refreshed)
 is restored unpopulated: refreshing it would hand the destination rows the
 source does not have. The destination restores in dependency order: roles and databases,
@@ -422,14 +426,69 @@ say so:
   comments, then requires a single statement whose head is `SELECT`, `WITH`,
   `SHOW`, `TABLE`, `VALUES` or `COPY … TO STDOUT`, with no writing keyword
   (`INSERT`, `UPDATE`, `DELETE`, `CREATE`, `ALTER`, `DROP`, `TRUNCATE`,
-  `GRANT`, `SET`, `ANALYZE`, `VACUUM`, …) and no mutating function
-  (`nextval`, `setval`, `lo_import`, `pg_advisory_lock`,
-  `pg_terminate_backend`, …). A refusal reads
-  `I-IMMUT guard refused a statement on the source: <first 120 characters>`.
-  A table named `"delete"` or a literal `'DROP TABLE x'` is data, not syntax,
-  and passes.
-- **The server.** The session carries `default_transaction_read_only=on`, so a
-  write that somehow got past both layers still fails at the backend.
+  `GRANT`, `SET`, `RESET`, `ANALYZE`, `VACUUM`, `LISTEN`, `NOTIFY`, `SHARE`, …),
+  and it **calls only the functions on an allowlist** — the 28 the source
+  actually uses (`count`, `md5`, `pg_get_viewdef`, `format_type`, …),
+  unqualified or `pg_catalog.`-qualified. A deny list of "mutating functions"
+  cannot be kept complete: the one this replaced let `set_config`,
+  `pg_notify`, `lo_from_bytea`, advisory locks, `pg_stat_reset` and
+  `pg_create_logical_replication_slot` through, and a read-only transaction
+  does not stop most of them at the server. A refusal names its reason —
+  `I-IMMUT guard refused a statement on the source (LOWER( is outside the
+  function allowlist): <first 120 characters>`. A table named `"delete"` or a
+  literal `'DROP TABLE x'` is data, not syntax, and passes. A census test runs
+  every statement the source modules can send through the guard, so a new
+  query that calls an unlisted function fails the build rather than a backup.
+- **The session.** It starts with `default_transaction_read_only=on`, so a
+  write that somehow got past both layers fails at the backend — and with
+  `search_path=pg_catalog,pg_temp` and `row_security=off`, so the backend
+  never runs code the database's owner planted (below).
+
+### Code planted in the source database
+
+A database owner needs no privilege on the backup role to make it run their
+code, and that code runs inside the read-only session with the role's rights —
+where `set_config('default_transaction_read_only', 'off', false)` turns the
+session read-write. Reproduced on PostgreSQL 16 with a role holding only
+`pg_read_all_data`. Three ways in, each closed:
+
+- **`search_path`.** `ALTER DATABASE app SET search_path = public, pg_catalog`
+  plus a `public.md5(text)` made every unqualified `md5(…)`, `count(…)` or
+  `left(…)` of the backup call the owner's function. The session now pins
+  `search_path=pg_catalog,pg_temp` in its **startup options**, which outrank
+  `ALTER DATABASE … SET` and `ALTER ROLE … SET`, so every unqualified name —
+  functions, operators, casts, collations — resolves to `pg_catalog` first.
+  A side effect worth knowing: `pg_get_viewdef`, `format_type` and the other
+  renderers now schema-qualify every name outside `pg_catalog`
+  (`public.accounts`, not `accounts`), on the source and in the destination's
+  read-back alike. The plan records this rendering, and a destination refuses
+  a plan rendered by another release at preflight (`catalog_rendering`):
+  **run the same release on both peers.**
+- **A cast of a table's row type.** `CREATE CAST (t AS text) WITH FUNCTION
+  evil(t)` used to run for every row of the fingerprint's `md5(t::text)`. Rows
+  are now rendered as `md5(ROW(t.*)::text)` — the same text — whose anonymous
+  `record` type no user cast can target (only a superuser can create a cast
+  from `record`).
+- **Row-level security.** A policy's `USING` expression is the owner's code,
+  evaluated for every row a role it applies to reads. The session sets
+  `row_security=off`: a table whose policy would apply to the backup role
+  fails the run (`query would be affected by row-level security policy for
+  table "t"`) instead of evaluating the expression and silently copying the
+  subset the policy lets through. Back such tables up with a role the policy
+  does not apply to — its owner, a superuser or a `BYPASSRLS` role
+  (`pg_read_all_data` does **not** bypass RLS). Tables with policies are also
+  among the objects analysis refuses unless `allow_unsupported_objects=true`.
+
+The destination, which re-introspects and counts with its admin role inside the
+restored database (whose `search_path` setting is the source's), qualifies its
+own calls (`pg_catalog.count`) and renders view definitions under a pinned
+`search_path` too, so the planted code does not run there either. T-IMMUT-PG-HIJACK
+and T-IMMUT-PG-RLS (`e2e/postgres_matrix.sh`) plant all of the above in a
+database owned by an unprivileged role and prove neither peer runs it.
+
+A defence in depth that costs nothing:
+`ALTER ROLE rb_ro SET search_path = pg_catalog` — a database owner cannot
+change another role's settings (`permission denied to alter role`).
 
 On top of that the run is bracketed by two fingerprints, so any drift ends it as
 a source mutation — except in a hot backup (below), which is not audited.
@@ -452,7 +511,13 @@ the copied tables. The destination needs an administrative account: it creates
 roles/databases/schemas and applies ownership/grants. `--admin` marks this intent;
 `--overwrite` (or `overwrite: true` in YAML) is required when restoring over
 existing target databases. The destination disables new connections, terminates
-existing sessions and recreates each target database from scratch.
+existing sessions and recreates each target database from scratch. The
+overwrite must be confirmed by naming the server, `host:port` exactly as
+configured: typed back at the confirmation prompt, which shows the server,
+account and sslmode next to the source and the preflight findings, or given
+ahead with `--confirm-overwrite` (`confirm_overwrite:` in YAML). `--yes` never
+confirms it; a mismatch, or no name and no terminal, stops the run before it
+connects (`Destination::overwrite_target`, `docs/usage/02-trasporto.md`).
 
 That drop happens **before** the first payload byte arrives, so `--overwrite` is
 not a safe retry of a failed window: the previous contents are already gone, and
@@ -522,7 +587,13 @@ previous contents must survive a failed attempt.
   a table larger than `work_mem` spills to the source's `pgsql_tmp`. That is the
   one place where a run touches source disk, and it is server-side temporary
   space rather than a staged copy of the payload — but it does mean the first
-  byte of a very large table is not immediate. The **fingerprint** no longer
+  byte of a very large table is not immediate, and that the source needs free
+  temporary space of the order of the largest table's row text (the sort keeps
+  the text key next to each row). It is removed when the `COPY` ends. To keep
+  it off the data volume, point the backup role's `temp_tablespaces` at
+  another one (`ALTER ROLE rb_ro SET temp_tablespaces = 'scratch'`); to cap it,
+  set `temp_file_limit` (superuser-only) — a run that hits the cap fails
+  instead of filling the disk. The **fingerprint** no longer
   sorts (it folds an order-independent commitment, below), so this is now the
   data stream alone; removing it too would require the destination read-back to
   compare a commitment instead of the streamed bytes, which the transport's

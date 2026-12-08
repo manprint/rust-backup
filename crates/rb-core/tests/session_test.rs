@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use rb_core::channel::{ChunkEvent, ChunkSink, ChunkSource, DataChannel, DuplexStream};
 use rb_core::error::Result;
-use rb_core::module::{Destination, Source};
+use rb_core::module::{Destination, OverwriteTarget, Source};
 use rb_core::plan::{BackupMode, BackupPlan, IntegritySpec, PlanItem, Preflight};
 use rb_core::progress::Progress;
 use rb_core::session;
@@ -1258,6 +1258,168 @@ async fn rejected_plan_aborts() {
     });
     assert!(s.await.unwrap().is_err(), "source should see rejection");
     assert!(d.await.unwrap().is_err(), "dest should report rejection");
+}
+
+/// A destination opened with overwrite permission: what it would replace is
+/// named by `overwrite_target`, and its preflight says what is already there.
+struct OverwritingDest {
+    received: Arc<Mutex<Vec<u8>>>,
+}
+
+#[async_trait]
+impl Destination for OverwritingDest {
+    async fn validate(&self, _plan: &BackupPlan) -> Result<Preflight> {
+        Ok(Preflight::pass().check(
+            "exists",
+            true,
+            "'appdb' exists — will be overwritten (--overwrite)",
+        ))
+    }
+
+    fn overwrite_target(&self) -> Option<OverwriteTarget> {
+        Some(OverwriteTarget {
+            confirm: "db.example:5432".into(),
+            identity: vec![("server".into(), "db.example:5432".into())],
+            effect: "existing databases are dropped".into(),
+        })
+    }
+
+    async fn stream_in(&self, _plan: &BackupPlan, src: &mut dyn ChunkSource) -> Result<()> {
+        loop {
+            match src.next().await? {
+                ChunkEvent::Chunk { data, .. } => {
+                    self.received.lock().unwrap().extend_from_slice(&data)
+                }
+                ChunkEvent::ItemEnd { .. } => {}
+                ChunkEvent::End => return Ok(()),
+            }
+        }
+    }
+
+    async fn verify(
+        &self,
+        _plan: &BackupPlan,
+        evidence: &RestoreEvidence,
+    ) -> Result<VerificationReport> {
+        Ok(evidence.report("in-memory overwrite read-back"))
+    }
+}
+
+/// An accept policy sees the plan only, so it can never approve an overwrite:
+/// even one that says yes to everything is overruled, before anything is
+/// applied, and the source learns why.
+#[tokio::test]
+async fn an_overwrite_is_refused_by_a_policy_that_cannot_show_it() {
+    let ch = TestChannel::pair();
+    let src = MockSource {
+        fp: "stable".into(),
+        payload: vec![1u8; 16],
+    };
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let dst = OverwritingDest {
+        received: received.clone(),
+    };
+    let (p1, p2) = (Progress::default(), Progress::default());
+    let ch2 = ch.clone();
+    let s = tokio::spawn(async move { session::run_source(&src, &*ch, &p1).await });
+    let d = tokio::spawn(async move {
+        let mut yes = |_: &BackupPlan| true;
+        session::run_destination(&dst, &*ch2, &p2, &mut yes).await
+    });
+    let derr = d
+        .await
+        .unwrap()
+        .expect_err("an unconfirmed overwrite is refused");
+    assert!(
+        matches!(&derr, rb_core::error::BackupError::PlanRejected(reason)
+            if reason.contains("the overwrite was not confirmed")),
+        "got: {derr}"
+    );
+    let serr = s.await.unwrap().expect_err("the source sees the refusal");
+    assert!(
+        format!("{serr}").contains("the overwrite was not confirmed"),
+        "the source learns why: {serr}"
+    );
+    assert!(received.lock().unwrap().is_empty(), "nothing was applied");
+}
+
+/// A review sees the whole decision — the plan, the passing preflight with
+/// what the destination holds, and the overwrite target — and only its
+/// approval applies the plan; its refusal is reported as an unconfirmed
+/// overwrite on both peers.
+#[tokio::test]
+async fn a_reviewed_overwrite_is_shown_the_target_and_the_preflight() {
+    for confirmed in [true, false] {
+        let ch = TestChannel::pair();
+        let payload = vec![7u8; 64];
+        let src = MockSource {
+            fp: "stable".into(),
+            payload: payload.clone(),
+        };
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let dst = OverwritingDest {
+            received: received.clone(),
+        };
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (p1, p2) = (Progress::default(), Progress::default());
+        let ch2 = ch.clone();
+        let s = tokio::spawn(async move { session::run_source(&src, &*ch, &p1).await });
+        let log = seen.clone();
+        let d = tokio::spawn(async move {
+            let mut review = move |review: &session::PlanReview<'_>| {
+                log.lock().unwrap().push((
+                    review.overwrite.map(|target| target.confirm.clone()),
+                    review.preflight.checks.len(),
+                    review.plan.items.len(),
+                ));
+                std::future::ready(confirmed)
+            };
+            session::run_destination_reviewed(&dst, &*ch2, &p2, &mut review).await
+        });
+        let (source, destination) = (s.await.unwrap(), d.await.unwrap());
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [(Some("db.example:5432".to_string()), 1, 1)],
+            "the review is consulted once, with the target and the preflight"
+        );
+        if confirmed {
+            source.expect("source ok");
+            destination.expect("dest ok");
+            assert_eq!(*received.lock().unwrap(), payload);
+        } else {
+            let derr = destination.expect_err("a refused overwrite stops");
+            assert!(
+                format!("{derr}").contains("the overwrite was not confirmed"),
+                "{derr}"
+            );
+            assert!(source.is_err(), "the source sees the refusal");
+            assert!(received.lock().unwrap().is_empty(), "nothing was applied");
+        }
+    }
+}
+
+/// A destination that overwrites nothing is reviewed without a target, so a
+/// plain plan approval stays a plain plan approval.
+#[tokio::test]
+async fn a_plain_plan_is_reviewed_without_an_overwrite_target() {
+    let ch = TestChannel::pair();
+    let src = MockSource {
+        fp: "stable".into(),
+        payload: vec![3u8; 16],
+    };
+    let dst = MockDest {
+        received: Arc::new(Mutex::new(Vec::new())),
+    };
+    let (p1, p2) = (Progress::default(), Progress::default());
+    let ch2 = ch.clone();
+    let s = tokio::spawn(async move { session::run_source(&src, &*ch, &p1).await });
+    let d = tokio::spawn(async move {
+        let mut review =
+            |review: &session::PlanReview<'_>| std::future::ready(review.overwrite.is_none());
+        session::run_destination_reviewed(&dst, &*ch2, &p2, &mut review).await
+    });
+    s.await.unwrap().expect("source ok");
+    d.await.unwrap().expect("dest ok");
 }
 
 /// T-SESS3: a source that mutates during the run is caught by the audit.

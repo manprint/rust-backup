@@ -14,8 +14,10 @@ rust-backup filesystem source --to 127.0.0.1:7835 --channel fs --root /srv/data
 # destinazione: la root deve essere assente o vuota…
 rust-backup filesystem destination --to 127.0.0.1:7835 --channel fs --root /srv/restore --yes
 
-# …oppure --overwrite ne cancella il contenuto prima di ripristinare
-rust-backup filesystem destination --to 127.0.0.1:7835 --channel fs --root /srv/restore --yes --overwrite
+# …oppure --overwrite ne cancella il contenuto prima di ripristinare, confermato
+# con la radice stessa (al terminale, o in anticipo con --confirm-overwrite)
+rust-backup filesystem destination --to 127.0.0.1:7835 --channel fs --root /srv/restore --yes \
+  --overwrite --confirm-overwrite /srv/restore
 ```
 
 Se l'albero contiene file di utenti diversi da quello che esegue la
@@ -43,9 +45,9 @@ sudo rust-backup filesystem destination \
 | Flag | Variabile | Default | Lato | A cosa serve |
 |------|-----------|---------|------|--------------|
 | `--root <percorso>` | `RUST_BACKUP_ROOT` | — (obbligatorio) | entrambi | sorgente: directory da copiare. Destinazione: directory in cui ripristinare, che deve essere **assente o vuota** |
-| `--overwrite[=bool]` | `RUST_BACKUP_OVERWRITE` | falso | destinazione | se la root non è vuota, **cancella tutto il suo contenuto** dopo il preflight e prima del primo byte, poi ripristina. Vedi la sezione su `--overwrite` più sotto |
+| `--overwrite[=bool]` | `RUST_BACKUP_OVERWRITE` | falso | destinazione | se la root non è vuota, **cancella tutto il suo contenuto** dopo il preflight e prima del primo byte, poi ripristina. Va confermato con la radice. Vedi la sezione su `--overwrite` più sotto |
 | `--no-preserve-ownership[=bool]` | `RUST_BACKUP_NO_PRESERVE_OWNERSHIP` | falso (cioè: ownership preservata) | destinazione | rinuncia esplicita al ripristino di uid/gid. I file diventano dell'utente che esegue il processo; contenuti, permessi, date e link restano verificati |
-| `--allow-atime-updates[=bool]` | `RUST_BACKUP_ALLOW_ATIME_UPDATES` | falso | sorgente | accetta che la lettura aggiorni l'**access time** dei file. Serve solo quando il processo non è proprietario dei file e non ha `CAP_FOWNER`: in quel caso `O_NOATIME` viene rifiutato dal kernel e senza questo flag la corsa termina prima di trasferire qualsiasi byte |
+| `--allow-atime-updates[=bool]` | `RUST_BACKUP_ALLOW_ATIME_UPDATES` | falso | sorgente | accetta che la lettura aggiorni l'**access time** di file e directory. Serve solo quando il processo non è proprietario dei file o delle directory e non ha `CAP_FOWNER`: in quel caso `O_NOATIME` viene rifiutato dal kernel e senza questo flag la corsa termina prima di trasferire qualsiasi byte |
 | `--follow-symlinks[=bool]` | `RUST_BACKUP_FOLLOW_SYMLINKS` | falso | entrambi | **rifiutato da questa build**: seguire un link potrebbe uscire dalla root dichiarata e non preserverebbe il link come tale. I symlink vengono comunque copiati *come symlink* |
 | `--preserve-xattr[=bool]` | `RUST_BACKUP_PRESERVE_XATTR` | falso | entrambi | **rifiutato da questa build**: gli attributi estesi saranno supportati quando esisterà un'implementazione sicura compatibile con `forbid(unsafe_code)` |
 | `-P preserve_ownership=true\|false` | — | `true` | destinazione | stesso parametro di `--no-preserve-ownership`, ma con il nome positivo: è la forma usata nello YAML |
@@ -55,15 +57,21 @@ Qui `--carriers` è utile davvero: fino a **32**.
 
 ### Access time e `O_NOATIME`
 
-La sorgente apre ogni file con `O_NOATIME`, così una copia non lascia traccia
-nemmeno nell'access time. Il kernel concede `O_NOATIME` solo al proprietario del
-file (o a chi ha `CAP_FOWNER`): su un albero di file altrui la `open` risponde
-`EPERM` e leggerli **cambierebbe** il loro atime, cioè modificherebbe la
-sorgente. Senza il flag la corsa si ferma subito, durante la prima impronta:
+La sorgente apre ogni file con `O_NOATIME`, ed elenca ogni directory attraverso
+un descrittore aperto anch'esso con `O_NOATIME`: una copia non lascia traccia
+nemmeno nell'access time. Le directory contano quanto i file: elencarle è una
+lettura, e la sorgente lo fa tre volte per corsa (analisi, impronta prima e
+dopo). Il kernel concede `O_NOATIME` solo al proprietario (o a chi ha
+`CAP_FOWNER`): su un albero altrui la `open` risponde `EPERM` e la lettura
+**cambierebbe** l'atime, cioè modificherebbe la sorgente. Senza il flag la corsa
+si ferma subito, durante l'analisi o la prima impronta:
 
 ```text
 [Analyze] cannot open /srv/data/file.bin without updating its access time
 (O_NOATIME needs file ownership or CAP_FOWNER); run as the file owner or root,
+or pass --allow-atime-updates to accept atime changes on the source
+[Analyze] cannot list /srv/data/spool without updating its access time
+(O_NOATIME needs ownership or CAP_FOWNER); run as the directory owner or root,
 or pass --allow-atime-updates to accept atime changes on the source
 ```
 
@@ -74,6 +82,16 @@ flag la corsa prosegue e stampa una volta:
 ```text
 WARN atime updates on the source accepted by --allow-atime-updates
 ```
+
+Due limiti, documentati e non aggirabili dal programma:
+
+- l'**access time dei symlink** si sposta comunque: leggere la destinazione di
+  un link (`readlink`) aggiorna l'atime del link stesso e non esiste un
+  equivalente di `O_NOATIME`. Se anche questo non deve cambiare, fare il backup
+  attraverso un mount `noatime` (basta un bind mount in sola lettura con
+  `noatime`);
+- su **NFS** (e su alcuni filesystem FUSE) `O_NOATIME` è ignorato: l'atime lo
+  decide il server. Anche lì serve un mount `noatime`.
 
 ### File speciali
 
@@ -193,6 +211,14 @@ ogni voce contenuta nella root. Da sapere:
   quando il trasferimento comincia. Se il ripristino fallisce a metà, la root
   contiene un albero parziale non certificato; per ripetere basta rilanciare
   con `--overwrite`.
+
+L'overwrite va **confermato con la radice**, esattamente come passata a
+`--root` (`/srv/restore`, oppure il percorso relativo così come scritto): al
+terminale o in anticipo con `--confirm-overwrite /srv/restore`. Il riquadro di
+conferma mostra anche la directory reale in cui la radice si risolve quando
+differisce (percorso relativo, symlink in un componente intermedio). `--yes` da
+solo non basta. Dettagli in
+[Conferma dell'overwrite](02-trasporto.md#conferma-delloverwrite---overwrite).
 
 ## Interruzioni
 

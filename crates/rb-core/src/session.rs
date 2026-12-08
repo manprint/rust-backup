@@ -23,7 +23,7 @@ use crate::channel::{
 };
 use crate::error::{BackupError, Phase, Result};
 use crate::interrupt;
-use crate::module::{Destination, Source};
+use crate::module::{Destination, OverwriteTarget, Source};
 use crate::plan::{BackupMode, BackupPlan, Preflight};
 use crate::progress::{self, Progress, Stage};
 use crate::verification::{RestoreEvidence, VerificationReport};
@@ -959,6 +959,11 @@ pub async fn run_destination(
 
 /// Async form of [`run_destination`]. Interactive callers must use this so
 /// stdin reads can run in Tokio's blocking pool rather than stall I/O workers.
+///
+/// `accept` sees the plan only, so it cannot approve an overwrite: a
+/// destination whose [`Destination::overwrite_target`] is `Some` is refused
+/// here. A caller that shows the operator what will be overwritten uses
+/// [`run_destination_reviewed`].
 pub async fn run_destination_with_accept<F, Fut>(
     dest: &dyn Destination,
     channel: &dyn DataChannel,
@@ -969,13 +974,63 @@ where
     F: FnMut(&BackupPlan) -> Fut + Send,
     Fut: std::future::Future<Output = bool> + Send,
 {
+    run_destination_reviewed(dest, channel, progress, &mut |review: &PlanReview<'_>| {
+        let decision = match review.overwrite {
+            None => Some(accept(review.plan)),
+            Some(target) => {
+                warn!(
+                    destination = %target.confirm,
+                    "refusing an overwrite nobody confirmed: this caller cannot show the \
+                     operator what will be overwritten"
+                );
+                None
+            }
+        };
+        async move {
+            match decision {
+                Some(accepted) => accepted.await,
+                None => false,
+            }
+        }
+    })
+    .await
+}
+
+/// What the destination's operator decides on, once the preflight passed.
+pub struct PlanReview<'a> {
+    /// The plan the source sent.
+    pub plan: &'a BackupPlan,
+    /// The destination's preflight of that plan — passed, and including what
+    /// it found already there.
+    pub preflight: &'a Preflight,
+    /// What this run will overwrite, when the destination was opened with
+    /// overwrite permission ([`Destination::overwrite_target`]). A review that
+    /// approves the plan while this is `Some` approves the overwrite too, so
+    /// it must have been shown to (and confirmed by) the operator.
+    pub overwrite: Option<&'a OverwriteTarget>,
+}
+
+/// Run the DESTINATION side with a review that sees the whole decision: the
+/// plan, the passing preflight and the overwrite target (see [`PlanReview`]).
+/// `review` is only consulted when the preflight passes; `true` applies the
+/// plan.
+pub async fn run_destination_reviewed<F, Fut>(
+    dest: &dyn Destination,
+    channel: &dyn DataChannel,
+    progress: &Progress,
+    review: &mut F,
+) -> Result<BackupPlan>
+where
+    F: FnMut(&PlanReview<'_>) -> Fut + Send,
+    Fut: std::future::Future<Output = bool> + Send,
+{
     // Everything that can fail *after* the payload is on disk has to leave the
     // destination without an uncertified copy of the source, so the run is
     // wrapped here rather than at each of its return sites.
     let applied = ApplyState::default();
     let mut run = Box::pin(progress::scope(
         progress.clone(),
-        run_destination_applied(dest, channel, progress, accept, &applied),
+        run_destination_applied(dest, channel, progress, review, &applied),
     ));
     let outcome = tokio::select! {
         biased;
@@ -1055,11 +1110,11 @@ async fn run_destination_applied<F, Fut>(
     dest: &dyn Destination,
     channel: &dyn DataChannel,
     progress: &Progress,
-    accept: &mut F,
+    review: &mut F,
     applied: &ApplyState,
 ) -> Result<BackupPlan>
 where
-    F: FnMut(&BackupPlan) -> Fut + Send,
+    F: FnMut(&PlanReview<'_>) -> Fut + Send,
     Fut: std::future::Future<Output = bool> + Send,
 {
     // 1. Consumer opens the substream and receives the plan.
@@ -1121,13 +1176,23 @@ where
         }
     }
 
-    // 3. Decide: preflight must pass AND the accept policy must approve.
-    let approved = preflight.ok && accept(&plan).await;
+    // 3. Decide: preflight must pass AND the review must approve — the
+    // overwrite included, when the destination was opened with one.
+    let overwrite = dest.overwrite_target();
+    let approved = preflight.ok
+        && review(&PlanReview {
+            plan: &plan,
+            preflight: &preflight,
+            overwrite: overwrite.as_ref(),
+        })
+        .await;
     // The failed checks themselves, on both peers: the WARN lines above are on
     // the destination only, and the source learns the reason from this ack.
     let failed_checks = failed_check_summary(&preflight);
     let reason = if !preflight.ok {
         format!("destination preflight failed: {failed_checks}")
+    } else if !approved && overwrite.is_some() {
+        "rejected by operator: the overwrite was not confirmed".to_string()
     } else if !approved {
         "rejected by operator".to_string()
     } else {

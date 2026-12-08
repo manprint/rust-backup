@@ -1,5 +1,91 @@
 # Changelog
 
+## Unreleased
+
+**Upgrade both peers together.** A PostgreSQL source of this release renders
+every catalog definition schema-qualified (see *Security*), and a destination
+verifies against that rendering: a plan from an older source is refused at
+preflight (`catalog_rendering`), and an older destination would fail the
+read-back of a newer plan. **Automation that restores with `--overwrite` must
+add `--confirm-overwrite <destination>`** (see *Changed*).
+
+### Changed
+
+- **destination (all modules):** `--overwrite` is confirmed by naming the
+  destination it replaces, and `--yes` / `auto_accept` no longer confirm it.
+  After preflight the destination shows what it is about to overwrite —
+  module, server/bucket/root, account, and what overwriting does on that
+  backend — next to the source the plan comes from and what preflight found,
+  and the operator types the destination's name back: `host:port`
+  (PostgreSQL, MongoDB), the bucket (S3), the root as configured (filesystem).
+  Unattended runs pass it ahead with `--confirm-overwrite <name>`
+  (`RUST_BACKUP_CONFIRM_OVERWRITE`, `confirm_overwrite:` in a session target).
+  A name that does not match, or no name and no terminal, stops the run with
+  exit `2` before the transport opens and before anything is touched; a typed
+  answer that is not the name rejects the plan (exit `4`, `the overwrite was
+  not confirmed` on both peers). A destination whose parameters point at the
+  wrong cluster — or at the source — is caught there instead of after the drop.
+  Modules describe their target through the new
+  `Destination::overwrite_target` (default: nothing to confirm); library
+  callers use `session::run_destination_reviewed`, and the older
+  `run_destination` / `run_destination_with_accept`, which cannot show the
+  target, refuse every overwrite.
+- **postgres:** a guard refusal names its reason —
+  `I-IMMUT guard refused a statement on the source (LOWER( is outside the
+  function allowlist): …`.
+
+### Security
+
+- **postgres (source):** code planted in the source database by its owner no
+  longer runs inside the backup's read-only session, where it could turn the
+  session read-write with `set_config` (reproduced on PostgreSQL 16 with a role
+  holding only `pg_read_all_data`). The session pins
+  `search_path=pg_catalog,pg_temp` in its startup options, which outrank
+  `ALTER DATABASE/ROLE … SET` — a `public.md5` shadowing the built-in through
+  the database's `search_path` used to run for every row of the fingerprint;
+  rows are hashed as `md5(ROW(t.*)::text)`, which no user-defined cast of the
+  table's row type can intercept; and `row_security=off`, so a table whose
+  row-level-security policy applies to the backup role fails the run instead of
+  evaluating the policy (the owner's code) and silently copying a subset.
+  Such tables need a role that bypasses RLS (owner, superuser, `BYPASSRLS`).
+  Side effect: definitions are rendered schema-qualified (`public.t`).
+- **postgres (source):** the statement guard checks functions against an
+  **allowlist** of the 28 the source calls, instead of a deny list that let
+  `set_config`, `pg_notify`, `lo_from_bytea` / `lo_put`, advisory locks,
+  `pg_stat_reset` and `pg_create_logical_replication_slot` through — most of
+  which a read-only transaction does not stop. `SET`, `RESET`, `ANALYZE`,
+  `LISTEN`, `NOTIFY`, `DISCARD`, `SHARE` (row locks) and others joined the
+  statement deny list; sessions pin `standard_conforming_strings=on`, which the
+  guard's literal parsing assumes. A census test feeds every SQL statement of
+  the source modules through the guard. An extension configuration table whose
+  registered condition calls a function outside the allowlist is now refused,
+  naming the function.
+- **postgres (destination):** the read-back's row counts call
+  `pg_catalog.count` and view definitions are re-rendered under a pinned
+  `search_path`, so code planted in a restored database does not run as the
+  destination admin either.
+- **filesystem (source):** the walk lists directories through a descriptor
+  opened with `O_NOATIME` (and `O_NOFOLLOW` below the root). Listing is a read:
+  each of the three walks of a run used to move the access time of every
+  directory of the source tree. A directory the process may not open that way
+  is refused like such a file, unless `--allow-atime-updates`. Symlink access
+  times still move (`readlink` has no `O_NOATIME`), and NFS ignores the flag:
+  both are documented limits.
+
+### Tests
+
+- **e2e:** `rb_atime_manifest` was blind — it listed directories to find them,
+  moving the atimes it measured, and under `relatime` a read shortly after the
+  fixture was written left no trace. `rb_atime_prepare` now lists once and ages
+  every atime three days back, and the manifest only `lstat`s; the filesystem
+  matrix gains `M-FS-32/root-pass` and the `--overwrite` confirmation rows; the
+  PostgreSQL matrix gains T-IMMUT-PG-HIJACK and T-IMMUT-PG-RLS.
+
+### Docs
+
+- PostgreSQL: the source's temporary-file spill for the sorted data stream is
+  sized, with `temp_tablespaces` / `temp_file_limit` as the controls.
+
 ## 0.2.1 — release (2026-11-20)
 
 - **postgres:** the foreign-data probe reads the `pg_user_mappings` view

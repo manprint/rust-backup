@@ -3,7 +3,10 @@
 1:1 copy of a directory tree from source to an empty destination root over the
 streaming channel. The destination must be absent or empty, unless
 `overwrite=true` (`--overwrite`): then every existing entry under the root is
-deleted after preflight and before the first payload byte. The root directory
+deleted after preflight and before the first payload byte. The overwrite is
+confirmed by naming the root exactly as configured — typed at the prompt, which
+also shows the directory a relative or symlinked path resolves to, or given
+ahead with `--confirm-overwrite`; `--yes` never confirms it. The root directory
 itself stays (it may be a mount point); entries are classified without following
 links, so a symlink is unlinked and never traversed, and nothing outside the
 root is touched. A symlinked root, a non-directory root and `/` are refused.
@@ -21,7 +24,7 @@ root is touched. A symlinked root, a non-directory root and `/` are refused.
 | unix sockets | **refused while analyzing** | — | — |
 | **uid / gid (ownership)** | always (recorded in plan) | **only when privileged** | **root or `CAP_CHOWN`** |
 | xattrs | not yet supported | not yet supported | — |
-| **access time (atime) of the source** | left untouched (`O_NOATIME`) | — | **file ownership or `CAP_FOWNER`**; without it the run fails unless `--allow-atime-updates` is passed |
+| **access time (atime) of the source** | left untouched (`O_NOATIME`, files **and** directories); symlinks excepted, see Current limits | — | **ownership or `CAP_FOWNER`** of every file and directory; without it the run fails unless `--allow-atime-updates` is passed |
 
 On privileged restores ownership is applied before the final permission bits:
 POSIX `chown` clears setuid/setgid on regular files, so the reverse order would
@@ -146,23 +149,35 @@ adversarially deep tree would abort the process rather than return an error.
 
 ## Immutability
 
-Files are read with `O_RDONLY` and `O_NOATIME`, so a backup leaves even the
-access times untouched. The kernel allows `O_NOATIME` only to the file owner or
-to a process with `CAP_FOWNER`; for anything else it answers `EPERM`, and
-reading the file would move its atime — a change to the source. That is a
-failure, not a fallback:
+Files are read with `O_RDONLY` and `O_NOATIME`, and directories are listed
+through a descriptor opened `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NOATIME`,
+so a backup leaves even the access times untouched. Directories matter as much
+as files: listing one is a read (`getdents`), the walk lists every directory of
+the tree on each of the three source passes (analyze, fingerprint before and
+after), and through a plain descriptor each of them moved the directory's atime
+— on a `relatime` mount whenever it was older than a day or not newer than the
+directory's mtime/ctime. The kernel allows `O_NOATIME` only to the owner or to a
+process with `CAP_FOWNER`; for anything else it answers `EPERM`, and the read
+would move the atime — a change to the source. That is a failure, not a
+fallback:
 
 ```text
 [Analyze] cannot open /srv/data/file.bin without updating its access time
 (O_NOATIME needs file ownership or CAP_FOWNER); run as the file owner or root,
+or pass --allow-atime-updates to accept atime changes on the source
+[Analyze] cannot list /srv/data/spool without updating its access time
+(O_NOATIME needs ownership or CAP_FOWNER); run as the directory owner or root,
 or pass --allow-atime-updates to accept atime changes on the source
 ```
 
 The refusal comes from the first fingerprint, so it lands before any byte is
 transferred and nothing on either host has been touched. Run as the owner or as
 root, or pass `--allow-atime-updates` to accept the atime change explicitly —
-with the flag the run continues and warns once,
-`atime updates on the source accepted by --allow-atime-updates`.
+with the flag the run continues and warns once, for files and directories
+alike, `atime updates on the source accepted by --allow-atime-updates`.
+
+The destination's read-back of its own tree lists without `O_NOATIME`: its
+access times are not part of the contract.
 
 Nothing on the source is written, and the run is bracketed by two fingerprints
 over paths, metadata, link targets and contents. The vector list, the
@@ -217,9 +232,19 @@ certify a tree whose contents had been rewritten in place.
 - `--preserve-xattr` is rejected for now. The module uses only safe `std` +
   `nix` APIs under the workspace `forbid(unsafe_code)` rule; xattr support will
   be added when a safe implementation fits that constraint.
-- Regular file reads use Linux `O_NOATIME`. If the caller neither owns the file
-  nor holds `CAP_FOWNER`, the kernel rejects that flag and the run fails unless
-  `--allow-atime-updates` accepts the access-time change (see "Immutability").
+- Regular file reads and directory listings use Linux `O_NOATIME`. If the
+  caller neither owns the file or directory nor holds `CAP_FOWNER`, the kernel
+  rejects that flag and the run fails unless `--allow-atime-updates` accepts
+  the access-time change (see "Immutability").
+- **Symlink access times move.** Recording a link's target is a `readlink(2)`,
+  which touches the link's own atime and has no `O_NOATIME` equivalent; the
+  mount's `relatime`/`noatime` options are the only control. Back up through a
+  `noatime` mount (a read-only `noatime` bind mount of the tree will do) if
+  even that must not change. Files and directories are unaffected.
+- **`O_NOATIME` is advisory on some filesystems.** NFS clients ignore it (the
+  server decides the atime), as do some FUSE filesystems; there a backup can
+  move access times whatever the flags. Mount such sources `noatime`, or accept
+  it explicitly.
 - The destination root's own metadata is never restored (see above).
 - **Sparse files are restored dense.** A file with holes comes back with the
   same size and byte-for-byte the same content — the holes read as zeros, and

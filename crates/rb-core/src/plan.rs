@@ -150,7 +150,7 @@ pub const RENDER_SUMMARY_ITEMS: usize = 50;
 /// Plan text is the peer's, and item names are whatever the source backend
 /// holds: a file called `x\nRESTORE VERIFIED` must not print a line of its own
 /// in the log an operator reads, nor drive the terminal with escape sequences.
-fn printable(text: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn printable(text: &str) -> std::borrow::Cow<'_, str> {
     if text.chars().any(char::is_control) {
         text.chars()
             .flat_map(|c| {

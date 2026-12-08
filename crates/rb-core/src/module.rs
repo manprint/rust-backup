@@ -17,7 +17,7 @@ use serde::de::DeserializeOwned;
 
 use crate::channel::{ChunkSink, ChunkSource};
 use crate::error::{BackupError, Result};
-use crate::plan::{BackupPlan, Preflight};
+use crate::plan::{printable, BackupPlan, Preflight};
 use crate::verification::{RestoreEvidence, VerificationReport};
 
 /// Opaque per-target parameter bag (merged from CLI/env/yaml). Each module
@@ -99,6 +99,21 @@ pub trait Destination: Send + Sync {
         false
     }
 
+    /// The destination this run may overwrite, when it was opened with
+    /// overwrite permission (`--overwrite`); `None` otherwise, and always for a
+    /// module that never replaces anything it did not create (the default).
+    ///
+    /// Overwriting is the one step of a restore that cannot be undone, and the
+    /// one a destination pointed at the wrong server — or at the source — turns
+    /// into a loss. So the operator confirms this target by name before the
+    /// session applies anything: typing [`OverwriteTarget::confirm`] at the
+    /// prompt, or passing it ahead of time (`--confirm-overwrite`). Only
+    /// [`crate::session::run_destination_reviewed`] can approve a plan for a
+    /// destination that returns `Some` here.
+    fn overwrite_target(&self) -> Option<OverwriteTarget> {
+        None
+    }
+
     /// Apply the streamed payload to reach 1:1 with the source. No temp files.
     async fn stream_in(&self, plan: &BackupPlan, src: &mut dyn ChunkSource) -> Result<()>;
 
@@ -119,6 +134,99 @@ pub trait Destination: Send + Sync {
     /// by construction: the run already failed and its error is the real
     /// outcome, so this cannot return one. Default: nothing to undo.
     async fn abandon(&self) {}
+}
+
+/// The destination an overwrite will replace, described for the operator who
+/// confirms it (see [`Destination::overwrite_target`]). It names *where* — the
+/// server, bucket or directory the parameters point at — and never carries a
+/// credential, because all of it is printed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverwriteTarget {
+    /// What the operator types to confirm, and what `--confirm-overwrite` must
+    /// equal: the destination's own name as configured — `host:port`, a
+    /// bucket, a directory. Short, and checked exactly.
+    pub confirm: String,
+    /// `(label, value)` lines identifying the destination: server, account,
+    /// bucket and prefix, directory.
+    pub identity: Vec<(String, String)>,
+    /// What overwriting does on this backend, in a sentence or two.
+    pub effect: String,
+}
+
+/// At most this many preflight findings are listed in the confirmation; the
+/// rest are counted (a MongoDB plan has one check per collection).
+const CONFIRMATION_CHECKS: usize = 20;
+
+impl OverwriteTarget {
+    /// Whether `answer` confirms this target: the [`OverwriteTarget::confirm`]
+    /// text, exactly, ignoring only the whitespace around it.
+    pub fn is_confirmed_by(&self, answer: &str) -> bool {
+        !self.confirm.is_empty() && answer.trim() == self.confirm
+    }
+
+    /// The confirmation block: the destination that will be overwritten, the
+    /// source it will be replaced with, and what the destination's preflight
+    /// found there. Every peer-supplied text is made printable, so a plan
+    /// cannot rewrite the operator's terminal while asking for consent.
+    pub fn render_confirmation(
+        &self,
+        module: &str,
+        plan: &BackupPlan,
+        preflight: &Preflight,
+    ) -> String {
+        const RULE: &str =
+            "==========================================================================";
+        let width = self
+            .identity
+            .iter()
+            .map(|(label, _)| label.chars().count())
+            .chain(["module".len(), "effect".len()])
+            .max()
+            .unwrap_or(0);
+        let line = |out: &mut String, label: &str, value: &str| {
+            out.push_str(&format!("    {label:<width$}  {}\n", printable(value)));
+        };
+        let mut out = String::new();
+        out.push_str(&format!(
+            "{RULE}\n  OVERWRITE — CONFIRM THE DESTINATION\n{RULE}\n"
+        ));
+        out.push_str(
+            "  This restore runs with --overwrite: it DELETES or REPLACES data on the\n  \
+             destination below, as its effect line says. Check that these are the\n  \
+             server, account and location you mean to overwrite.\n\n",
+        );
+        out.push_str("  DESTINATION  (will be overwritten)\n");
+        line(&mut out, "module", module);
+        for (label, value) in &self.identity {
+            line(&mut out, label, value);
+        }
+        line(&mut out, "effect", &self.effect);
+        out.push_str("\n  SOURCE  (what it will be replaced with, as the source describes it)\n");
+        out.push_str(&format!("    {}\n", printable(&plan.source_summary)));
+        out.push_str(&format!(
+            "    {} item(s), about {}, plan created {}\n",
+            plan.items.len(),
+            crate::plan::human_bytes(plan.estimated_bytes),
+            printable(&plan.created_at)
+        ));
+        out.push_str("\n  FOUND ON THE DESTINATION  (preflight)\n");
+        for check in preflight.checks.iter().take(CONFIRMATION_CHECKS) {
+            out.push_str(&format!(
+                "    {} {}: {}\n",
+                if check.passed { "-" } else { "!" },
+                printable(&check.name),
+                printable(&check.detail)
+            ));
+        }
+        if preflight.checks.len() > CONFIRMATION_CHECKS {
+            out.push_str(&format!(
+                "    … and {} more check(s), in the log above\n",
+                preflight.checks.len() - CONFIRMATION_CHECKS
+            ));
+        }
+        out.push_str(RULE);
+        out
+    }
 }
 
 /// A backup-capable backend type. One instance per module, registered once.
@@ -150,6 +258,121 @@ pub trait BackupModule: Send + Sync {
 
     /// Open a read-write destination from connection params.
     async fn open_destination(&self, params: &TargetParams) -> Result<Box<dyn Destination>>;
+}
+
+#[cfg(test)]
+mod overwrite_tests {
+    use super::OverwriteTarget;
+    use crate::plan::{BackupMode, BackupPlan, IntegritySpec, PlanItem, Preflight};
+
+    fn target(confirm: &str) -> OverwriteTarget {
+        OverwriteTarget {
+            confirm: confirm.into(),
+            identity: vec![
+                ("server".into(), "db.example:5432".into()),
+                ("user".into(), "restore".into()),
+            ],
+            effect: "existing databases are DROPPED".into(),
+        }
+    }
+
+    fn plan(summary: &str) -> BackupPlan {
+        BackupPlan {
+            format_version: crate::plan::PLAN_FORMAT_VERSION,
+            module: "postgres".into(),
+            mode: BackupMode::Copy1to1,
+            created_at: "2026-12-08T10:00:00Z".into(),
+            source_summary: summary.into(),
+            items: vec![PlanItem {
+                id: 1,
+                ordinal: 0,
+                kind: "table".into(),
+                name: "public.t".into(),
+                estimated_bytes: 3 * 1024 * 1024,
+                meta: serde_json::Value::Null,
+            }],
+            estimated_bytes: 3 * 1024 * 1024,
+            integrity: IntegritySpec::default(),
+            payload: serde_json::json!({}),
+        }
+    }
+
+    /// Only the destination's own name confirms it — exactly, around
+    /// whitespace aside — and an empty name can never be confirmed.
+    #[test]
+    fn only_the_exact_name_confirms_an_overwrite() {
+        let target = target("db.example:5432");
+        assert!(target.is_confirmed_by("db.example:5432"));
+        assert!(target.is_confirmed_by("  db.example:5432\n"));
+        for wrong in [
+            "yes",
+            "y",
+            "",
+            "db.example",
+            "DB.EXAMPLE:5432",
+            "db.example:54321",
+        ] {
+            assert!(!target.is_confirmed_by(wrong), "{wrong:?} must not confirm");
+        }
+        let nameless = super::OverwriteTarget {
+            confirm: String::new(),
+            ..target
+        };
+        assert!(!nameless.is_confirmed_by(""));
+        assert!(!nameless.is_confirmed_by("  \n"));
+    }
+
+    /// The confirmation names the destination, the source and what is there;
+    /// peer-supplied text cannot drive the terminal, and a long preflight is
+    /// cut to a readable list with the rest counted.
+    #[test]
+    fn the_confirmation_shows_destination_source_and_findings_printably() {
+        let mut preflight = Preflight::pass();
+        for n in 0..25 {
+            preflight = preflight.check(
+                format!("exists:{n}"),
+                true,
+                format!("'db{n}' exists — will be overwritten (--overwrite)"),
+            );
+        }
+        let hostile = plan("PostgreSQL 16 cluster\x1b[2J\x1b]0;owned\x07\nDESTINATION fake");
+        let shown = target("db.example:5432").render_confirmation("postgres", &hostile, &preflight);
+
+        for expected in [
+            "OVERWRITE — CONFIRM THE DESTINATION",
+            "db.example:5432",
+            "restore",
+            "existing databases are DROPPED",
+            "postgres",
+            "1 item(s), about 3.00 MiB",
+            "2026-12-08T10:00:00Z",
+            "'db0' exists",
+            "'db19' exists",
+            "and 5 more check(s)",
+        ] {
+            assert!(
+                shown.contains(expected),
+                "missing {expected:?} in:\n{shown}"
+            );
+        }
+        assert!(!shown.contains("'db20' exists"), "{shown}");
+        assert!(
+            !shown.chars().any(|c| c.is_control() && c != '\n'),
+            "a control character reached the terminal:\n{shown}"
+        );
+        assert!(
+            shown.contains("cluster\\u{1b}[2J") && shown.contains("\\nDESTINATION fake"),
+            "the source's text is escaped, on its own line:\n{shown}"
+        );
+        let destination = shown
+            .find("DESTINATION  (will be overwritten)")
+            .expect("heading");
+        let source = shown.find("SOURCE  (").expect("heading");
+        assert!(
+            destination < source,
+            "the destination comes first:\n{shown}"
+        );
+    }
 }
 
 #[cfg(test)]

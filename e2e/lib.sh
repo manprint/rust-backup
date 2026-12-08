@@ -278,19 +278,46 @@ for base, dirs, names in os.walk(root, topdown=True, followlinks=False):
 PY
 }
 
-rb_atime_manifest() {
-  python3 - "$1" <<'PY'
-import os, sys
-root = os.path.abspath(sys.argv[1])
-rows = []
+# Source access times, measured so that a read by the tool cannot go unseen
+# (T-FS-ATIME). Two traps made the previous manifest blind:
+#  - it found the entries by listing every directory, and listing a directory
+#    is the very read that moves its atime — the measurement updated what it
+#    measured, before the tool ever ran;
+#  - under `relatime` (the usual default) a read moves an atime only when it is
+#    not newer than mtime/ctime or older than a day, so after the fixture was
+#    written, or digested, a read by the tool left no trace at all.
+# So `rb_atime_prepare` lists the tree ONCE, into a NUL-separated path list,
+# and ages every atime three days back (mtime untouched; the fingerprint and
+# `rb_tree_digest` never look at atime or ctime). `rb_atime_manifest` then
+# only lstat()s that list. Take the manifests around the run, and before any
+# `rb_tree_digest` of the same tree, which reads everything.
+# Symlinks are left out: readlink(2) touches a link's own atime and has no
+# O_NOATIME, so recording link targets moves them by necessity (a documented
+# limit, docs/modules/FILESYSTEM.md).
+rb_atime_prepare() { # root path-list
+  python3 - "$1" "$2" <<'PY'
+import os, sys, time
+root = os.fsencode(os.path.abspath(sys.argv[1]))
+aged = time.time_ns() - 3 * 86400 * 10**9
+paths = [root]
 for base, dirs, names in os.walk(root, topdown=True, followlinks=False):
     dirs.sort(); names.sort()
-    for name in dirs + names:
-        path = os.path.join(base, name)
-        st = os.lstat(path)
-        rows.append((os.path.relpath(path, root), st.st_atime_ns))
-for path, atime in rows:
-    print(f"{path}\t{atime}")
+    paths += [os.path.join(base, name) for name in dirs + names]
+paths = [path for path in paths if not os.path.islink(path)]
+for path in paths:
+    os.utime(path, ns=(aged, os.lstat(path).st_mtime_ns), follow_symlinks=False)
+with open(sys.argv[2], "wb") as out:
+    out.write(b"\0".join(paths))
+PY
+}
+
+rb_atime_manifest() { # path-list (from rb_atime_prepare)
+  python3 - "$1" <<'PY'
+import os, sys
+with open(sys.argv[1], "rb") as listed:
+    paths = [path for path in listed.read().split(b"\0") if path]
+for path in paths:
+    print(f"{os.fsdecode(path)!r}\t{os.lstat(path).st_atime_ns}")
 PY
 }
 

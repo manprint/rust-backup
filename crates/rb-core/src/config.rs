@@ -94,9 +94,15 @@ pub struct TargetSpec {
     #[serde(default)]
     pub params: serde_json::Value,
     /// Auto-accept the plan (skip the interactive `yes` prompt) on the
-    /// destination side. Source-side ignored.
+    /// destination side. Source-side ignored. It never confirms an overwrite.
     #[serde(default)]
     pub auto_accept: bool,
+    /// Destination with `overwrite`: the destination it will overwrite, named
+    /// ahead of time (`host:port`, bucket, root — as the confirmation prompt
+    /// shows it). Required for an overwrite without an operator at a terminal;
+    /// a name that is not this destination's stops the run before it connects.
+    #[serde(default)]
+    pub confirm_overwrite: Option<String>,
 }
 
 impl fmt::Debug for TargetSpec {
@@ -107,6 +113,7 @@ impl fmt::Debug for TargetSpec {
             .field("transport", &self.transport)
             .field("params", &"[REDACTED]")
             .field("auto_accept", &self.auto_accept)
+            .field("confirm_overwrite", &self.confirm_overwrite)
             .finish()
     }
 }
