@@ -9,7 +9,7 @@
 //! could `PutObject`.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use aws_sdk_s3::operation::get_bucket_location::builders::GetBucketLocationFluentBuilder;
@@ -21,8 +21,10 @@ use aws_sdk_s3::operation::get_object_tagging::builders::GetObjectTaggingFluentB
 use aws_sdk_s3::operation::head_object::builders::HeadObjectFluentBuilder;
 use aws_sdk_s3::operation::list_objects_v2::builders::ListObjectsV2FluentBuilder;
 use aws_sdk_s3::Client;
-use futures_util::stream::{self, StreamExt, TryStreamExt};
+use futures_util::stream::FuturesOrdered;
+use futures_util::stream::{self, StreamExt};
 use tokio::io::AsyncRead;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use rb_core::channel::{ChunkSink, MAX_PLAN_ITEMS};
 use rb_core::error::{BackupError, Phase, Result};
@@ -32,7 +34,8 @@ use rb_core::wire::CHUNK_SIZE;
 
 use crate::{
     acl_is_owner_only_full_control, canonical_policy_bytes, client, decode_plan, http_status,
-    now_rfc3339, read_resuming, sdk_error, unsupported_object_features, S3Object, S3Params, S3Plan,
+    now_rfc3339, pipeline_permits, read_resuming, sdk_error, unsupported_object_features,
+    AbortOnDrop, S3Object, S3Params, S3Plan, PIPELINE_BUDGET_KIB, PIPELINE_OBJECT_BYTES,
     REQUEST_CONCURRENCY,
 };
 
@@ -45,6 +48,10 @@ use crate::{
 /// accessor for the inner client either, so the read side of this crate cannot
 /// reach one (I-IMMUT, layer 1). The names of the operations it refuses are in
 /// `scripts/source_readonly_lint.sh`, which greps this file for them.
+///
+/// `Clone` hands out another read-only handle on the same client (the SDK
+/// client is reference-counted), for the transfer's read-ahead tasks.
+#[derive(Clone)]
 pub(crate) struct ReadOnlyS3 {
     inner: Client,
 }
@@ -176,40 +183,189 @@ impl S3Source {
         }
     }
 
-    /// Open the body of `object` from byte `at`.
-    ///
-    /// `If-Match` pins the read to the object the plan describes. An object
-    /// replaced since analysis used to stream its new bytes under the old
-    /// catalog entry, and only the post-run audit, after the whole transfer,
-    /// said the source had changed. A resumed read (`at > 0`) carries the same
-    /// condition, so it can only continue the object it started.
-    async fn open_body(&self, object: &S3Object, at: u64) -> Result<impl AsyncRead + Unpin> {
-        let response = self
-            .s3
-            .get_object()
-            .bucket(&self.params.bucket)
-            .key(&object.key)
-            .set_if_match(object.etag.clone())
-            .set_range((at > 0).then(|| format!("bytes={at}-")))
-            .send()
-            .await
-            .map_err(|error| {
-                if http_status(&error) == Some(412) {
-                    BackupError::SourceMutated(format!(
-                        "S3 object {:?} changed after the plan was made (ETag no longer {})",
-                        object.key,
-                        object.etag.as_deref().unwrap_or("?")
-                    ))
-                } else {
-                    sdk_error(
-                        Phase::Transfer,
-                        format!("get S3 object {:?}", object.key),
-                        error,
-                    )
-                }
-            })?;
-        Ok(response.body.into_async_read())
+    /// Send one large object, read in `buffer`-sized steps straight onto the
+    /// wire: its memory is one wire chunk, whatever its size.
+    async fn stream_object(
+        &self,
+        item: &PlanItem,
+        object: &S3Object,
+        buffer: &mut [u8],
+        sink: &mut dyn ChunkSink,
+    ) -> Result<()> {
+        let bucket = self.params.bucket.as_str();
+        let mut body = open_body(&self.s3, bucket, object, 0).await?;
+        let mut hasher = blake3::Hasher::new();
+        let mut offset = 0_u64;
+        let mut resumes = 0_u32;
+        loop {
+            let read = read_object(
+                &self.s3,
+                bucket,
+                object,
+                &mut body,
+                buffer,
+                offset,
+                &mut resumes,
+            )
+            .await?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+            sink.send_chunk(item.id, offset, &buffer[..read]).await?;
+            offset += read as u64;
+        }
+        if offset != item.estimated_bytes {
+            return Err(BackupError::phase(
+                Phase::Transfer,
+                format!("S3 object {:?} changed size during transfer", object.key),
+            ));
+        }
+        let digest = hasher.finalize().to_hex();
+        sink.finish_item(item.id, offset, digest.as_ref()).await
     }
+}
+
+/// Open the body of `object` from byte `at`.
+///
+/// `If-Match` pins the read to the object the plan describes. An object
+/// replaced since analysis used to stream its new bytes under the old catalog
+/// entry, and only the post-run audit, after the whole transfer, said the
+/// source had changed. A resumed read (`at > 0`) carries the same condition, so
+/// it can only continue the object it started.
+async fn open_body(
+    s3: &ReadOnlyS3,
+    bucket: &str,
+    object: &S3Object,
+    at: u64,
+) -> Result<ObjectBody> {
+    let response = s3
+        .get_object()
+        .bucket(bucket)
+        .key(&object.key)
+        .set_if_match(object.etag.clone())
+        .set_range((at > 0).then(|| format!("bytes={at}-")))
+        .send()
+        .await
+        .map_err(|error| {
+            if http_status(&error) == Some(412) {
+                BackupError::SourceMutated(format!(
+                    "S3 object {:?} changed after the plan was made (ETag no longer {})",
+                    object.key,
+                    object.etag.as_deref().unwrap_or("?")
+                ))
+            } else {
+                sdk_error(
+                    Phase::Transfer,
+                    format!("get S3 object {:?}", object.key),
+                    error,
+                )
+            }
+        })?;
+    Ok(Box::new(response.body.into_async_read()))
+}
+
+/// An object body being read. Boxed so that a resumed body has the same type
+/// as the one it replaces, wherever it was opened.
+type ObjectBody = Box<dyn AsyncRead + Unpin + Send>;
+
+/// Read the next `buffer.len()` bytes (or fewer, at the end) of `object` from
+/// `body`, which starts at byte `offset`, reopening it where it broke — only
+/// when the plan recorded an ETag, since nothing else pins a resumed range to
+/// the object the first bytes came from.
+async fn read_object(
+    s3: &ReadOnlyS3,
+    bucket: &str,
+    object: &S3Object,
+    body: &mut ObjectBody,
+    buffer: &mut [u8],
+    offset: u64,
+    resumes: &mut u32,
+) -> Result<usize> {
+    read_resuming(
+        body,
+        buffer,
+        offset,
+        object.size,
+        resumes,
+        |at| async move {
+            if object.etag.is_none() {
+                return Ok(None);
+            }
+            open_body(s3, bucket, object, at).await.map(Some)
+        },
+        |e| {
+            BackupError::phase(
+                Phase::Transfer,
+                format!("read S3 object {:?}: {e}", object.key),
+            )
+        },
+    )
+    .await
+}
+
+/// Read one small object whole, for the transfer pipeline. Exactly
+/// `object.size` bytes or an error: a body that ends early or runs on means
+/// the object is no longer the one the plan describes.
+async fn fetch_whole(s3: ReadOnlyS3, bucket: String, object: S3Object) -> Result<Vec<u8>> {
+    let size = usize::try_from(object.size).map_err(|_| {
+        BackupError::phase(
+            Phase::Transfer,
+            format!("S3 object {:?} is too large to read whole", object.key),
+        )
+    })?;
+    let mut whole = vec![0_u8; size];
+    let mut body = open_body(&s3, &bucket, &object, 0).await?;
+    let mut filled = 0;
+    let mut resumes = 0_u32;
+    while filled < size {
+        let read = read_object(
+            &s3,
+            &bucket,
+            &object,
+            &mut body,
+            &mut whole[filled..],
+            filled as u64,
+            &mut resumes,
+        )
+        .await?;
+        if read == 0 {
+            break;
+        }
+        filled += read;
+    }
+    // One byte past the declared end must not exist.
+    let mut beyond = [0_u8; 1];
+    let extra = read_object(
+        &s3,
+        &bucket,
+        &object,
+        &mut body,
+        &mut beyond,
+        filled as u64,
+        &mut resumes,
+    )
+    .await?;
+    if filled != size || extra != 0 {
+        return Err(BackupError::phase(
+            Phase::Transfer,
+            format!("S3 object {:?} changed size during transfer", object.key),
+        ));
+    }
+    Ok(whole)
+}
+
+/// What the transfer pipeline hands the sender for one plan item (by its
+/// index in the plan), in plan order.
+enum Ahead {
+    /// A small object, already read whole, with the budget it occupies.
+    Fetched {
+        index: usize,
+        body: Vec<u8>,
+        _permit: OwnedSemaphorePermit,
+    },
+    /// A large object, streamed by the sender itself.
+    Stream { index: usize },
 }
 
 /// How a failed `GetBucketPolicy` is taken.
@@ -255,55 +411,93 @@ impl Source for S3Source {
 
     async fn stream_out(&self, plan: &BackupPlan, sink: &mut dyn ChunkSink) -> Result<()> {
         let payload = decode_plan(plan, Phase::Transfer)?;
-        // One buffer for the whole run, filled to a full wire chunk per read.
-        let mut buffer = vec![0_u8; CHUNK_SIZE];
+        let mut objects = Vec::with_capacity(plan.items.len());
         for item in &plan.items {
             let object = payload
                 .objects
                 .get(item.id as usize)
                 .ok_or_else(|| BackupError::phase(Phase::Transfer, "plan item has no S3 object"))?;
-            let mut body = self.open_body(object, 0).await?;
-            let mut hasher = blake3::Hasher::new();
-            let mut offset = 0_u64;
-            let mut resumes = 0_u32;
-            loop {
-                let read = read_resuming(
-                    &mut body,
-                    &mut buffer,
-                    offset,
-                    item.estimated_bytes,
-                    &mut resumes,
-                    |at| async move {
-                        // Without an ETag nothing pins the resumed range to
-                        // the object the first bytes came from.
-                        if object.etag.is_none() {
-                            return Ok(None);
-                        }
-                        self.open_body(object, at).await.map(Some)
-                    },
-                    |e| {
-                        BackupError::phase(
-                            Phase::Transfer,
-                            format!("read S3 object {:?}: {e}", object.key),
-                        )
-                    },
-                )
-                .await?;
-                if read == 0 {
-                    break;
+            objects.push(object);
+        }
+        // Small objects are read ahead by spawned tasks — up to
+        // REQUEST_CONCURRENCY items and PIPELINE_BUDGET_KIB of bytes — while
+        // the current item is sent, so a bucket of small objects is not one
+        // GET round-trip per object. The wire still carries one item after
+        // another, in plan order (`FuturesOrdered` keeps it); only the reads
+        // overlap. The budget is taken in plan order and never waited for: when
+        // it is spent, the sender first sends what was already read, which is
+        // what gives it back. Dropping the queue aborts every read in flight.
+        let budget = Arc::new(Semaphore::new(PIPELINE_BUDGET_KIB as usize));
+        let mut ahead: FuturesOrdered<AbortOnDrop<Result<Ahead>>> = FuturesOrdered::new();
+        let mut queued = 0;
+        // One buffer for the streamed objects, filled to a full wire chunk per
+        // read.
+        let mut buffer = vec![0_u8; CHUNK_SIZE];
+        loop {
+            while queued < objects.len() && ahead.len() < REQUEST_CONCURRENCY {
+                let bytes = plan.items[queued].estimated_bytes;
+                let index = queued;
+                if bytes > PIPELINE_OBJECT_BYTES {
+                    ahead.push_back(AbortOnDrop(tokio::spawn(async move {
+                        Ok(Ahead::Stream { index })
+                    })));
+                } else {
+                    let Ok(permit) =
+                        Arc::clone(&budget).try_acquire_many_owned(pipeline_permits(bytes))
+                    else {
+                        break;
+                    };
+                    let object = objects[index].clone();
+                    let fetch = fetch_whole(self.s3.clone(), self.params.bucket.clone(), object);
+                    ahead.push_back(AbortOnDrop(tokio::spawn(async move {
+                        let body = fetch.await?;
+                        Ok(Ahead::Fetched {
+                            index,
+                            body,
+                            _permit: permit,
+                        })
+                    })));
                 }
-                hasher.update(&buffer[..read]);
-                sink.send_chunk(item.id, offset, &buffer[..read]).await?;
-                offset += read as u64;
+                queued += 1;
             }
-            if offset != item.estimated_bytes {
-                return Err(BackupError::phase(
-                    Phase::Transfer,
-                    format!("S3 object {:?} changed size during transfer", object.key),
-                ));
+            let Some(next) = ahead.next().await else {
+                if queued < objects.len() {
+                    // Unreachable: with nothing queued the whole budget is
+                    // free, and one object never needs more than all of it.
+                    return Err(BackupError::phase(
+                        Phase::Transfer,
+                        "S3 read-ahead budget exhausted with nothing in flight",
+                    ));
+                }
+                break;
+            };
+            let next = next.map_err(|error| {
+                BackupError::phase(Phase::Transfer, format!("S3 read task failed: {error}"))
+            })?;
+            match next? {
+                Ahead::Fetched { index, body, .. } => {
+                    let item = &plan.items[index];
+                    if body.len() as u64 != item.estimated_bytes {
+                        return Err(BackupError::phase(
+                            Phase::Transfer,
+                            format!("S3 object {:?} changed size during transfer", item.name),
+                        ));
+                    }
+                    let mut hasher = blake3::Hasher::new();
+                    let mut offset = 0_u64;
+                    for chunk in body.chunks(CHUNK_SIZE) {
+                        hasher.update(chunk);
+                        sink.send_chunk(item.id, offset, chunk).await?;
+                        offset += chunk.len() as u64;
+                    }
+                    let digest = hasher.finalize().to_hex();
+                    sink.finish_item(item.id, offset, digest.as_ref()).await?;
+                }
+                Ahead::Stream { index } => {
+                    self.stream_object(&plan.items[index], objects[index], &mut buffer, sink)
+                        .await?;
+                }
             }
-            let digest = hasher.finalize().to_hex();
-            sink.finish_item(item.id, offset, digest.as_ref()).await?;
         }
         Ok(())
     }
@@ -392,46 +586,71 @@ async fn validate_source_fidelity(
             "versioned S3 buckets are unsupported: versions/delete markers cannot be reproduced",
         ));
     }
+    // What the headers already say costs no request, so it is checked for
+    // every object before the first probe: a bucket that cannot be copied for
+    // such a reason is refused at once, not after a probe per object.
+    for object in objects {
+        let unsupported = unsupported_object_features(object);
+        if !unsupported.is_empty() {
+            return Err(BackupError::phase(
+                Phase::Analyze,
+                format!("S3 object {:?}: {}", object.key, unsupported.join("; ")),
+            ));
+        }
+    }
     // `objects` arrives in key order and `buffered` preserves it, so the object
     // named in the refusal is the first offending key and not whichever probe
     // happened to answer first. The probes are made lazily, REQUEST_CONCURRENCY
     // alive at a time: an unstarted probe is a ~6 KiB future, and collecting
     // one per object first cost over a gigabyte at the 200 000-item ceiling.
-    stream::iter(0..objects.len())
+    let total = objects.len();
+    tracing::info!(
+        bucket = %params.bucket,
+        objects = total,
+        "checking S3 object tags and ACLs"
+    );
+    let mut probes = stream::iter(0..total)
         .map(move |index| check_object_fidelity(s3, params, &objects[index]))
-        .buffered(REQUEST_CONCURRENCY)
-        .try_collect::<Vec<()>>()
-        .await?;
+        .buffered(REQUEST_CONCURRENCY);
+    let mut checked = 0_usize;
+    while let Some(probe) = probes.next().await {
+        probe?;
+        checked += 1;
+        if checked.is_multiple_of(PROGRESS_EVERY) {
+            tracing::info!(checked, total, "S3 object tags and ACLs checked");
+        }
+    }
     Ok(())
 }
 
-/// The per-object half of [`validate_source_fidelity`]: everything this build
-/// refuses to copy rather than drop silently.
+/// The per-object probes of [`validate_source_fidelity`]: tags and ACLs, which
+/// this build refuses to copy rather than drop silently.
 async fn check_object_fidelity(
     s3: &ReadOnlyS3,
     params: &S3Params,
     object: &S3Object,
 ) -> Result<()> {
-    let unsupported = unsupported_object_features(object);
-    if !unsupported.is_empty() {
-        return Err(BackupError::phase(
+    // The two probes are independent reads: issued together, an object costs
+    // one round-trip of waiting instead of two. Their answers are still judged
+    // in a fixed order, so the refusal does not depend on which came first.
+    let (tags, acl) = futures_util::future::join(
+        s3.get_object_tagging()
+            .bucket(&params.bucket)
+            .key(&object.key)
+            .send(),
+        s3.get_object_acl()
+            .bucket(&params.bucket)
+            .key(&object.key)
+            .send(),
+    )
+    .await;
+    let tags = tags.map_err(|e| {
+        sdk_error(
             Phase::Analyze,
-            format!("S3 object {:?}: {}", object.key, unsupported.join("; ")),
-        ));
-    }
-    let tags = s3
-        .get_object_tagging()
-        .bucket(&params.bucket)
-        .key(&object.key)
-        .send()
-        .await
-        .map_err(|e| {
-            sdk_error(
-                Phase::Analyze,
-                format!("read S3 object tags {:?}", object.key),
-                e,
-            )
-        })?;
+            format!("read S3 object tags {:?}", object.key),
+            e,
+        )
+    })?;
     if !tags.tag_set().is_empty() {
         return Err(BackupError::phase(
             Phase::Analyze,
@@ -441,19 +660,13 @@ async fn check_object_fidelity(
             ),
         ));
     }
-    let acl = s3
-        .get_object_acl()
-        .bucket(&params.bucket)
-        .key(&object.key)
-        .send()
-        .await
-        .map_err(|e| {
-            sdk_error(
-                Phase::Analyze,
-                format!("read S3 object ACL {:?}", object.key),
-                e,
-            )
-        })?;
+    let acl = acl.map_err(|e| {
+        sdk_error(
+            Phase::Analyze,
+            format!("read S3 object ACL {:?}", object.key),
+            e,
+        )
+    })?;
     let owner_id = acl.owner().and_then(|owner| owner.id());
     if !acl_is_owner_only_full_control(owner_id, acl.grants()) {
         return Err(BackupError::phase(
@@ -467,9 +680,47 @@ async fn check_object_fidelity(
     Ok(())
 }
 
+/// How often a pass over every object of the bucket reports how far it got.
+const PROGRESS_EVERY: usize = 10_000;
+
+/// Every object under the selected prefix, described by its `HeadObject`, in
+/// key order.
 async fn list_objects(s3: &ReadOnlyS3, params: &S3Params, phase: Phase) -> Result<Vec<S3Object>> {
+    let keys = list_keys(s3, params, phase).await?;
+    let total = keys.len();
+    tracing::info!(
+        bucket = %params.bucket,
+        objects = total,
+        "S3 listing complete; reading object headers"
+    );
+    // The HEAD per key is not avoidable — `ListObjectsV2` carries neither the
+    // user metadata nor the entity headers a 1:1 copy has to reproduce — but
+    // serialising it made the listing one round-trip deep per object. One
+    // stream over the whole listing, not one per page, so no page waits for
+    // the slowest HEAD of the one before it; `buffered` keeps the key order.
+    let mut heads = stream::iter(keys)
+        .map(|key| describe_object(s3, params, key, phase))
+        .buffered(REQUEST_CONCURRENCY);
+    let mut objects = Vec::with_capacity(total);
+    while let Some(object) = heads.next().await {
+        objects.push(object?);
+        if objects.len().is_multiple_of(PROGRESS_EVERY) {
+            tracing::info!(described = objects.len(), total, "S3 object headers read");
+        }
+    }
+    objects.sort_by(|a, b| a.key.cmp(&b.key));
+    Ok(objects)
+}
+
+/// The keys under the selected prefix, refused past [`MAX_PLAN_ITEMS`].
+///
+/// The whole listing comes first and costs one request per 1 000 keys, so an
+/// oversized bucket is refused after a few hundred listing requests. Checking
+/// the ceiling page by page between the HEADs refused it only after 200 000
+/// HEADs — 38 minutes on a remote endpoint — for a run that could never start.
+async fn list_keys(s3: &ReadOnlyS3, params: &S3Params, phase: Phase) -> Result<Vec<String>> {
     let mut token = None;
-    let mut objects = Vec::new();
+    let mut keys: Vec<String> = Vec::new();
     loop {
         let page = s3
             .list_objects_v2()
@@ -479,20 +730,13 @@ async fn list_objects(s3: &ReadOnlyS3, params: &S3Params, phase: Phase) -> Resul
             .send()
             .await
             .map_err(|e| sdk_error(phase, format!("list S3 bucket {:?}", params.bucket), e))?;
-        let keys = page
-            .contents()
-            .iter()
-            .map(|object| {
-                object
-                    .key()
-                    .map(str::to_owned)
-                    .ok_or_else(|| BackupError::phase(phase, "S3 object without key"))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        // Refused here, before this page's HEADs: the session only checks the
-        // ceiling once the plan exists, by which time an oversized bucket has
-        // already cost one HEAD per key for nothing.
-        if objects.len() + keys.len() > MAX_PLAN_ITEMS {
+        for object in page.contents() {
+            let key = object
+                .key()
+                .ok_or_else(|| BackupError::phase(phase, "S3 object without key"))?;
+            keys.push(key.to_owned());
+        }
+        if keys.len() > MAX_PLAN_ITEMS {
             return Err(BackupError::phase(
                 phase,
                 format!(
@@ -502,17 +746,6 @@ async fn list_objects(s3: &ReadOnlyS3, params: &S3Params, phase: Phase) -> Resul
                     params.bucket
                 ),
             ));
-        }
-        // The HEAD per key is not avoidable — `ListObjectsV2` carries neither
-        // the user metadata nor the entity headers a 1:1 copy has to reproduce
-        // — but serialising it made the listing one round-trip deep per object.
-        // `buffered` keeps the page's key order, so the plan stays identical to
-        // what the serial loop produced.
-        let mut heads = stream::iter(keys)
-            .map(|key| describe_object(s3, params, key, phase))
-            .buffered(REQUEST_CONCURRENCY);
-        while let Some(object) = heads.next().await {
-            objects.push(object?);
         }
         // Drive the loop off the continuation token alone. Treating a missing
         // `IsTruncated` as "complete" silently truncated the plan at 1 000 keys
@@ -525,8 +758,7 @@ async fn list_objects(s3: &ReadOnlyS3, params: &S3Params, phase: Phase) -> Resul
             break;
         }
     }
-    objects.sort_by(|a, b| a.key.cmp(&b.key));
-    Ok(objects)
+    Ok(keys)
 }
 
 /// One object's restorable description, from a single `HeadObject`.

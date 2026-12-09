@@ -1,5 +1,43 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **s3:** a bucket over the 200 000-object ceiling was refused only after
+  200 000 `HeadObject`s: the ceiling was checked page by page between the
+  HEADs. On a remote endpoint that was 38 minutes for a run that could never
+  start. The source now lists every key first (one request per 1 000), counts
+  them, and refuses before the first HEAD: seconds, not minutes. The message
+  is unchanged. 200 001 objects behind a 40 ms link: refused after 538 s with
+  1.0.1, after 10 s now.
+- **s3:** large buckets were slow on every pass. Each latency-bound pass ran
+  16 requests at a time, and the transfer itself was one `GetObject` and one
+  `PutObject` after another, so a bucket of small objects cost a round-trip
+  per object on each side.
+  - Every pass now keeps 64 requests in flight: the HEADs, as one stream over
+    the whole listing rather than page by page; the tag and ACL probes, issued
+    together per object; the stale-key removal of `--overwrite`; the
+    read-back.
+  - What the headers alone rule out (storage class, SSE mode, `Expires`,
+    size) is checked for every object before the first tag or ACL probe.
+  - Objects of at most 5 MiB are pipelined. The source reads up to 64 of them
+    ahead, at most 64 MiB, while it sends the current one. The destination
+    stores up to 64 at once, at most 64 MiB, while it receives the next. The
+    wire still carries one item after another in plan order, nothing touches
+    disk, and a failure or interrupt aborts the requests in flight.
+  - 3 003 objects behind a 40 ms link: 172 s with 1.0.1, 12 s now, both
+    verified and identical.
+  - The source's HEAD and tag/ACL passes log their progress every 10 000
+    objects, so a long analysis or audit no longer looks like a hang.
+
+### Documentation
+
+- **usage:** `06-s3.md` documents the per-run ceiling, how to back a larger
+  bucket up in several runs (one prefix per target, a session file per side,
+  and the check that the prefixes cover every key), and what a large bucket
+  costs. `08-plan.md` points to it.
+
 ## 1.0.1 — release (2026-12-09)
 
 Patch release. Configuration mistakes now exit `2`, as the usage guide always

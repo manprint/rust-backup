@@ -24,7 +24,8 @@ use aws_types::region::Region;
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
+use tokio::task::JoinSet;
 
 use rb_core::channel::{ChunkEvent, ChunkSink, ChunkSource};
 use rb_core::error::{BackupError, Phase, Result};
@@ -57,9 +58,57 @@ const SSE_S3: &str = "AES256";
 /// as it has. Issued one after another, a 1 000 000-object bucket cost roughly
 /// five million *sequential* round-trips across the pre-run fingerprint,
 /// analysis and the post-run fingerprint — days of wall clock spent almost
-/// entirely waiting. The bound keeps that concurrency well inside any provider's
-/// per-connection limits (and MinIO's).
-pub(crate) const REQUEST_CONCURRENCY: usize = 16;
+/// entirely waiting.
+///
+/// At 16 a bucket on a remote endpoint (~180 ms per round-trip) still read
+/// fewer than 90 headers a second: describing 200 000 objects took 38 minutes.
+/// 64 keeps the request rate far below what S3 allows per
+/// prefix (thousands a second) and what a MinIO node serves, while cutting
+/// every latency-bound pass four times.
+pub(crate) const REQUEST_CONCURRENCY: usize = 64;
+
+/// Objects up to this size travel through the transfer pipeline: the source
+/// reads several of them ahead while it sends the current one, and the
+/// destination stores several at once while it receives the next. One request
+/// at a time made a bucket of small objects one round-trip per object on each
+/// side — hours of waiting for a few gigabytes. Larger objects keep the
+/// streaming path (multipart on the destination), whose memory is one part.
+pub(crate) const PIPELINE_OBJECT_BYTES: u64 = PART_SIZE as u64;
+
+/// Object bytes either side keeps in the pipeline at once, in KiB (the unit of
+/// the semaphore permits that enforce it): 64 MiB. The pipeline holds whole
+/// objects in memory — never on disk (I-NOTEMP) — so this is what bounds it.
+pub(crate) const PIPELINE_BUDGET_KIB: u32 = 64 * 1024;
+
+/// The permits one object of `bytes` takes from [`PIPELINE_BUDGET_KIB`]: its
+/// size rounded up to KiB, at least one so that empty objects count too, and
+/// never more than the whole budget (a single object must always fit).
+pub(crate) fn pipeline_permits(bytes: u64) -> u32 {
+    u32::try_from(bytes.div_ceil(1024))
+        .unwrap_or(u32::MAX)
+        .clamp(1, PIPELINE_BUDGET_KIB)
+}
+
+/// A spawned task that is aborted when its handle is dropped, so a pipeline
+/// that fails or is interrupted does not leave requests running behind it.
+pub(crate) struct AbortOnDrop<T>(pub(crate) tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl<T> std::future::Future for AbortOnDrop<T> {
+    type Output = std::result::Result<T, tokio::task::JoinError>;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        std::pin::Pin::new(&mut self.0).poll(cx)
+    }
+}
 
 /// How many times one object's interrupted body is reopened before the run
 /// fails.
@@ -930,13 +979,51 @@ impl Destination for S3Destination {
                 );
             }
         }
+        // Small objects are received whole and stored by background tasks, at
+        // most REQUEST_CONCURRENCY and PIPELINE_BUDGET_KIB of them at a time,
+        // while the next item is already being received. Each is one atomic
+        // `PutObject` of a distinct key, so their completion order does not
+        // matter; all of them have finished before the policy, the end of
+        // stream and the read-back. Dropping the set (an error, an interrupt)
+        // aborts whatever is still in flight.
+        let budget = Arc::new(Semaphore::new(PIPELINE_BUDGET_KIB as usize));
+        let mut uploads: JoinSet<Result<()>> = JoinSet::new();
         for item in &plan.items {
             let object = payload
                 .objects
                 .get(item.id as usize)
                 .ok_or_else(|| BackupError::phase(Phase::Apply, "plan item has no S3 object"))?;
             let key = target_key(&payload, self.params.prefix.as_deref(), &object.key)?;
-            restore_object(&client, &self.params.bucket, &key, object, item, source).await?;
+            while let Some(done) = uploads.try_join_next() {
+                upload_outcome(done)?;
+            }
+            if item.estimated_bytes > PIPELINE_OBJECT_BYTES {
+                restore_object(&client, &self.params.bucket, &key, object, item, source).await?;
+                continue;
+            }
+            ensure_declared_size_matches(&key, object, item)?;
+            while uploads.len() >= REQUEST_CONCURRENCY {
+                if let Some(done) = uploads.join_next().await {
+                    upload_outcome(done)?;
+                }
+            }
+            let permit = Arc::clone(&budget)
+                .acquire_many_owned(pipeline_permits(item.estimated_bytes))
+                .await
+                .map_err(|_| BackupError::phase(Phase::Apply, "S3 upload budget closed"))?;
+            // Stored only once the whole item has arrived and its digest
+            // matched: one `PutObject` instead of the three round-trips of a
+            // multipart upload, and a plain-MD5 ETag as the source has.
+            let body = receive_whole_object(item, source).await?;
+            let (client, bucket, object) =
+                (client.clone(), self.params.bucket.clone(), object.clone());
+            uploads.spawn(async move {
+                let _permit = permit;
+                put_whole_object(&client, &bucket, &key, &object, body).await
+            });
+        }
+        while let Some(done) = uploads.join_next().await {
+            upload_outcome(done)?;
         }
         if let Some(policy) = &payload.policy {
             let policy = translated_policy(
@@ -1437,7 +1524,8 @@ async fn restore_object(
         // whole item has arrived and its digest matched. A multipart upload of
         // it took three round-trips instead of one — the dominant cost of a
         // bucket of small objects — and stored it under a `<md5>-1` ETag where
-        // the source had a plain MD5.
+        // the source had a plain MD5. `stream_in` pipelines these itself; this
+        // branch keeps the function correct for any caller.
         let body = receive_whole_object(item, source).await?;
         return put_whole_object(client, bucket, key, object, body).await;
     }
@@ -1620,6 +1708,14 @@ async fn restore_object(
         .await;
     }
     Ok(())
+}
+
+/// The result of one background `PutObject`: its own error, or the task's
+/// failure (a panic, or an abort that can only come from shutting down).
+fn upload_outcome(done: std::result::Result<Result<()>, tokio::task::JoinError>) -> Result<()> {
+    done.map_err(|error| {
+        BackupError::phase(Phase::Apply, format!("S3 upload task failed: {error}"))
+    })?
 }
 
 /// Move bytes from `rest` into `part` until the part holds exactly
@@ -2560,5 +2656,42 @@ mod tests {
             rb_core::channel::MAX_PLAN_ITEMS,
             rb_core::wire::PLAN_FRAME_LIMIT
         );
+    }
+
+    /// Every pipelined object fits the budget on its own (else the source's
+    /// read-ahead could never take it), empty objects still count, and the
+    /// largest pipelined object takes exactly its size in KiB.
+    #[test]
+    fn pipeline_permits_are_bounded_by_the_budget() {
+        assert_eq!(pipeline_permits(0), 1);
+        assert_eq!(pipeline_permits(1), 1);
+        assert_eq!(pipeline_permits(1024), 1);
+        assert_eq!(pipeline_permits(1025), 2);
+        assert_eq!(pipeline_permits(PIPELINE_OBJECT_BYTES), 5 * 1024);
+        assert!(pipeline_permits(PIPELINE_OBJECT_BYTES) <= PIPELINE_BUDGET_KIB);
+        assert_eq!(pipeline_permits(u64::MAX), PIPELINE_BUDGET_KIB);
+    }
+
+    /// Dropping the handle of a pipelined request stops it: a failed or
+    /// interrupted transfer must not keep reading or writing behind itself.
+    #[tokio::test]
+    async fn dropping_an_abort_on_drop_handle_cancels_the_task() {
+        let (alive, mut gone) = tokio::sync::oneshot::channel::<()>();
+        let handle = AbortOnDrop(tokio::spawn(async move {
+            let _alive = alive;
+            std::future::pending::<()>().await;
+        }));
+        drop(handle);
+        // The task's state, `alive` included, is dropped once it is aborted.
+        tokio::time::timeout(std::time::Duration::from_secs(5), &mut gone)
+            .await
+            .expect("the aborted task released its state")
+            .expect_err("the sender is dropped, never used");
+    }
+
+    #[tokio::test]
+    async fn an_abort_on_drop_handle_yields_the_task_output() {
+        let handle = AbortOnDrop(tokio::spawn(async { 7_u8 }));
+        assert_eq!(handle.await.expect("task ran"), 7);
     }
 }

@@ -40,8 +40,10 @@ cli_flags() {
 # exclusion list holds switches that belong to other programs the documents
 # legitimately show (cargo, docker, git, our own gate scripts, the pg_dump
 # oracle in e2e/README.md, and the mongod/mc switches the I-IMMUT evidence
-# recipes quote: `--profile 0 --slowms 0` and `mc admin trace --json`).
-not_ours='^--(all|all-features|all-targets|no-default-features|no-deps|release|locked|workspace|rm|network|entrypoint|cap-add|cap-drop|name|env-file|detach|check|selftest|ff-only|now|lib|schema-only|no-sync|profile|slowms|json)$'
+# recipes quote: `--profile 0 --slowms 0` and `mc admin trace --json`; and the
+# object counts the S3 chapter takes with `mc ls --recursive` and
+# `aws s3 ls --summarize`).
+not_ours='^--(all|all-features|all-targets|no-default-features|no-deps|release|locked|workspace|rm|network|entrypoint|cap-add|cap-drop|name|env-file|detach|check|selftest|ff-only|now|lib|schema-only|no-sync|profile|slowms|json|recursive|summarize)$'
 doc_flags() {
   grep -hEo -- '--[a-z0-9][a-z0-9-]*' "$@" | grep -Ev "$not_ours" | sort -u
 }

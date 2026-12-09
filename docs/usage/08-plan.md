@@ -113,9 +113,14 @@ tetto:
 plan has 243187 items; limit is 200000
 ```
 
+Il modulo S3 lo anticipa ancora: conta le chiavi dalla sola elencazione, prima
+di leggere qualsiasi oggetto, e si ferma con `S3 bucket "…" holds more than
+200000 objects under the selected prefix, …`.
+
 `plan` fa scattare lo stesso rifiuto senza aprire nessun canale: è il modo per
-scoprirlo in pochi secondi invece che a trasferimento avviato. Un albero o un
-bucket troppo grande si divide in più run con radici (o `--prefix`) più strette.
+scoprirlo prima di avviare il trasferimento. Un albero o un bucket troppo grande
+si divide in più run con radici (o `--prefix`) più strette; per S3 c'è un esempio
+completo in [06-s3.md](06-s3.md#bucket-grandi-limite-per-esecuzione-e-tempi).
 
 Il piano viaggia come un frame solo, quindi al tetto sugli elementi si accompagna
 un limite di dimensione del frame (128 MiB) dimensionato per contenerne 200 000.
