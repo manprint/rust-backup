@@ -227,10 +227,22 @@ coerente di una sorgente in linea.
 ## Oggetti che fanno fallire l'analisi (di proposito)
 
 L'analisi si **rifiuta** di procedere se il cluster contiene oggetti che questa
-build non sa ricostruire: trigger, policy RLS, tipi definiti dall'utente,
-aggregati, foreign table, large object, ACL di colonna o di default, opzioni di
-vista, valori di colonne `reg*`, publication e subscription di replica logica,
-event trigger, e identificatori che contengono un punto.
+build non sa ricostruire. I più frequenti:
+
+- trigger e policy RLS;
+- tipi, operatori, cast, collation e oggetti di text search definiti
+  dall'utente;
+- aggregati, foreign table e large object;
+- ACL di colonna o di default (`ALTER DEFAULT PRIVILEGES`);
+- colonne `reg*`, publication e subscription di replica logica, event trigger;
+- identificatori che contengono un punto;
+- impostazioni di tabella o colonna che il modello non porta: `REPLICA
+  IDENTITY`, `CLUSTER ON`, `STORAGE`/`COMPRESSION`, statistiche estese.
+
+L'elenco completo è in
+[docs/modules/POSTGRES.md](../modules/POSTGRES.md#objects-this-build-refuses-to-copy-silently).
+Gli oggetti che appartengono a un'estensione sono esclusi dal controllo: li
+ricrea `CREATE EXTENSION`.
 
 Il motivo è che quegli oggetti non entrerebbero nel piano, e la rilettura —
 che confronta lo *stesso* modello sui due lati — non potrebbe accorgersi della
@@ -373,6 +385,15 @@ tabella), la corsa non viene rifiutata ma stampa una volta:
 WARN source role app_owner can write to the source; a read-only role is recommended, see docs/IMMUTABILITY.md
 ```
 
+Il controllo vede solo gli attributi del ruolo e i `GRANT` diretti. Non
+producono l'avviso:
+
+- i privilegi ereditati da un gruppo;
+- `pg_write_all_data`;
+- quelli concessi a `PUBLIC`.
+
+L'assenza dell'avviso quindi non dimostra che il ruolo sia in sola lettura.
+
 La sorgente resta comunque protetta dal lato del programma — il codice sorgente
 non compila una scrittura, ogni statement passa da una allowlist (di comandi e
 di funzioni chiamabili) e la sessione è aperta con
@@ -392,9 +413,10 @@ e `ALTER ROLE … SET`) e calcola l'impronta delle righe su `ROW(t.*)::text`, ch
 nessun cast utente può intercettare. Effetti visibili:
 
 - le definizioni (viste, default, tipi) compaiono con lo schema esplicito,
-  `public.clienti` invece di `clienti`; anche la destinazione rilegge così,
-  e un piano prodotto da un'altra release viene rifiutato al preflight
-  (`catalog_rendering`): **usare la stessa release sui due lati**;
+  `public.clienti` invece di `clienti`; anche la destinazione rilegge così.
+  Un piano di una release che rende le definizioni in modo diverso (per
+  esempio una 0.2.x) viene rifiutato al preflight (`catalog_rendering`):
+  **usare la stessa release sui due lati**;
 - una tabella con una policy RLS che si applica al ruolo di backup fa
   **fallire** la corsa (`query would be affected by row-level security policy
   for table "…"`) invece di valutare la policy e copiare in silenzio solo le
@@ -451,6 +473,11 @@ la catena sia il nome host: si comportano tutti e tre come `verify-full`. È pi�
 severo di libpq (dove `require` cifra senza verificare e `verify-ca` non
 controlla il nome): un certificato self-signed o con hostname sbagliato viene
 rifiutato in tutte e tre le modalità. Fallisce chiuso, mai aperto.
+
+Le CA accettate sono quelle pubbliche incorporate nel binario (il bundle
+Mozilla di `webpki-roots`) più quella passata con `sslrootcert`. Lo store del
+sistema non viene letto: un server con una CA privata richiede sempre
+`sslrootcert`.
 
 Con una CA privata:
 
@@ -534,11 +561,11 @@ Schema completo in [07 — Sessioni YAML](07-sessioni-yaml.md).
 | analisi rifiutata per oggetti non supportati | vedi la sezione dedicata: valutare `-P allow_unsupported_objects=true` sapendo cosa si perde |
 | `query would be affected by row-level security policy for table "…"` | la tabella ha una policy RLS che si applica al ruolo di backup, e la sorgente non la valuta mai (`row_security=off`): usare per quella tabella un ruolo che la policy non tocca — proprietario, superutente o `BYPASSRLS` |
 | `I-IMMUT guard refused a statement on the source (… is outside the function allowlist)` | quasi sempre la condizione che un'estensione ha registrato con `pg_extension_config_dump` chiama una funzione: la sorgente non la esegue. Segnalare il caso (nome dell'estensione e condizione) |
-| exit `3`, preflight `catalog_rendering` | sorgente e destinazione sono di release diverse e rendono le definizioni in modo diverso: aggiornare entrambi i lati alla stessa release |
+| exit `3`, preflight `catalog_rendering` | sorgente e destinazione sono di release che rendono le definizioni in modo diverso (per esempio una 0.2.x e una 1.0): aggiornare entrambi i lati alla stessa release |
 | analisi rifiutata per `default privileges (ALTER DEFAULT PRIVILEGES)` | regole sui privilegi degli oggetti *futuri*, quelli esistenti sono copiati: vedi [Caso frequente: `ALTER DEFAULT PRIVILEGES`](#caso-frequente-alter-default-privileges) |
 | exit `6` | la sorgente è cambiata durante l'esecuzione: fermare la scrittura sul cluster di origine e ripetere, oppure — se la sorgente deve restare in linea — usare [`--hot-backup`](#backup-a-caldo---hot-backup) su entrambi i lati |
 | exit `3`, `pass --hot-backup to the destination` | la sorgente ha fatto un backup a caldo: aggiungere `--hot-backup` anche alla destinazione |
 | exit `5` | la rilettura della destinazione non coincide: **il ripristino non è valido**, non usarlo |
-| exit `5`, `views[…].definition differs at character N` | la vista restaurata non si rende come la destinazione rende il testo della sorgente (ogni definizione viene ridisegnata sulla destinazione con una vista temporanea prima del confronto); il messaggio mostra le due parti attorno al primo carattere diverso e una riga `note:` elenca, con il motivo, ogni vista che non è stato possibile ridisegnare. Fino alla 0.0.12 il confronto era alla lettera sulla stessa major e falliva sulle viste di report di Odoo (`IN` su colonne `varchar`) |
+| exit `5`, `views[…].definition differs at character N` | la vista restaurata non si rende come la destinazione rende il testo della sorgente (ogni definizione viene ridisegnata sulla destinazione con una vista temporanea prima del confronto); il messaggio mostra le due parti attorno al primo carattere diverso e una riga `note:` elenca, con il motivo, ogni vista che non è stato possibile ridisegnare |
 
 Tabella completa dei codici: [11 — Codici di uscita](11-codici-uscita.md).

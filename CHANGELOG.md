@@ -28,6 +28,36 @@
   `--to is required` already exited `2`, because the exit-code fallback
   matched its wording.
 
+### Docs
+
+- **usage guide (`docs/usage/`):** checked page by page against the code and
+  the binary. Corrected:
+  - `rust-backup run --config` reads its targets **only from the file**. The
+    guide said environment variables override it; with `run` they are
+    ignored.
+  - An interrupted run (`SIGINT`/`SIGTERM`) ends without the source's second
+    fingerprint, so it certifies nothing. The guide said interrupted runs
+    were audited too.
+  - Without `--yes`, a closed stdin (cron, systemd, `docker run` without `-i`)
+    rejects the plan with exit `4`. The guide said the run waited for the
+    timeout.
+  - The filesystem source needs ownership of the tree or root since
+    `O_NOATIME` is enforced. The container examples now run it as root with
+    `DAC_READ_SEARCH` and `FOWNER`, and mount the data at its host path.
+  - The filesystem walk crosses mount points below the root.
+  - The S3 source also needs `s3:GetObjectTagging` (and `s3:GetObjectAcl` on
+    AWS). The destination needs `GetObject` and `GetBucketPolicy`.
+  - `--max-conns` also bounds relayed substreams, one per carrier, and drops
+    those over the limit. Sizing now counts them.
+  - PostgreSQL view options are copied. The refusal list names the frequent
+    classes and points to the full one.
+  - The "source role can write" warning does not see group grants,
+    `pg_write_all_data` or `PUBLIC`.
+  - A backend that is unreachable or refuses the credentials exits `7`, also
+    in `plan`.
+  - An empty environment variable counts as set.
+  - Notes about 0.0.x releases were removed.
+
 ## 1.0.0 — release (2026-12-08)
 
 First stable release. From here on the version follows semantic versioning:

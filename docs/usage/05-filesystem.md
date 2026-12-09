@@ -8,7 +8,8 @@ sfrutta più carrier paralleli (fino a 32).
 ## Caso minimal
 
 ```bash
-# sorgente: sola lettura, non serve alcun privilegio
+# sorgente: sola lettura; l'albero deve essere dell'utente che la esegue
+# (per file di altri utenti: root, vedi "Access time e O_NOATIME")
 rust-backup filesystem source --to 127.0.0.1:7835 --channel fs --root /srv/data
 
 # destinazione: la root deve essere assente o vuota…
@@ -123,10 +124,13 @@ Rimedio: eseguire la destinazione con `sudo` (o concederle `CAP_MKNOD`), oppure
 escludere i device dall'albero copiato.
 
 Passare `--follow-symlinks` o `--preserve-xattr` con valore vero fa terminare il
-comando con:
+comando prima di leggere o scrivere qualsiasi cosa (exit code `7`). La sorgente
+nomina il flag, la destinazione li nomina insieme:
 
 ```text
-filesystem follow_symlinks and preserve_xattr are not supported by this safe backend
+filesystem follow_symlinks is unsupported: it can escape the declared root              (sorgente)
+filesystem preserve_xattr is not implemented by the safe std+nix backend               (sorgente)
+filesystem follow_symlinks and preserve_xattr are not supported by this safe backend   (destinazione)
 ```
 
 ## Cosa viene preservato
@@ -173,8 +177,12 @@ Assegnare un `uid`/`gid` arbitrario è un'operazione privilegiata su Linux.
     --root /srv/restore --no-preserve-ownership --yes
   ```
 
-La **sorgente non ha mai bisogno di privilegi**: apre in sola lettura e usa
-`O_NOATIME` dove il kernel lo consente, così non tocca nemmeno gli access time.
+La **sorgente non scrive mai**: apre in sola lettura e con `O_NOATIME`, così
+non tocca nemmeno gli access time. Il privilegio le serve per altro: su un
+albero di altri utenti `O_NOATIME` richiede di esserne proprietario o di avere
+`CAP_FOWNER`. Leggere file non leggibili all'utente richiede
+`CAP_DAC_READ_SEARCH`. In pratica: root, oppure le due capability (vedi
+[Access time e `O_NOATIME`](#access-time-e-o_noatime)).
 
 ## Controlli di preflight sulla destinazione
 
@@ -244,26 +252,39 @@ Backup plan  module=filesystem  mode=Copy1to1  created=2026-09-15T19:00:51Z
 
 ## In container
 
-`--network host` permette al client di raggiungere il coordinatore sull'host; i
-dati vanno montati (la sorgente in sola lettura):
+`--network host` permette al client di raggiungere il coordinatore sull'host.
+I dati vanno montati **allo stesso percorso** dell'host, la sorgente in sola
+lettura: così piano e conferma dell'overwrite nominano la directory vera.
+
+L'immagine gira come UID 65532, che su un albero di altri utenti non può né
+leggere tutto né usare `O_NOATIME`. Entrambi i lati girano quindi come root,
+con le sole capability necessarie:
 
 ```bash
-IMAGE=ghcr.io/manprint/rust-backup:latest
+IMAGE=ghcr.io/manprint/rust-backup:1.0.0
 SECRET="/etc/rust-backup/coordination.secret"
 
-docker run --rm --network host \
-  -v "$SECRET:/run/secrets/coordinator:ro" \
-  -v /srv/data:/source:ro \
-  "$IMAGE" filesystem source --to 127.0.0.1:7835 --channel fs-prod \
-  --secret-file /run/secrets/coordinator --carriers 4 --root /source
-
-# --user 0:0 serve per ripristinare uid/gid esatti (l'immagine gira come 65532)
+# sorgente: leggere tutto (DAC_READ_SEARCH) senza toccare l'atime (FOWNER)
 docker run --rm --network host --user 0:0 \
+  --cap-drop ALL --cap-add DAC_READ_SEARCH --cap-add FOWNER \
   -v "$SECRET:/run/secrets/coordinator:ro" \
-  -v /srv/restore:/restore \
+  -v /srv/data:/srv/data:ro \
+  "$IMAGE" filesystem source --to 127.0.0.1:7835 --channel fs-prod \
+  --secret-file /run/secrets/coordinator --carriers 4 --root /srv/data
+
+# destinazione: uid/gid esatti, setuid/setgid e device node
+docker run --rm --network host --user 0:0 \
+  --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER \
+  --cap-add FSETID --cap-add MKNOD \
+  -v "$SECRET:/run/secrets/coordinator:ro" \
+  -v /srv/restore:/srv/restore \
   "$IMAGE" filesystem destination --to 127.0.0.1:7835 --channel fs-prod \
-  --secret-file /run/secrets/coordinator --carriers 4 --root /restore --yes
+  --secret-file /run/secrets/coordinator --carriers 4 --root /srv/restore --yes
 ```
+
+Il segreto montato deve essere leggibile dall'utente del container. Il kit
+[`deploy/`](../../deploy/README.md) applica le stesse regole con Docker
+Compose.
 
 ## In sessione YAML
 
@@ -305,6 +326,7 @@ Cosa resta fuori dal perimetro, per scelta esplicita:
 | attributi estesi (xattr) e ACL POSIX | **non letti**: `--preserve-xattr` viene rifiutato alla connessione invece di essere ignorato in silenzio |
 | socket unix | rifiutati durante l'analisi |
 | FIFO e device | copiati; i device richiedono root o `CAP_MKNOD` sulla destinazione |
+| punti di mount sotto la root | **attraversati**: un filesystem montato dentro l'albero entra nella copia come se fosse una sua directory. Per escluderlo, copiare una root che non lo contiene |
 
 ## Errori frequenti
 
@@ -314,6 +336,6 @@ Cosa resta fuori dal perimetro, per scelta esplicita:
 | preflight `ownership` fallito | eseguire la destinazione con `sudo`, oppure accettare `--no-preserve-ownership` |
 | preflight `special_files` fallito | l'albero contiene device node: eseguire la destinazione con `sudo`/`CAP_MKNOD`, oppure copiare un albero che non li contiene |
 | `a unix socket cannot be reproduced` | rimuovere il socket dall'albero copiato (o copiarne una sottodirectory che non lo contiene): un socket non è riproducibile |
-| `follow_symlinks and preserve_xattr are not supported` | rimuovere quei flag: non sono supportati da questa build |
+| `follow_symlinks is unsupported`, `preserve_xattr is not implemented` o `follow_symlinks and preserve_xattr are not supported` | rimuovere quei flag: non sono supportati da questa build |
 | trasferimento lento su molti file piccoli | alzare `--carriers` (fino a 32) su entrambi i lati |
 | exit `6` | l'albero sorgente è cambiato durante la copia: fermare le scritture e ripetere |

@@ -84,6 +84,8 @@ targets:
       sslmode: require
       # solo destinazione: source (default) | default
       extension_version: source
+      # solo postgres, su entrambi i lati: backup a caldo di una sorgente in linea
+      hot_backup: false
       # solo filesystem, solo sorgente: accetta l'aggiornamento dell'atime
       allow_atime_updates: false
 
@@ -221,8 +223,20 @@ chmod 600 /secure/path/postgres-session.yml
 ```
 
 Tenerlo fuori dal controllo di versione, oppure generarlo da un secret manager
-immediatamente prima dell'uso. In alternativa si lasciano i campi sensibili
-fuori dal file e si passano come variabili d'ambiente, che hanno la precedenza.
+immediatamente prima dell'uso.
+
+`rust-backup run` legge i target **solo dal file**: `RUST_BACKUP_PASSWORD`,
+`RUST_BACKUP_SECRET_FILE` e le altre variabili dei target non vengono
+applicate, e un campo obbligatorio assente dal file è un errore di
+configurazione anche se la variabile è impostata. Per tenere i segreti fuori
+dal file si esegue ogni target come comando di modulo con lo stesso file come
+base: lì le variabili d'ambiente hanno la precedenza sul file.
+
+```bash
+RUST_BACKUP_PASSWORD="$PG_PASSWORD" \
+RUST_BACKUP_SECRET_FILE=/run/secrets/rb \
+  rust-backup postgres source --config sessione.yml
+```
 
 ## Modelli pronti
 
@@ -236,11 +250,12 @@ fuori dal file e si passano come variabili d'ambiente, che hanno la precedenza.
 
 | Sintomo | Causa e rimedio |
 |---------|-----------------|
-| `run --config does not start server:` | rimuovere la sezione `server:` e avviare il coordinatore a parte |
+| `` `run --config` does not start `server:` `` | rimuovere la sezione `server:` e avviare il coordinatore a parte |
+| `invalid module params: missing field …` | il campo manca dal file. Con `run` le variabili d'ambiente dei target non contano: va scritto nel file, oppure il target va eseguito come comando di modulo con `--config` |
 | la sessione resta appesa | file con i due lati dello stesso canale e `parallel_targets: 1`: portarlo ad almeno 2 |
 | la sorgente fallisce con `the coordination server no longer has this source registered` | il coordinatore ha rimosso la registrazione perché non riceveva heartbeat da 60 s (rete interrotta, processo bloccato) o perché è stato riavviato. Nel log del coordinatore c'è `control substream silent past deadline; reaping channel id=…`. Riavviare la sorgente |
 | `YAML parse: …` (exit `2`) | errore di sintassi o campo con tipo sbagliato (per esempio `port` fra virgolette) |
 | `unknown module 'xyz'` | `module` non è uno fra `postgres`, `mongodb`, `filesystem`, `s3` |
-| la destinazione resta in attesa di conferma | manca `auto_accept: true` (o `--yes`) |
+| la destinazione rifiuta il piano (exit `4`) o resta in attesa di conferma | manca `auto_accept: true` nel target: `run` non ha un `--yes` |
 | `--overwrite without a terminal to confirm it` (exit `2`) | target con `overwrite: true` senza `confirm_overwrite`: verificare la destinazione e aggiungere `confirm_overwrite:` con il nome indicato nel messaggio. `auto_accept` non conferma un overwrite ([dettagli](02-trasporto.md#conferma-delloverwrite---overwrite)) |
 | `--confirm-overwrite names "…", but this run would overwrite "…"` (exit `2`) | `confirm_overwrite` non corrisponde alla destinazione dei `params`: uno dei due puntamenti è sbagliato. Nulla è stato toccato |

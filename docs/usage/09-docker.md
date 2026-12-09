@@ -40,6 +40,9 @@ Tag disponibili:
 | `v1.0.0` | il tag Git così com'è |
 | `sha-<commit>` | build di un commit specifico |
 
+In produzione fissare una versione (`1.0.0`): `latest` e `dev` si spostano con
+i rispettivi rami. Sorgente e destinazione devono girare la stessa release.
+
 ```bash
 docker pull ghcr.io/manprint/rust-backup:latest
 docker run --rm ghcr.io/manprint/rust-backup:latest --version
@@ -140,35 +143,45 @@ conferma dell'overwrite, errori frequenti) è in
    sia il coordinatore sia i backend locali. In alternativa vanno pubblicate o
    instradate esplicitamente le porte.
 2. **Dati.** Il container vede solo ciò che gli si monta: la sorgente in sola
-   lettura (`-v /srv/data:/source:ro`), la destinazione in scrittura. Il valore
-   di `--root` è il percorso **dentro** il container.
+   lettura, la destinazione in scrittura. Il valore di `--root` è il percorso
+   **dentro** il container: montare allo stesso percorso dell'host
+   (`-v /srv/data:/srv/data:ro`), così piano e conferma dell'overwrite
+   nominano la directory vera.
 3. **Segreti.** Password e chiavi si passano con `-e VARIABILE=...` (o
    `--env-file`), il segreto del trasporto come file montato in sola lettura.
 
+### Filesystem: privilegi in container
+
+L'immagine gira come UID 65532. Su un albero di altri utenti la sorgente non
+potrebbe leggere tutto né aprire i file con `O_NOATIME`, e si fermerebbe per
+non alterarne l'access time. La destinazione non potrebbe assegnare uid/gid
+arbitrari. Entrambi i lati girano quindi come root, con le sole capability
+necessarie:
+
 ```bash
-IMAGE=ghcr.io/manprint/rust-backup:latest
+IMAGE=ghcr.io/manprint/rust-backup:1.0.0
 SECRET=/etc/rust-backup/coordination.secret
 
-docker run --rm --network host \
-  -v "$SECRET:/run/secrets/coordinator:ro" \
-  -v /srv/data:/source:ro \
-  "$IMAGE" filesystem source --to 127.0.0.1:7835 --channel fs-prod \
-  --secret-file /run/secrets/coordinator --carriers 4 --root /source
-```
-
-### Ripristino di filesystem con ownership
-
-L'immagine gira come UID 65532: senza privilegi non può assegnare uid/gid
-arbitrari. Per un ripristino fedele serve `--user 0:0` (ed eventualmente le
-capability del demone Docker):
-
-```bash
+# sorgente: leggere tutto (DAC_READ_SEARCH) senza toccare l'atime (FOWNER)
 docker run --rm --network host --user 0:0 \
+  --cap-drop ALL --cap-add DAC_READ_SEARCH --cap-add FOWNER \
   -v "$SECRET:/run/secrets/coordinator:ro" \
-  -v /srv/restore:/restore \
+  -v /srv/data:/srv/data:ro \
+  "$IMAGE" filesystem source --to 127.0.0.1:7835 --channel fs-prod \
+  --secret-file /run/secrets/coordinator --carriers 4 --root /srv/data
+
+# destinazione: uid/gid esatti, setuid/setgid e device node
+docker run --rm --network host --user 0:0 \
+  --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER \
+  --cap-add FSETID --cap-add MKNOD \
+  -v "$SECRET:/run/secrets/coordinator:ro" \
+  -v /srv/restore:/srv/restore \
   "$IMAGE" filesystem destination --to 127.0.0.1:7835 --channel fs-prod \
-  --secret-file /run/secrets/coordinator --carriers 4 --root /restore --yes
+  --secret-file /run/secrets/coordinator --carriers 4 --root /srv/restore --yes
 ```
+
+Ogni capability è stata verificata togliendola: senza, la copia fallisce o non
+è fedele.
 
 In alternativa, restare non-root e accettare il contratto ridotto con
 `--no-preserve-ownership`.
@@ -199,7 +212,7 @@ docker run --rm --network host \
 ```bash
 docker run --rm --network host \
   -v /secure/path/sessione.yml:/etc/rust-backup/sessione.yml:ro \
-  -v /srv/data:/source:ro \
+  -v /srv/data:/srv/data:ro \
   "$IMAGE" run --config /etc/rust-backup/sessione.yml
 ```
 
@@ -211,6 +224,7 @@ I percorsi dentro il file devono essere quelli visti dal container.
 |---------|-----------------|
 | il client non raggiunge il coordinatore | manca `--network host` o la porta non è pubblicata; dentro un container `127.0.0.1` è il container stesso |
 | `--root` punta a una directory vuota | il volume non è montato, o è montato in un percorso diverso da quello passato a `--root` |
-| ripristino con proprietario sbagliato | container non-root: usare `--user 0:0` oppure `--no-preserve-ownership` |
+| preflight `ownership` fallito sulla destinazione | container non-root: usare `--user 0:0` con le capability sopra, oppure `--no-preserve-ownership` |
+| la sorgente filesystem si ferma con `cannot open … without updating its access time` | container non-root su un albero di altri utenti: `--user 0:0` con `DAC_READ_SEARCH` e `FOWNER`, oppure `--allow-atime-updates` |
 | permission denied sul file del segreto | il file montato deve essere leggibile dall'UID 65532 (o dall'utente scelto con `--user`) |
 | il percorso diretto QUIC non si stabilisce | la porta UDP non è pubblicata; il trasferimento prosegue comunque sul relay |

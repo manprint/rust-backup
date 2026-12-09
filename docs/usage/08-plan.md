@@ -77,7 +77,7 @@ Backup plan  module=filesystem  mode=Copy1to1  created=2026-09-15T19:00:51Z
 | Campo | Significato |
 |-------|-------------|
 | `module` | modulo che ha prodotto il piano |
-| `mode` | modalità di copia (`Copy1to1`: ricostruzione fedele 1:1) |
+| `mode` | modalità di copia: `Copy1to1` (ricostruzione fedele 1:1) oppure `HotSnapshot` (con `--hot-backup`, solo PostgreSQL) |
 | `created` | istante UTC dell'analisi |
 | riga descrittiva | riepilogo specifico del backend (albero, cluster, bucket…) |
 | `items` | numero di elementi che verranno trasferiti |
@@ -130,5 +130,6 @@ the plan encodes to 140000000 bytes for 150000 item(s); limit is 134217728 bytes
 ## Codici di uscita
 
 Gli stessi degli altri comandi, limitatamente alle fasi che `plan` esegue:
-`0` piano prodotto, `2` configurazione/credenziali, `1` o codice specifico per un
-errore d'analisi. Vedi [11 — Codici di uscita](11-codici-uscita.md).
+`0` piano prodotto, `2` configurazione, `7` backend irraggiungibile o
+credenziali rifiutate, `1` per un errore d'analisi (per esempio oggetti non
+riproducibili). Vedi [11 — Codici di uscita](11-codici-uscita.md).

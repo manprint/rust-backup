@@ -34,6 +34,11 @@ RESTORE VERIFIED: persisted destination matches source             items=2 bytes
 done: items 2/2  97.66 KiB/97.66 KiB  (100.0%)  8.86 KiB/s average, 11s in total  status="verified"
 ```
 
+Il caso minimal presume che `/srv/data` sia dell'utente che esegue la
+sorgente: su file di altri utenti la sorgente si ferma invece di alterarne
+l'access time, e servono root o `--allow-atime-updates` (vedi
+[05 — Access time](05-filesystem.md#access-time-e-o_noatime)).
+
 ## Indice
 
 | Documento | Contenuto |
@@ -61,7 +66,8 @@ temporaneo: i chunk (≤ 1 MiB) vanno da backend a socket a backend, e la
 destinazione lenta rallenta direttamente la lettura della sorgente.
 
 La sorgente analizza il backend e produce un **piano autosufficiente**; la
-destinazione lo valida (preflight), chiede conferma (o la salta con `--yes`),
+destinazione lo valida (preflight), chiede conferma (o la salta con `--yes`;
+un `--overwrite` si conferma invece solo scrivendo il nome della destinazione),
 applica, poi **rilegge dal backend** ciò che ha scritto e ricalcola i BLAKE3 per
 oggetto e del payload completo. Solo quando la destinazione ha dimostrato la
 rilettura e la sorgente ha ridimostrato la propria immutabilità l'exit code è
@@ -91,7 +97,11 @@ Regole operative che valgono sempre:
   parallelo servono `--channel` diversi.
 - **La sorgente non viene mai modificata.** È l'invariante centrale del
   programma: la sua impronta viene verificata prima e dopo ogni esecuzione,
-  comprese quelle interrotte, e una deriva chiude con exit code `6`.
+  comprese quelle fallite, e una deriva chiude con exit code `6`. Due casi
+  non hanno la seconda impronta. `--hot-backup` (solo PostgreSQL, su richiesta
+  esplicita di entrambi i lati) copia una sorgente in linea senza audit.
+  Un'interruzione con `SIGINT`/`SIGTERM` chiude subito: quella corsa non
+  certifica nulla, nemmeno l'immutabilità della sorgente.
 
 ## Precedenza della configurazione
 
@@ -101,6 +111,8 @@ Ogni flag ha la sua variabile `RUST_BACKUP_<NOME_IN_MAIUSCOLO>` (`--auth-db` →
 `RUST_BACKUP_AUTH_DB`). Le uniche eccezioni sono `-v/--verbose`, `-P/--param` e
 `--no-udp`. Un flag non passato "cade" sulla variabile d'ambiente e poi sul
 valore YAML di `--config`; solo se manca ovunque vale il default interno.
+Vale per i comandi di modulo e per `plan`. `rust-backup run --config` invece
+legge i target **solo dal file**: le variabili dei target non si applicano.
 Dettagli in [10 — Variabili d'ambiente](10-variabili-ambiente.md).
 
 ## Le credenziali vanno nell'ambiente, non nella riga di comando
@@ -127,7 +139,9 @@ vuoto.
 `SIGINT` (Ctrl-C) e `SIGTERM` interrompono in modo pulito: l'elemento in scrittura
 sulla destinazione viene rimosso (per postgres e mongodb: i database e le
 collection creati dal ripristino, con attesa massima di 30 s; un secondo segnale
-esce subito), nessuna riga `VERIFIED` viene stampata e il comando esce con errore. `SIGKILL` non lascia eseguire nessuna pulizia; in quel
+esce subito), nessuna riga `VERIFIED` viene stampata e il comando esce con errore. Sul lato
+sorgente l'esecuzione si chiude subito, senza ricalcolare l'impronta: una corsa
+interrotta non certifica l'immutabilità della sorgente. `SIGKILL` non lascia eseguire nessuna pulizia; in quel
 caso la destinazione "sporca" viene rifiutata alla corsa successiva (per il
 filesystem: la root di destinazione deve essere assente o vuota).
 
@@ -150,7 +164,7 @@ termina con da quanto tempo vi si trova (`… 1m45s in this stage`):
 | `transfer:` | entrambi | `items 42/1462  878.80 KiB/~1.41 GiB  (0.1%)  25.11 KiB/s`: il totale con `~` è la **stima** del piano (PostgreSQL la calcola dalle dimensioni su disco, spesso maggiori del flusso reale), la velocità è quella degli ultimi 5 secondi |
 | `finalize:` | destinazione | lavoro dopo i dati, per i moduli che lo hanno: su PostgreSQL indici, vincoli e `REFRESH` delle viste materializzate, `step 120/7800` |
 | `verify:` | destinazione | rilettura di quanto scritto: prima il confronto del catalogo, poi `items 384/1462  170.45 MiB/1.03 GiB  (16.4%)` sui byte effettivi |
-| `waiting:` | sorgente | payload inviato, in attesa del verdetto della destinazione; con una destinazione 0.0.15 o successiva la riga riporta anche la sua fase: `waiting: payload sent (2 items, 952.72 MiB), 7s in this stage; destination: verify: reading the restored tables back, items 0/2  619.00 MiB/952.72 MiB  (65.0%) …` |
+| `waiting:` | sorgente | payload inviato, in attesa del verdetto della destinazione; la riga riporta anche la fase della destinazione: `waiting: payload sent (2 items, 952.72 MiB), 7s in this stage; destination: verify: reading the restored tables back, items 0/2  619.00 MiB/952.72 MiB  (65.0%) …` |
 
 Alla fine della fase `transfer:` il totale stimato viene sostituito da quello
 reale. L'ultima riga dice `done:` (con la velocità media e la durata totale) o

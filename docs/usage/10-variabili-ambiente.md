@@ -22,6 +22,18 @@ rust-backup filesystem source
 comando vince sulla variabile; la variabile vince sul file `--config`; il file
 vince sul default compilato nel programma.
 
+Vale per i comandi di modulo (`rust-backup <modulo> source|destination`) e per
+`plan`. `rust-backup run --config` invece legge i target **solo dal file**. Le
+variabili dei target (`RUST_BACKUP_PASSWORD`, `RUST_BACKUP_ROOT`, …) non vengono
+applicate. Valgono solo quelle di `run` stesso (`RUST_BACKUP_CONFIG`,
+`RUST_BACKUP_PARALLEL_TARGETS`, `RUST_BACKUP_FAIL_FAST`) e quelle senza flag
+elencate più sotto. Vedi [07 — Sicurezza del file](07-sessioni-yaml.md#sicurezza-del-file).
+
+Una variabile **vuota** conta come impostata: `RUST_BACKUP_SECRET=` insieme a
+`--secret-file` fallisce con `--secret and --secret-file are mutually
+exclusive`. Per disattivarne una va tolta dall'ambiente (`unset`, oppure
+commentata nel file `--env-file`).
+
 ## Trasporto (tutti i moduli, entrambi i ruoli)
 
 | Variabile | Flag equivalente | Default |

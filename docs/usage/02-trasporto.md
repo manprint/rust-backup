@@ -39,10 +39,11 @@ Se il server è stato avviato con un segreto, diventano tre:
 Errori tipici di configurazione (exit code `2`):
 
 ```text
---to is required (or set it in --config)
---channel is required (or set it in --config)
---secret and --secret-file are mutually exclusive
-carriers=64 is outside the supported range 1..=32
+configuration error: --to is required (or set it in --config)
+configuration error: --channel is required (or set it in --config)
+configuration error: --secret and --secret-file are mutually exclusive
+configuration error: secret file /run/secrets/rb is empty
+configuration error: carriers=64 is outside the supported range 1..=32
 ```
 
 ## Carriers: richiesti ≠ negoziati
@@ -113,8 +114,9 @@ aggregato su tutti i carrier. Poiché la catena è a controspinta
 ## Conferma del piano (`--yes`)
 
 Senza `--yes`, la destinazione stampa il piano ricevuto e l'esito del preflight e
-attende `yes` su stdin. Rispondere qualunque altra cosa (o chiudere lo stdin)
-significa rifiutare: exit code `4`, nessuna modifica applicata.
+attende `yes` (o `y`, maiuscole indifferenti) su stdin. Rispondere qualunque
+altra cosa, o avere lo stdin chiuso, significa rifiutare: exit code `4`, nessuna
+modifica applicata.
 
 ```text
 Backup plan  module=filesystem  mode=Copy1to1  created=2026-09-15T19:00:51Z
@@ -123,8 +125,11 @@ Backup plan  module=filesystem  mode=Copy1to1  created=2026-09-15T19:00:51Z
 Proceed with restore? [yes/no]
 ```
 
-In esecuzioni non interattive serve `--yes` (o `auto_accept: true` nello YAML),
-altrimenti il processo resta in attesa fino al timeout.
+In esecuzioni non interattive serve `--yes` (o `auto_accept: true` nello YAML).
+Senza, cron, systemd e `docker run` senza `-i` hanno lo stdin chiuso, quindi il
+piano viene rifiutato (exit code `4`). Uno stdin aperto a cui nessuno risponde
+tiene invece la destinazione in attesa, e la sorgente rinuncia dopo
+`RUST_BACKUP_PLAN_TIMEOUT`.
 
 ## Conferma dell'overwrite (`--overwrite`)
 
@@ -195,7 +200,7 @@ configuration error: --overwrite without a terminal to confirm it: check that "/
 ```
 
 La conferma riguarda solo l'overwrite: senza `--yes` il piano va comunque
-accettato (con il prompt `yes/no`, o rifiutato se non c'è un terminale). Senza
+accettato con il prompt `yes/no`, e uno stdin chiuso vale come rifiuto. Senza
 `--overwrite`, `--confirm-overwrite` non ha effetto. Il confronto è esatto
 (maiuscole comprese), ignorando solo gli spazi ai lati.
 

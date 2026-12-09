@@ -44,7 +44,7 @@ rust-backup server \
 | `--secret-file <FILE>` | `RUST_BACKUP_SECRET_FILE` | nessuno | stesso segreto, letto da file (il newline finale viene tolto, un file vuoto è un errore). **Forma preferita** |
 | `--tls-cert <FILE.pem>` | `RUST_BACKUP_TLS_CERT` | nessuno → TLS disattivo | catena di certificati PEM: la sua presenza abilita TLS sulla porta di controllo |
 | `--tls-key <FILE.pem>` | `RUST_BACKUP_TLS_KEY` | nessuno | chiave privata PEM corrispondente. Obbligatoria insieme a `--tls-cert` |
-| `--max-conns <N>` | `RUST_BACKUP_MAX_CONNS` | `256` | limite reale applicato due volte: al massimo N connessioni client accettate contemporaneamente **e** al massimo N substream inoltrati contemporaneamente. Un accoppiamento consuma due connessioni (sorgente + destinazione), quindi permette `N/2` trasferimenti in parallelo. Le connessioni in eccesso restano nel backlog del kernel, non vengono chiuse |
+| `--max-conns <N>` | `RUST_BACKUP_MAX_CONNS` | `256` | limite reale applicato due volte: al massimo N connessioni client accettate contemporaneamente **e** al massimo N substream inoltrati contemporaneamente. Un accoppiamento consuma due connessioni (sorgente + destinazione). Le connessioni di controllo in eccesso restano nel backlog del kernel, non vengono chiuse. Un substream inoltrato oltre il limite viene invece **scartato** (`too many active connections, dropping` nel log del coordinatore). Vedi [Dimensionamento](#dimensionamento) |
 | `--udp[=true\|false]` | `RUST_BACKUP_UDP` | `true` | abilita il brokering del percorso diretto UDP/QUIC. `--udp=false` forza il solo relay TCP: utile in ambienti dove UDP è filtrato o in test deterministici |
 | `-v`, `-vv` | — | `info` | alza la verbosità dei log (`debug`, `trace`) |
 | `-h`, `--help` | — | — | stampa l'elenco dei flag |
@@ -180,17 +180,25 @@ Un file di sessione può contenere una sezione `server:`, ma `rust-backup run
 --config` **rifiuta** di avviarla:
 
 ```text
-`run --config` does not start `server:`; start `rust-backup server` separately
+configuration error: `run --config` does not start `server:`; start `rust-backup server` separately
 ```
+
+L'uscita è `2`, come per ogni errore di configurazione.
 
 Il servizio di coordinamento si avvia sempre come processo a sé: è un servizio
 di lunga durata, non un target di sessione.
 
 ## Dimensionamento
 
-- Un trasferimento = 2 connessioni di controllo + i substream dati concordati.
-- `--max-conns` va quindi scelto come `2 × (trasferimenti contemporanei) +
-  margine`. Con il default 256 si coprono ~128 trasferimenti simultanei.
+- Un trasferimento occupa 2 connessioni di controllo. Finché passa dal relay
+  occupa anche un permesso per ogni substream inoltrato: quello del piano e,
+  con più carrier, uno per carrier.
+- Lo stesso `--max-conns` limita entrambe le cose. Le connessioni di controllo
+  attendono un posto libero; un substream inoltrato oltre il limite viene
+  scartato e il suo trasferimento fallisce.
+- Va quindi scelto sul caso peggiore, tutto sul relay: `trasferimenti
+  contemporanei × (1 + carrier) + margine`. Con il default 256 si coprono
+  circa 128 trasferimenti a un carrier, ma solo 7 filesystem a 32 carrier.
 - La banda del relay è quella del server; se sorgente e destinazione riescono a
   stabilire il percorso diretto QUIC, i dati **non** passano più dal server e il
   suo carico resta trascurabile.

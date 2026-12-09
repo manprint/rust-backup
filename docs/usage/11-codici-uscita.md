@@ -15,10 +15,10 @@ echo "exit=$?"     # 0 = copia verificata; qualunque altro valore = nessuna cert
 | `1` | errore generico | qualunque fallimento non classificato (I/O, errore interno, interruzione da segnale) | leggere il messaggio su stderr |
 | `2` | configurazione | parametro mancante, incoerente o di tipo sbagliato; YAML non valido; modulo sconosciuto | correggere il comando o il file |
 | `3` | preflight | la destinazione non è in condizione di ricevere: database già presente senza `--overwrite`, root non vuota, privilegi insufficienti | sistemare la destinazione e ripetere |
-| `4` | piano rifiutato | l'operatore ha risposto qualcosa di diverso da `yes` al prompt (o stdin era chiuso) | usare `--yes` / `auto_accept: true` nelle esecuzioni non interattive |
+| `4` | piano rifiutato | l'operatore ha risposto qualcosa di diverso da `yes` al prompt (o stdin era chiuso), oppure non ha scritto il nome della destinazione alla conferma dell'overwrite | usare `--yes` / `auto_accept: true` nelle esecuzioni non interattive; per un overwrite, `--confirm-overwrite` |
 | `5` | integrità / apply / verify | un digest o la rilettura non coincidono, il numero di righe ripristinate non coincide con quello contato sulla sorgente, oppure l'applicazione è fallita | **il ripristino non è utilizzabile**: indagare e rieseguire da zero |
 | `6` | sorgente modificata | l'impronta della sorgente è cambiata fra l'inizio e la fine | fermare le scritture sulla sorgente (o usare uno snapshot) e ripetere; per PostgreSQL in linea, `--hot-backup` su entrambi i lati ([03](03-postgres.md#backup-a-caldo---hot-backup)) |
-| `7` | trasporto / connessione | coordinatore irraggiungibile, segreto errato, TLS fallito, peer assente | verificare rete, `--to`, `--channel`, segreto e certificati |
+| `7` | trasporto / connessione | coordinatore irraggiungibile, segreto errato, TLS fallito, peer assente; oppure backend (PostgreSQL, MongoDB) irraggiungibile o che rifiuta le credenziali | verificare rete, `--to`, `--channel`, segreto e certificati, oppure host, porta e credenziali del backend |
 
 In una sessione con più target falliti vale il codice **più grave**, in
 quest'ordine: `6` → `5` → `3` → `4` → `7` → `2` → `1`. Il messaggio finale
@@ -63,14 +63,15 @@ di righe che non torna lo fa diventare `5`. Il dettaglio delle righe è in
 | `--channel is required (or set it in --config)` | `2` | manca il canale di rendezvous |
 | `--secret and --secret-file are mutually exclusive` | `2` | passati entrambi |
 | `secret file … is empty` | `2` | il file del segreto esiste ma è vuoto |
+| `failed to read secret file …` | `2` | il file del segreto non esiste o non è leggibile dal processo (in un container: dall'UID 65532) |
 | `carriers=N is outside the supported range 1..=32` | `2` | valore di `--carriers` fuori intervallo |
 | `unknown module '…'` | `2` | nome di modulo errato nel file di sessione |
 | `YAML parse: …` | `2` | errore di sintassi o tipo nel file `--config` |
-| `run --config does not start server:` | `2` | sezione `server:` in un file passato a `run` |
+| `` `run --config` does not start `server:` `` | `2` | sezione `server:` in un file passato a `run` |
 | `destination root must be absent or empty` | `3` | la root del filesystem contiene già qualcosa |
 | `exact uid/gid restore requires root or CAP_CHOWN` | `3` | destinazione filesystem non privilegiata: `sudo` o `--no-preserve-ownership` |
-| `destination prefix contains stale objects not in the source` | `3` | prefisso S3 sporco: `--overwrite` o prefisso nuovo |
-| `filesystem follow_symlinks and preserve_xattr are not supported` | `7` | opzioni non supportate da questa build |
+| `destination prefix contains N stale object(s) not in the source` | `3` | prefisso S3 sporco: `--overwrite` o prefisso nuovo |
+| `filesystem follow_symlinks is unsupported` / `preserve_xattr is not implemented` (sorgente), `filesystem follow_symlinks and preserve_xattr are not supported` (destinazione) | `7` | opzioni non supportate da questa build |
 | `the source ran as a hot backup (online, not audited for immutability); pass --hot-backup to the destination …` | `3` | la sorgente ha fatto un backup a caldo e la destinazione non l'ha accettato: aggiungere `--hot-backup` alla destinazione |
 | `--hot-backup is not supported by the … module` | `2` | `--hot-backup` passato a un modulo diverso da PostgreSQL |
 | `hot backup: the connection holding the snapshot of database '…' was lost; restart the backup` | `7` | durante un backup a caldo è caduta la connessione che teneva lo snapshot: ripetere |

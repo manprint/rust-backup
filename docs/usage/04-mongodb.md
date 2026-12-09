@@ -96,9 +96,11 @@ Dettagli in [Conferma dell'overwrite](02-trasporto.md#conferma-delloverwrite---o
 
 ## Privilegi
 
-- **Sorgente**: lettura dei database/collection interessati e accesso ai comandi
-  di catalogo (`listDatabases`, `listCollections`, `listIndexes`); la lettura
-  degli utenti richiede il privilegio `usersInfo` (best-effort).
+- **Sorgente**: il ruolo `read` su ogni database copiato, che copre i comandi
+  di catalogo (`listCollections`, `listIndexes`). Se il piano deve registrare
+  anche gli utenti del database servono in più `viewUser` e `viewRole` su quel
+  database (best-effort). Le ricette complete, con il motivo di ogni privilegio,
+  sono in [docs/IMMUTABILITY.md](../IMMUTABILITY.md).
 - **Destinazione**: creazione ed eliminazione di collection e indici sui database
   di destinazione.
 
