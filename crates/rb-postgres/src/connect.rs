@@ -327,7 +327,7 @@ const DENY_WORDS: [&str; 33] = [
 /// `search_path` is pinned to `pg_catalog` (see [`session_guard_options`]).
 /// Adding a function means adding it here, and
 /// `every_statement_the_source_sends_passes_the_guard` fails until then.
-const ALLOWED_FUNCTIONS: [&str; 28] = [
+const ALLOWED_FUNCTIONS: [&str; 29] = [
     "ARRAY_AGG",
     "COL_DESCRIPTION",
     "COUNT",
@@ -352,6 +352,7 @@ const ALLOWED_FUNCTIONS: [&str; 28] = [
     "PG_GET_USERBYID",
     "PG_GET_VIEWDEF",
     "PG_HAS_ROLE",
+    "PG_RELATION_SIZE",
     "PG_TABLESPACE_LOCATION",
     "PG_TOTAL_RELATION_SIZE",
     "SHOBJ_DESCRIPTION",
@@ -867,6 +868,22 @@ impl SourcePool {
         &self.params
     }
 
+    /// A read-only connection to `database` outside the pool, for one of the
+    /// immutability audit's parallel readers. It goes through the same
+    /// [`ReadOnlyConnection::connect`] as a pooled one — the same startup
+    /// pins, the same guard — and closes when the reader drops it. A hot
+    /// backup is not audited, and a second connection could not share its
+    /// snapshot, so its pool refuses.
+    pub(crate) async fn open_reader(&self, database: &str) -> Result<ReadOnlyConnection> {
+        if self.snapshot {
+            return Err(BackupError::phase(
+                Phase::Connect,
+                "hot backup: no connection outside the snapshot may read the source",
+            ));
+        }
+        ReadOnlyConnection::connect(&self.params, database).await
+    }
+
     /// The connection for `database`, or for the bootstrap database when
     /// `None`. A connection the driver has already closed (server restart,
     /// killed backend) is replaced once rather than handed out dead.
@@ -1255,6 +1272,7 @@ mod tests {
         Some(PostgresParams {
             allow_unsupported_objects: false,
             hot_backup: false,
+            audit_jobs: None,
             host,
             port: std::env::var("RUST_BACKUP_PG_PORT")
                 .ok()
@@ -1289,6 +1307,7 @@ mod tests {
         PostgresParams {
             allow_unsupported_objects: false,
             hot_backup: false,
+            audit_jobs: None,
             host: "127.0.0.1".into(),
             port,
             user: "u".into(),

@@ -88,6 +88,9 @@ targets:
       hot_backup: false
       # solo filesystem, solo sorgente: accetta l'aggiornamento dell'atime
       allow_atime_updates: false
+      # postgres, mongodb, filesystem, solo sorgente: letture parallele
+      # dell'audit di immutabilità (1..=64, default 4)
+      audit_jobs: 4
 
     auto_accept: false         # true = come --yes; ignorato sul lato sorgente
     # solo destinazione con overwrite: true — come --confirm-overwrite: il nome

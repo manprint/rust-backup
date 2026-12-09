@@ -130,6 +130,12 @@ pub struct PostgresParams {
     /// later state.
     #[serde(default)]
     pub hot_backup: bool,
+
+    /// Source: connections the immutability audit reads with at once
+    /// (`--audit-jobs`, 1..=64, default 4). Tables are spread over them, and
+    /// on PostgreSQL 14+ a large table is split into block ranges.
+    #[serde(default)]
+    pub audit_jobs: Option<u32>,
 }
 
 impl std::fmt::Debug for PostgresParams {
@@ -147,6 +153,7 @@ impl std::fmt::Debug for PostgresParams {
             .field("extension_version", &self.extension_version)
             .field("allow_unsupported_objects", &self.allow_unsupported_objects)
             .field("hot_backup", &self.hot_backup)
+            .field("audit_jobs", &self.audit_jobs)
             .finish()
     }
 }
@@ -194,12 +201,18 @@ impl BackupModule for Module {
     async fn open_source(&self, params: &TargetParams) -> Result<Box<dyn Source>> {
         let pg_params: PostgresParams = params.deserialize()?;
         let hot = pg_params.hot_backup;
+        let audit_jobs = rb_core::module::audit_jobs(pg_params.audit_jobs)?;
         let pool = if hot {
             SourcePool::snapshot(pg_params)
         } else {
             SourcePool::new(pg_params)
         };
-        Ok(Box::new(PostgresSource { pool, hot }))
+        Ok(Box::new(PostgresSource {
+            pool,
+            hot,
+            audit_jobs,
+            baseline: std::sync::Mutex::new(None),
+        }))
     }
 
     async fn open_destination(&self, params: &TargetParams) -> Result<Box<dyn Destination>> {
@@ -221,17 +234,38 @@ struct PostgresSource {
     /// Opened with `hot_backup`: the pool reads through one snapshot per
     /// database and the plan is a [`BackupMode::HotSnapshot`].
     hot: bool,
+    /// Connections per database the immutability audit reads with.
+    audit_jobs: usize,
+    /// What the last fingerprint read, handed to the analysis that follows
+    /// it: the session fingerprints the source and analyzes it straight
+    /// after. The plan is then built from exactly the catalog and row counts
+    /// the immutability baseline committed to, and the analysis neither
+    /// introspects again nor counts every table with a second full scan.
+    /// Every fingerprint still reads the source afresh — the post-run audit
+    /// must never see a cached answer.
+    baseline: std::sync::Mutex<Option<immutability::Baseline>>,
 }
 
 #[async_trait]
 impl Source for PostgresSource {
     async fn analyze(&self) -> Result<BackupPlan> {
-        let mut payload = introspect::introspect_cluster(&self.pool).await?;
+        let baseline = self
+            .baseline
+            .lock()
+            .ok()
+            .and_then(|mut cached| cached.take());
+        let (mut payload, known) = match baseline {
+            Some(baseline) => (baseline.payload, baseline.rows),
+            None => (
+                introspect::introspect_cluster(&self.pool).await?,
+                std::collections::HashMap::new(),
+            ),
+        };
         // Counted here and not inside `introspect_cluster`: the same
         // introspection runs on both fingerprint audits and on the
         // destination's read-back, and none of those needs a second full scan
-        // of every table.
-        introspect::gather_row_counts(&self.pool, &mut payload).await?;
+        // of every table. After a fingerprint, the counts it took are used.
+        introspect::gather_row_counts(&self.pool, &mut payload, &known).await?;
         let mut plan = introspect::build_plan(&payload, introspect::now_rfc3339());
         if self.hot {
             plan.mode = BackupMode::HotSnapshot;
@@ -244,7 +278,11 @@ impl Source for PostgresSource {
     }
 
     async fn fingerprint(&self) -> Result<String> {
-        immutability::fingerprint(&self.pool).await
+        let (digest, baseline) = immutability::fingerprint(&self.pool, self.audit_jobs).await?;
+        if let Ok(mut cached) = self.baseline.lock() {
+            *cached = Some(baseline);
+        }
+        Ok(digest)
     }
 
     fn hot_backup(&self) -> bool {
@@ -514,6 +552,7 @@ mod tests {
             extension_version: ExtensionVersionPolicy::Source,
             allow_unsupported_objects: false,
             hot_backup: false,
+            audit_jobs: None,
         };
         let rendered = format!("{params:?}");
         assert!(!rendered.contains("hunter2"), "{rendered}");
@@ -542,6 +581,7 @@ mod tests {
             extension_version: ExtensionVersionPolicy::Source,
             allow_unsupported_objects: false,
             hot_backup: false,
+            audit_jobs: None,
         })
     }
 

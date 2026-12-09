@@ -1,5 +1,52 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **postgres, mongodb, filesystem:** `--audit-jobs <n>` /
+  `RUST_BACKUP_AUDIT_JOBS` / `audit_jobs:` (source, 1..=64, default 4) — the
+  number of readers the immutability audit runs at once. The audit reads the
+  whole source before the transfer and again after it; on a large source it was
+  the longest wait before the first byte, done by one reader.
+
+### Changed
+
+- **postgres:** the immutability audit reads each database's tables over
+  `audit_jobs` connections, largest first; from PostgreSQL 14 a table over
+  256 MiB is read in `ctid` block ranges (TID range scans), so one huge table
+  uses every connection. The commitment is a sum, so the digest is unchanged
+  however the rows are split. The analysis reuses the catalog and the row
+  counts of the audit it follows instead of introspecting again and running a
+  `count(*)` per table — one full read of the cluster fewer per run. Measured on
+  a 1.28 GB table (16 cores, cache warm), start to plan ready: 11.5 s with
+  1.0.2; 11.4 s with one reader, 4.2 s with 4, 2.5 s with 8. The audit adds at
+  most `audit_jobs - 1` connections: the pooled one is its first reader.
+- **mongodb:** the immutability audit hashes each document on its own and sums
+  the hashes (fingerprint `v2`), so a collection is read in storage order
+  instead of walking the `_id` index, by `audit_jobs` parallel reads; a
+  collection over 256 MiB is read in `_id` ranges. Capped collections, whose
+  order is state, are still hashed in `$natural` order. The analysis reuses the
+  audit's catalog. Measured on 2 M documents / 542 MB: 2.2 s to plan ready with
+  1.0.2, 0.85 s with 4 readers.
+- **filesystem:** the immutability audit hashes file contents on `audit_jobs`
+  threads and cuts a file over 256 MiB into segments read in parallel with
+  `pread` (fingerprint `v2`). The analysis reuses the audit's walk instead of
+  walking the tree again. Measured on 4 GB (one 3 GB file and 2 000 small
+  ones) on NVMe, page cache dropped: 3.4 s to plan ready with 1.0.2, 1.4 s with
+  4 threads, 1.2 s with 8.
+- **s3:** in a run, an object's `GetObjectTagging` and `GetObjectAcl` probes
+  are issued together with its `HeadObject` in the pre-run fingerprint pass,
+  and the analysis judges the stored outcomes in key order, so the bucket is
+  walked once before the plan instead of twice: 30 000 objects behind a 40 ms
+  link reach the plan in 21.2 s instead of 40.6 s. The refusal still names the
+  first offending key; the post-run fingerprint makes no probes.
+- **s3:** the destination read-back reads each object through a buffer sized
+  to it instead of a zeroed 1 MiB one, which was a 1 MiB `memset` per `GET` on
+  a bucket of small objects.
+- **progress:** the audit stage shows reads done, bytes read against the
+  estimate, percentage and rate.
+
 ## 1.0.2 — release (2026-12-09)
 
 Patch release for large S3 buckets. A bucket over the 200 000-object

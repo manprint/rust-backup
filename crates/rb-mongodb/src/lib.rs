@@ -73,6 +73,12 @@ pub struct MongoDbParams {
     /// (drops them first). Without it, preflight fails when a target exists.
     #[serde(default)]
     pub overwrite: bool,
+
+    /// Source: reads the immutability audit runs at once (`--audit-jobs`,
+    /// 1..=64, default 4). Collections are spread over them, and a large one
+    /// is read in `_id` ranges.
+    #[serde(default)]
+    pub audit_jobs: Option<u32>,
 }
 
 fn default_mongo_host() -> String {
@@ -98,6 +104,7 @@ impl std::fmt::Debug for MongoDbParams {
             .field("allow_skipped_namespaces", &self.allow_skipped_namespaces)
             .field("auth_db", &self.auth_db)
             .field("overwrite", &self.overwrite)
+            .field("audit_jobs", &self.audit_jobs)
             .finish()
     }
 }
@@ -134,8 +141,11 @@ impl BackupModule for Module {
 
     async fn open_source(&self, params: &TargetParams) -> Result<Box<dyn Source>> {
         let mongo_params: MongoDbParams = params.deserialize()?;
+        let audit_jobs = rb_core::module::audit_jobs(mongo_params.audit_jobs)?;
         Ok(Box::new(MongoDbSource {
             params: mongo_params,
+            audit_jobs,
+            baseline: std::sync::Mutex::new(None),
         }))
     }
 
@@ -151,12 +161,28 @@ impl BackupModule for Module {
 /// MongoDB source (read-only).
 struct MongoDbSource {
     params: MongoDbParams,
+    /// Reads the immutability audit runs at once.
+    audit_jobs: usize,
+    /// The catalog the last fingerprint introspected, handed to the analysis
+    /// that follows it (the session fingerprints the source and analyzes it
+    /// straight after): the plan is built from exactly the catalog the
+    /// immutability baseline committed to, and the catalog is read once.
+    /// Every fingerprint still reads the source afresh.
+    baseline: std::sync::Mutex<Option<model::MongoPlanPayload>>,
 }
 
 #[async_trait]
 impl Source for MongoDbSource {
     async fn analyze(&self) -> Result<BackupPlan> {
-        let payload = introspect::introspect_cluster(&self.params).await?;
+        let baseline = self
+            .baseline
+            .lock()
+            .ok()
+            .and_then(|mut cached| cached.take());
+        let payload = match baseline {
+            Some(payload) => payload,
+            None => introspect::introspect_cluster(&self.params).await?,
+        };
         Ok(introspect::build_plan(&payload, introspect::now_rfc3339()))
     }
 
@@ -165,7 +191,11 @@ impl Source for MongoDbSource {
     }
 
     async fn fingerprint(&self) -> Result<String> {
-        immutability::fingerprint(&self.params).await
+        let (digest, payload) = immutability::fingerprint(&self.params, self.audit_jobs).await?;
+        if let Ok(mut cached) = self.baseline.lock() {
+            *cached = Some(payload);
+        }
+        Ok(digest)
     }
 }
 
@@ -250,6 +280,7 @@ mod tests {
             database: Some("appdb".into()),
             auth_db: Some("admin".into()),
             overwrite: false,
+            audit_jobs: None,
             allow_skipped_namespaces: false,
         };
         assert_eq!(p.command_db(), "admin");
@@ -270,6 +301,7 @@ mod tests {
             database: None,
             auth_db: None,
             overwrite: false,
+            audit_jobs: None,
             allow_skipped_namespaces: false,
         };
         let rendered = format!("{params:?}");

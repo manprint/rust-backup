@@ -11,14 +11,18 @@
 //! The digest COMPOSITION is pure and unit-tested; the catalog/COUNT/checksum
 //! queries are exercised by the postgres e2e (incl. the mid-`COPY`-abort case).
 
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
 use futures_util::StreamExt;
 use rb_core::error::{BackupError, Phase, Result};
+use rb_core::progress::{self, Progress, Stage};
 use rb_core::wire::blake3_hex;
 
 use crate::connect::{ReadOnlyClient, SourcePool};
 use crate::ddl::quote_qualified;
 use crate::introspect;
-use crate::model::PgPlanPayload;
+use crate::model::{PgDatabase, PgPlanPayload, PgTable};
 
 /// Snapshot the source fingerprint composes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,60 +108,372 @@ fn malformed_row_hash(table: &str) -> BackupError {
     ))
 }
 
-/// Compute the source fingerprint (read-only).
-pub async fn fingerprint(pool: &SourcePool) -> Result<String> {
+/// Which relation a row count belongs to. An extension configuration table is
+/// counted in the scope of its registered condition, so it is a key of its own
+/// even when an ordinary table of the same name exists.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum RowsKey {
+    Table {
+        database: String,
+        schema: String,
+        table: String,
+    },
+    Config {
+        database: String,
+        schema: String,
+        table: String,
+    },
+}
+
+impl RowsKey {
+    /// `database.schema.table`, the name the digest commits to.
+    fn name(&self) -> String {
+        match self {
+            RowsKey::Table {
+                database,
+                schema,
+                table,
+            }
+            | RowsKey::Config {
+                database,
+                schema,
+                table,
+            } => format!("{database}.{schema}.{table}"),
+        }
+    }
+}
+
+/// What the pre-run audit read, handed to the analysis that follows it: the
+/// catalog it introspected and the exact rows of every streamed relation,
+/// counted by the same scans that built the commitments.
+///
+/// The analysis used to introspect the catalog again and `count(*)` every
+/// table — one more full read of the source before the first byte moved,
+/// for numbers the audit had just produced.
+pub(crate) struct Baseline {
+    pub(crate) payload: PgPlanPayload,
+    pub(crate) rows: HashMap<RowsKey, u64>,
+}
+
+/// Heap bytes one audit query reads when a table is split: 256 MiB. Small
+/// enough that a table of a few GB already spreads over every reader, large
+/// enough that a query's own overhead (milliseconds) is noise.
+const AUDIT_CHUNK_BYTES: u64 = 256 << 20;
+/// Test-only hook: a smaller split size, so the e2e fixtures — kilobytes, not
+/// gigabytes — exercise split tables. Read on the source only.
+fn audit_chunk_bytes() -> u64 {
+    std::env::var("RUST_BACKUP_PG_TEST_AUDIT_CHUNK_BYTES")
+        .ok()
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .map_or(AUDIT_CHUNK_BYTES, |bytes| bytes.max(1))
+}
+/// A table is split into block ranges only from this major on: a TID range
+/// scan (PostgreSQL 14) reads just the blocks of its range, where an older
+/// server reads the whole table for each range.
+const TID_RANGE_SCAN_MAJOR: u32 = 14;
+/// At most this many ranges per table, whatever its size.
+const MAX_CHUNKS_PER_TABLE: u64 = 4096;
+
+/// One audit query: a relation, or one block range of it.
+struct AuditUnit {
+    key: RowsKey,
+    sql: String,
+    /// Estimated heap bytes, to schedule the largest first and to report
+    /// progress.
+    bytes: u64,
+}
+
+/// Compute the source fingerprint (read-only) with up to `jobs` connections
+/// per database, and the [`Baseline`] the analysis may reuse.
+///
+/// The commitment of a table is a wrapping sum of one `md5` per row, so it is
+/// the same whichever reader folds which rows, in whatever order: a table
+/// split into block ranges and audited by several connections at once yields
+/// exactly the digest one sequential scan yields.
+pub(crate) async fn fingerprint(pool: &SourcePool, jobs: usize) -> Result<(String, Baseline)> {
     let payload = introspect::introspect_cluster(pool).await?;
 
     let mut normalized = payload.clone();
     normalize(&mut normalized);
     let catalog_hash = hash_catalog(&normalized);
 
-    let mut tables = Vec::new();
+    let split = jobs > 1 && payload.server_major >= TID_RANGE_SCAN_MAJOR;
+    let mut plan = Vec::with_capacity(payload.databases.len());
     for db in &payload.databases {
-        let conn = pool.get(Some(&db.name)).await?;
-        // Classic inheritance children hold their own rows and are counted as
-        // their own tables, so the parent is measured with `ONLY` — exactly the
-        // scope its plan item streams.
-        let inheritance_parents: std::collections::HashSet<&str> = db
-            .schemas
-            .iter()
-            .flat_map(|s| s.tables.iter())
-            .flat_map(|t| t.inherits.iter().map(|p| p.as_str()))
-            .collect();
-        for schema in &db.schemas {
-            for t in &schema.tables {
-                // Child partitions are covered by the parent's COUNT/checksum.
-                if t.partition_of.is_some() {
-                    continue;
+        let heap = if split {
+            let conn = pool.get(Some(&db.name)).await?;
+            Some(heap_layout(&conn.client, &db.name).await?)
+        } else {
+            None
+        };
+        plan.push(audit_units(db, heap.as_ref(), audit_chunk_bytes()));
+    }
+
+    let progress = audit_progress(&plan, jobs);
+    let mut sums: HashMap<RowsKey, (u64, u128)> = HashMap::new();
+    for (db, units) in payload.databases.iter().zip(plan) {
+        for (key, rows, sum) in run_units(pool, &db.name, units, jobs, progress.as_ref()).await? {
+            let entry = sums.entry(key).or_insert((0, 0));
+            entry.0 += rows;
+            entry.1 = entry.1.wrapping_add(sum);
+        }
+    }
+
+    let mut tables = Vec::with_capacity(sums.len());
+    let mut rows = HashMap::with_capacity(sums.len());
+    for (key, (count, commitment)) in sums {
+        tables.push(TableStat {
+            name: key.name(),
+            rows: count,
+            commitment,
+        });
+        rows.insert(key, count);
+    }
+    Ok((
+        compose(&SourceFingerprint {
+            catalog_hash,
+            tables,
+        }),
+        Baseline { payload, rows },
+    ))
+}
+
+/// The heap size of every ordinary table of a database, in blocks: what
+/// decides how many ranges a table is split into. Only a schedule: the last
+/// range of a table is open-ended, so a table that grew since (or an estimate
+/// that is wrong) still has every row read exactly once.
+struct HeapLayout {
+    block_size: u64,
+    bytes: HashMap<String, u64>,
+}
+
+async fn heap_layout(client: &ReadOnlyClient, database: &str) -> Result<HeapLayout> {
+    let context = |e| {
+        BackupError::phase_src(
+            Phase::Analyze,
+            format!("read heap sizes of database {database}"),
+            e,
+        )
+    };
+    let block_size = client
+        .query_one("SELECT pg_catalog.current_setting('block_size')::int8", &[])
+        .await
+        .map_err(context)?
+        .get::<_, i64>(0)
+        .max(1) as u64;
+    let rows = client
+        .query(
+            "SELECT n.nspname, c.relname, pg_catalog.pg_relation_size(c.oid)::int8 \
+             FROM pg_catalog.pg_class c \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             WHERE c.relkind = 'r'",
+            &[],
+        )
+        .await
+        .map_err(context)?;
+    let bytes = rows
+        .iter()
+        .map(|row| {
+            let schema: String = row.get(0);
+            let table: String = row.get(1);
+            let size: i64 = row.get(2);
+            (format!("{schema}.{table}"), size.max(0) as u64)
+        })
+        .collect();
+    Ok(HeapLayout { block_size, bytes })
+}
+
+/// The audit queries of one database, largest first.
+fn audit_units(db: &PgDatabase, heap: Option<&HeapLayout>, chunk_bytes: u64) -> Vec<AuditUnit> {
+    let tables: Vec<&PgTable> = db.schemas.iter().flat_map(|s| s.tables.iter()).collect();
+    // Classic inheritance children hold their own rows and are counted as
+    // their own tables, so the parent is measured with `ONLY` — exactly the
+    // scope its plan item streams.
+    let inheritance_parents: HashSet<&str> = tables
+        .iter()
+        .flat_map(|t| t.inherits.iter().map(|p| p.as_str()))
+        .collect();
+    // A partitioned parent has no heap of its own: its rows live in its
+    // leaves, and a block range applied to it is applied to every leaf. Its
+    // split follows its largest leaf.
+    let parent_of: HashMap<String, &str> = tables
+        .iter()
+        .filter_map(|t| {
+            t.partition_of
+                .as_ref()
+                .map(|p| (format!("{}.{}", t.schema, t.name), p.parent.as_str()))
+        })
+        .collect();
+    let mut largest_leaf: HashMap<String, u64> = HashMap::new();
+    if let Some(heap) = heap {
+        for t in &tables {
+            let qual = format!("{}.{}", t.schema, t.name);
+            let Some(&size) = heap.bytes.get(&qual) else {
+                continue;
+            };
+            let mut current = qual;
+            let mut hops = 0;
+            while let Some(parent) = parent_of.get(&current) {
+                let slot = largest_leaf.entry((*parent).to_string()).or_insert(0);
+                *slot = (*slot).max(size);
+                current = (*parent).to_string();
+                hops += 1;
+                if hops > tables.len() {
+                    break;
                 }
-                let qual = format!("{}.{}", t.schema, t.name);
-                let only = t.kind != "p" && inheritance_parents.contains(qual.as_str());
-                let stat =
-                    table_stat(&conn.client, &db.name, &t.schema, &t.name, only, None).await?;
-                tables.push(stat);
             }
         }
-        // Extension configuration tables hold user rows the plan streams, so
-        // they are part of the source's evidence too — restricted to the same
-        // scope the item streams.
-        for config in &db.extension_configs {
-            let stat = table_stat(
-                &conn.client,
-                &db.name,
+    }
+
+    let mut units = Vec::new();
+    for t in &tables {
+        // Child partitions are covered by the parent's scan.
+        if t.partition_of.is_some() {
+            continue;
+        }
+        let qual = format!("{}.{}", t.schema, t.name);
+        let only = t.kind != "p" && inheritance_parents.contains(qual.as_str());
+        let key = RowsKey::Table {
+            database: db.name.clone(),
+            schema: t.schema.clone(),
+            table: t.name.clone(),
+        };
+        let heap_bytes = heap.and_then(|heap| {
+            if t.kind == "p" {
+                largest_leaf.get(&qual).copied()
+            } else {
+                heap.bytes.get(&qual).copied()
+            }
+        });
+        let estimate = heap_bytes.unwrap_or(t.estimated_bytes.max(0) as u64);
+        let ranges = match (heap, heap_bytes) {
+            (Some(heap), Some(bytes)) => block_ranges(bytes, heap.block_size, chunk_bytes),
+            _ => vec![(None, None)],
+        };
+        let share = estimate / ranges.len() as u64;
+        for (from, to) in ranges {
+            units.push(AuditUnit {
+                key: key.clone(),
+                sql: checksum_sql(&t.schema, &t.name, only, None, (from, to)),
+                bytes: share,
+            });
+        }
+    }
+    // Extension configuration tables hold user rows the plan streams, so they
+    // are part of the source's evidence too — restricted to the same scope the
+    // item streams. They are small, and their condition already carries a
+    // `WHERE`, so they are never split.
+    for config in &db.extension_configs {
+        units.push(AuditUnit {
+            key: RowsKey::Config {
+                database: db.name.clone(),
+                schema: config.schema.clone(),
+                table: config.table.clone(),
+            },
+            sql: checksum_sql(
                 &config.schema,
                 &config.table,
                 false,
                 config.condition.as_deref(),
-            )
-            .await?;
-            tables.push(stat);
-        }
+                (None, None),
+            ),
+            bytes: config.estimated_bytes.max(0) as u64,
+        });
     }
+    units.sort_by_key(|unit| std::cmp::Reverse(unit.bytes));
+    units
+}
 
-    Ok(compose(&SourceFingerprint {
-        catalog_hash,
-        tables,
-    }))
+/// Block ranges `[from, to)` covering a heap of `bytes`: one unbounded range
+/// for a table under `chunk_bytes`; otherwise consecutive ranges
+/// whose first starts at block 0 with no lower bound and whose last has no
+/// upper bound, so together they cover every block whatever the heap's size
+/// is by the time each query runs.
+fn block_ranges(bytes: u64, block_size: u64, chunk_bytes: u64) -> Vec<(Option<u64>, Option<u64>)> {
+    let chunks = bytes
+        .div_ceil(chunk_bytes.max(1))
+        .clamp(1, MAX_CHUNKS_PER_TABLE);
+    if chunks == 1 {
+        return vec![(None, None)];
+    }
+    let blocks = bytes.div_ceil(block_size.max(1));
+    let step = blocks.div_ceil(chunks).max(1);
+    (0..chunks)
+        .map(|i| {
+            let from = (i > 0).then(|| i * step);
+            let to = (i + 1 < chunks).then(|| (i + 1) * step);
+            (from, to)
+        })
+        .collect()
+}
+
+/// Announce the audit's work on the run's progress line, when there is one.
+fn audit_progress(plan: &[Vec<AuditUnit>], jobs: usize) -> Option<Progress> {
+    let progress = progress::current()?;
+    if progress.stage() != Stage::Auditing {
+        return None;
+    }
+    let units: usize = plan.iter().map(Vec::len).sum();
+    let bytes: u64 = plan.iter().flatten().map(|unit| unit.bytes).sum();
+    progress.begin_work(
+        Stage::Auditing,
+        &format!("checksumming every row ({units} scans, {jobs} connection(s) per database)"),
+        units as u64,
+        bytes,
+    );
+    Some(progress)
+}
+
+/// Run one database's audit queries over up to `jobs` connections: the pooled
+/// one, plus `jobs - 1` readers of its own when there is work for them, so
+/// the audit adds at most `jobs - 1` connections to the run's.
+async fn run_units(
+    pool: &SourcePool,
+    database: &str,
+    units: Vec<AuditUnit>,
+    jobs: usize,
+    progress: Option<&Progress>,
+) -> Result<Vec<(RowsKey, u64, u128)>> {
+    let readers = jobs.min(units.len());
+    if readers <= 1 {
+        let conn = pool.get(Some(database)).await?;
+        let mut out = Vec::with_capacity(units.len());
+        for unit in units {
+            let (rows, sum) = table_stat(&conn.client, &unit, progress).await?;
+            out.push((unit.key, rows, sum));
+        }
+        return Ok(out);
+    }
+    let mut extra = Vec::with_capacity(readers - 1);
+    for _ in 1..readers {
+        extra.push(pool.open_reader(database).await?);
+    }
+    // The pool is not used elsewhere while the audit runs, so holding its
+    // connection for the duration costs nothing.
+    let pooled = pool.get(Some(database)).await?;
+    let clients: Vec<&ReadOnlyClient> = std::iter::once(&pooled.client)
+        .chain(extra.iter().map(|conn| &conn.client))
+        .collect();
+    // Largest first, taken by whichever reader is free: the long scans start
+    // early and the short ones fill in around them.
+    let next = AtomicUsize::new(0);
+    let units = &units;
+    let next = &next;
+    let per_reader =
+        futures_util::future::try_join_all(clients.into_iter().map(|client| async move {
+            let mut out = Vec::new();
+            loop {
+                let index = next.fetch_add(1, AtomicOrdering::Relaxed);
+                let Some(unit) = units.get(index) else {
+                    break;
+                };
+                let (rows, sum) = table_stat(client, unit, progress).await?;
+                out.push((unit.key.clone(), rows, sum));
+            }
+            Ok::<_, BackupError>(out)
+        }))
+        .await?;
+    Ok(per_reader.into_iter().flatten().collect())
 }
 
 /// Fold a snapshot into a single deterministic hex digest. Order-independent in
@@ -204,37 +520,31 @@ fn hash_catalog(p: &PgPlanPayload) -> String {
     blake3_hex(&bytes)
 }
 
-/// Row count and order-independent row commitment for one table, from a
+/// Row count and order-independent row commitment for one audit query, from a
 /// single streaming scan.
 async fn table_stat(
     client: &ReadOnlyClient,
-    db: &str,
-    schema: &str,
-    table: &str,
-    only: bool,
-    condition: Option<&str>,
-) -> Result<TableStat> {
-    let qual = quote_qualified(schema, table);
-    let copy_sql = checksum_sql(schema, table, only, condition);
+    unit: &AuditUnit,
+    progress: Option<&Progress>,
+) -> Result<(u64, u128)> {
+    let name = unit.key.name();
     let stream = client
-        .copy_out(&copy_sql)
+        .copy_out(&unit.sql)
         .await
-        .map_err(|e| BackupError::phase_src(Phase::Analyze, format!("checksum {qual}"), e))?;
+        .map_err(|e| BackupError::phase_src(Phase::Analyze, format!("checksum {name}"), e))?;
     futures_util::pin_mut!(stream);
-    let name = format!("{db}.{schema}.{table}");
     let mut fold = RowCommitment::default();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk
-            .map_err(|e| BackupError::phase_src(Phase::Analyze, format!("checksum {qual}"), e))?;
+            .map_err(|e| BackupError::phase_src(Phase::Analyze, format!("checksum {name}"), e))?;
         fold.update(&chunk, &name)?;
     }
-    let (rows, commitment) = fold.finish(&name)?;
-
-    Ok(TableStat {
-        name,
-        rows,
-        commitment,
-    })
+    let counted = fold.finish(&name)?;
+    if let Some(progress) = progress {
+        progress.work_step();
+        progress.work_bytes(unit.bytes);
+    }
+    Ok(counted)
 }
 
 /// The statement behind [`table_stat`]: one `md5` per row, streamed.
@@ -252,17 +562,36 @@ async fn table_stat(
 /// written to the source by a role holding only `pg_read_all_data`). `ROW(…)`
 /// is an anonymous `record`, and a cast from `record` can only be created by a
 /// superuser.
+///
+/// `blocks` restricts the scan to the heap blocks `[from, to)` (either end
+/// open) through `ctid`, which PostgreSQL 14+ answers with a TID range scan;
+/// on a partitioned parent the range applies to each leaf. A condition and a
+/// range are never combined: only an extension configuration table has a
+/// condition, and those are not split.
 pub(crate) fn checksum_sql(
     schema: &str,
     table: &str,
     only: bool,
     condition: Option<&str>,
+    blocks: (Option<u64>, Option<u64>),
 ) -> String {
     let qual = quote_qualified(schema, table);
     let scope = if only { format!("ONLY {qual}") } else { qual };
     // An extension configuration table's condition (`WHERE …`, verbatim from
     // `pg_extension.extcondition`); empty for an ordinary table.
-    let cond = condition.map(|c| format!(" {c}")).unwrap_or_default();
+    let mut cond = condition.map(|c| format!(" {c}")).unwrap_or_default();
+    if condition.is_none() {
+        let bounds: Vec<String> = [
+            blocks.0.map(|from| format!("t.ctid >= '({from},0)'::tid")),
+            blocks.1.map(|to| format!("t.ctid < '({to},0)'::tid")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if !bounds.is_empty() {
+            cond = format!(" WHERE {}", bounds.join(" AND "));
+        }
+    }
     format!("COPY (SELECT md5(ROW(t.*)::text) FROM {scope} t{cond}) TO STDOUT")
 }
 
@@ -445,18 +774,86 @@ mod tests {
             (true, None),
             (false, Some("WHERE k >= 1000")),
         ] {
-            let sql = checksum_sql("public", "t", only, condition);
+            let sql = checksum_sql("public", "t", only, condition, (None, None));
             assert!(sql.contains("md5(ROW(t.*)::text)"), "{sql}");
             assert!(!sql.contains("t::text"), "{sql}");
             assert!(crate::connect::guard_read_only(&sql).is_ok(), "{sql}");
         }
         assert_eq!(
-            checksum_sql("ext", "cfg", false, Some("WHERE k >= 1000")),
+            checksum_sql("ext", "cfg", false, Some("WHERE k >= 1000"), (None, None)),
             "COPY (SELECT md5(ROW(t.*)::text) FROM \"ext\".\"cfg\" t WHERE k >= 1000) TO STDOUT"
         );
         assert_eq!(
-            checksum_sql("public", "t", true, None),
+            checksum_sql("public", "t", true, None, (None, None)),
             "COPY (SELECT md5(ROW(t.*)::text) FROM ONLY \"public\".\"t\" t) TO STDOUT"
+        );
+    }
+
+    /// A split table's ranges start unbounded, end unbounded and meet exactly:
+    /// every block belongs to one range whatever the heap's size is when each
+    /// query runs.
+    #[test]
+    fn block_ranges_cover_the_heap_exactly_once() {
+        assert_eq!(block_ranges(0, 8192, AUDIT_CHUNK_BYTES), vec![(None, None)]);
+        assert_eq!(
+            block_ranges(AUDIT_CHUNK_BYTES, 8192, AUDIT_CHUNK_BYTES),
+            vec![(None, None)]
+        );
+        for bytes in [AUDIT_CHUNK_BYTES + 1, 10 * AUDIT_CHUNK_BYTES + 7, 250 << 30] {
+            let ranges = block_ranges(bytes, 8192, AUDIT_CHUNK_BYTES);
+            assert_eq!(ranges.len() as u64, bytes.div_ceil(AUDIT_CHUNK_BYTES));
+            assert_eq!(ranges[0].0, None);
+            assert_eq!(ranges[ranges.len() - 1].1, None);
+            for pair in ranges.windows(2) {
+                assert!(pair[0].1.is_some());
+                assert_eq!(pair[0].1, pair[1].0, "ranges must meet");
+            }
+            // Every range but the open last one ends past where it starts.
+            for (from, to) in &ranges {
+                if let (Some(from), Some(to)) = (from, to) {
+                    assert!(to > from);
+                }
+            }
+        }
+        // The count is capped, and the ranges then still cover the heap.
+        let huge = block_ranges(u64::MAX / 2, 8192, AUDIT_CHUNK_BYTES);
+        assert_eq!(huge.len() as u64, MAX_CHUNKS_PER_TABLE);
+        assert_eq!(huge[huge.len() - 1].1, None);
+    }
+
+    #[test]
+    fn a_block_range_is_a_ctid_condition_the_guard_accepts() {
+        let first = checksum_sql("public", "t", false, None, (None, Some(131_072)));
+        let middle = checksum_sql("public", "t", true, None, (Some(131_072), Some(262_144)));
+        let last = checksum_sql("public", "t", false, None, (Some(262_144), None));
+        assert_eq!(
+            first,
+            "COPY (SELECT md5(ROW(t.*)::text) FROM \"public\".\"t\" t \
+             WHERE t.ctid < '(131072,0)'::tid) TO STDOUT"
+        );
+        assert_eq!(
+            middle,
+            "COPY (SELECT md5(ROW(t.*)::text) FROM ONLY \"public\".\"t\" t \
+             WHERE t.ctid >= '(131072,0)'::tid AND t.ctid < '(262144,0)'::tid) TO STDOUT"
+        );
+        assert_eq!(
+            last,
+            "COPY (SELECT md5(ROW(t.*)::text) FROM \"public\".\"t\" t \
+             WHERE t.ctid >= '(262144,0)'::tid) TO STDOUT"
+        );
+        for sql in [first, middle, last] {
+            assert!(crate::connect::guard_read_only(&sql).is_ok(), "{sql}");
+        }
+        // A condition is never combined with a range.
+        assert_eq!(
+            checksum_sql(
+                "ext",
+                "cfg",
+                false,
+                Some("WHERE k >= 1000"),
+                (Some(1), Some(2))
+            ),
+            "COPY (SELECT md5(ROW(t.*)::text) FROM \"ext\".\"cfg\" t WHERE k >= 1000) TO STDOUT"
         );
     }
 }

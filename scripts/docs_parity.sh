@@ -68,14 +68,16 @@ OWNERSHIP = {
     "03-postgres.md": [
         "--host", "--port", "--user", "--password", "--database", "--sslmode",
         "--admin", "--overwrite", "--extension-version", "--hot-backup",
+        "--audit-jobs",
     ],
     "04-mongodb.md": [
         "--host", "--port", "--user", "--password", "--database",
-        "--uri", "--auth-db", "--overwrite",
+        "--uri", "--auth-db", "--overwrite", "--audit-jobs",
     ],
     "05-filesystem.md": [
         "--root", "--follow-symlinks", "--no-preserve-ownership",
         "--preserve-xattr", "--allow-atime-updates", "--overwrite",
+        "--audit-jobs",
     ],
     "06-s3.md": [
         "--bucket", "--endpoint", "--region", "--prefix",

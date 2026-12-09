@@ -45,6 +45,7 @@ rust-backup mongodb destination \
 | `--database <nome>` | `RUST_BACKUP_DATABASE` | nessuno | entrambi | limita la copia a un solo database. Se assente: tutti i database non di sistema |
 | `--auth-db <nome>` | `RUST_BACKUP_AUTH_DB` | nessuno | entrambi | database di autenticazione (di norma `admin`). È anche il database su cui vengono eseguiti i comandi di cluster (`buildInfo`, `usersInfo`); in mancanza si usa il database di destinazione della copia, altrimenti `admin` |
 | `--overwrite[=bool]` | `RUST_BACKUP_OVERWRITE` | falso | destinazione | autorizza il ripristino su collection già esistenti, eliminandole prima. Va confermato con gli host (vedi `--overwrite` più sotto) |
+| `--audit-jobs <n>` | `RUST_BACKUP_AUDIT_JOBS` | `4` | sorgente | letture parallele dell'audit di immutabilità (1–64). Vedi [Quanto costa l'audit](#quanto-costa-laudit---audit-jobs) |
 | `-P allow_skipped_namespaces=true` | — | falso | sorgente | accetta una copia parziale che omette i namespace non riproducibili (viste, collection time-series) |
 
 Valgono inoltre tutti i flag di trasporto di [02 — Trasporto](02-trasporto.md).
@@ -75,6 +76,26 @@ rust-backup mongodb source … -P allow_skipped_namespaces=true
 ```
 
 I namespace omessi vengono elencati nei log.
+
+## Quanto costa l'audit (`--audit-jobs`)
+
+L'audit che dimostra la sorgente intatta legge **ogni documento** prima del
+trasferimento e di nuovo dopo. Per accorciarlo:
+
+- l'impronta di una collection è la somma dei BLAKE3 dei suoi documenti: non
+  dipende dall'ordine di lettura, quindi la collection viene letta nell'ordine
+  in cui è memorizzata (una scansione, senza percorrere l'indice `_id`);
+- le collection vengono lette da `--audit-jobs` letture in parallelo (default
+  `4`), le più grandi per prime, e una collection oltre 256 MiB viene divisa in
+  intervalli di `_id` (punti di taglio presi con `$sample`, intervalli con
+  `min`/`max` sull'indice `_id`);
+- le collection *capped* restano lette in ordine naturale da una sola lettura:
+  il loro ordine è parte dello stato e l'impronta lo include;
+- l'analisi riusa il catalogo dell'audit appena fatto invece di rileggerlo.
+
+Ogni lettura parallela è un cursore in più sul server (il driver ne apre fino
+a 10 per host senza `maxPoolSize` nell'URI). La barra di avanzamento mostra le
+letture fatte e i byte stimati.
 
 ## `--overwrite`: cosa distrugge e quando
 

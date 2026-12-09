@@ -217,6 +217,30 @@ the two measurements is `SourceMutated` (I-IMMUT). The digest is prefixed
 `rust-backup/pg-fingerprint/v2` and is not comparable with a digest taken by an
 older build.
 
+**The audit reads in parallel.** Each database's tables are read by
+`audit_jobs` connections at once (default 4, `--audit-jobs`, 1..=64), the
+largest first. From PostgreSQL 14 a table whose heap exceeds 256 MiB is read
+in block ranges, `WHERE t.ctid >= '(a,0)'::tid AND t.ctid < '(b,0)'::tid`,
+which the server answers with a TID range scan of just those blocks; the first
+range has no lower bound and the last no upper bound, so the ranges cover the
+heap whatever its size when each runs. A partitioned parent is split by its
+largest leaf, and the range applies to every leaf. Before PostgreSQL 14 a
+`ctid` range still scans the whole table, so there only whole tables are
+spread over the connections. Because the commitment is a sum, the digest is
+the same however the rows were split (`tests/audit_live.rs`). The heap sizes
+come from `pg_relation_size`, which reads a file size and is on the guard's
+function allowlist. The extra connections are opened for the audit only,
+through the same read-only session setup, and closed when it ends; with
+`audit_jobs = 1` the audit uses the pooled connection alone, as before.
+
+**The analysis reuses the audit.** The session fingerprints the source and
+analyzes it straight after; the analysis takes the catalog and the exact row
+counts the fingerprint just produced instead of introspecting again and
+running a `count(*)` per table, which was one more full read of every table
+before the first byte moved. Only populated materialized views, which the
+audit does not read, are still counted. `plan`, which runs no audit, counts as
+before.
+
 A cluster of more than 200 000 data items is refused against the plan's item
 ceiling (`MAX_PLAN_ITEMS`), which is what keeps a peer-supplied plan from
 dictating the destination's allocation. The source raises the refusal itself,
@@ -387,7 +411,11 @@ in this repository.
 
 A run opens **one connection to the bootstrap database plus one per database it
 copies**, and every phase — the fingerprint audits, introspection, the row
-counts and the `COPY` stream — borrows them from the same pool. A connection the
+counts and the `COPY` stream — borrows them from the same pool. With
+`audit_jobs` above 1 the fingerprint audits also open up to `audit_jobs - 1`
+readers on the database they are reading — the pooled connection is the first
+reader — closed when the audit ends; `e2e/postgres_matrix.sh` widens its
+connection budget by the same amount. A connection the
 driver reports as closed is replaced once, so a restarted server does not fail
 the run at the first statement after it.
 

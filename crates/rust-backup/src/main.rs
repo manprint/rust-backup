@@ -255,6 +255,9 @@ struct ModuleParamArgs {
         require_equals = true
     )]
     hot_backup: Option<bool>,
+    /// postgres, mongodb, filesystem source: readers the immutability audit runs at once (1..=64; default 4).
+    #[arg(long = "audit-jobs", env = "RUST_BACKUP_AUDIT_JOBS")]
+    audit_jobs: Option<u32>,
 
     /// Extra module params as key=value (repeatable); overrides typed flags.
     #[arg(short = 'P', long = "param")]
@@ -366,6 +369,9 @@ impl ModuleParamArgs {
         put_str("extension_version", &self.extension_version);
         if let Some(p) = self.port {
             m.insert("port".into(), Value::Number(p.into()));
+        }
+        if let Some(jobs) = self.audit_jobs {
+            m.insert("audit_jobs".into(), Value::Number(jobs.into()));
         }
         // A bool folds whenever it was actually given, in either direction, so
         // an explicit `false` overrides a YAML `true` like every other field.

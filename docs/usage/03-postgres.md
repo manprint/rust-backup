@@ -62,6 +62,7 @@ RUST_BACKUP_PASSWORD="$DEST_PG_PASSWORD" rust-backup postgres destination \
 | `--admin[=bool]` | `RUST_BACKUP_ADMIN` | falso | destinazione | dichiara che la connessione è amministrativa: serve per creare ruoli, database e applicare le proprietà |
 | `--overwrite[=bool]` | `RUST_BACKUP_OVERWRITE` | falso | destinazione | autorizza il ripristino sopra database già esistenti. Senza, il preflight fallisce. Va confermato con `host:porta` (vedi `--overwrite` più sotto) |
 | `--hot-backup[=bool]` | `RUST_BACKUP_HOT_BACKUP` | falso | entrambi | backup **a caldo** di una sorgente che resta in linea: la sorgente legge ogni database da un solo snapshot e non viene sottoposta all'audit di immutabilità; la destinazione deve passarlo anch'essa per accettare il piano. Vedi [Backup a caldo](#backup-a-caldo---hot-backup) |
+| `--audit-jobs <n>` | `RUST_BACKUP_AUDIT_JOBS` | `4` | sorgente | connessioni per database con cui l'audit di immutabilità legge le tabelle (1–64). Vedi [Quanto costa l'audit](#quanto-costa-laudit---audit-jobs) |
 | `--extension-version <source\|default>` | `RUST_BACKUP_EXTENSION_VERSION` | `source` | destinazione | quale versione installare per ogni estensione della sorgente. `source`: esattamente quella della sorgente, e il preflight rifiuta il piano se la destinazione non ce l'ha. `default`: la versione predefinita della destinazione, registrata come `deviation:` nella riga `RESTORE VERIFIED` |
 | `-P sslrootcert=<file.pem>` | — | nessuno | entrambi | CA privata per `require`/`verify-ca`/`verify-full` |
 | `-P allow_unsupported_objects=true` | — | falso | sorgente | accetta una copia *consapevolmente parziale* di un cluster che contiene oggetti non riproducibili (vedi sotto) |
@@ -85,7 +86,8 @@ registrata una) e vi carica le righe della sorgente. Le righe inserite da
 `CREATE EXTENSION` vengono quindi sostituite, non sommate a quelle di origine.
 
 Durante l'analisi la sorgente conta le righe di ogni elemento del piano e di
-ogni vista materializzata popolata. La destinazione confronta quei numeri con
+ogni vista materializzata popolata (le righe delle tabelle vengono dall'audit
+appena fatto, che le ha già contate leggendole: vedi sotto). La destinazione confronta quei numeri con
 quelli che ha davvero scritto (`COPY`) o prodotto (`REFRESH`): una differenza è
 un errore di integrità e il ripristino fallisce. I digest BLAKE3 dimostrano che
 i byte arrivati sono quelli inviati; il conteggio dimostra che non ne sono
@@ -102,7 +104,37 @@ Il contratto completo, con il dettaglio di partizionamento, ereditarietà,
 
 La sorgente apre **una connessione al database bootstrap più una per ogni
 database copiato**, riusate da tutte le fasi (impronta, analisi, conteggi,
-`COPY`).
+`COPY`). Durante l'audit di immutabilità, se `--audit-jobs` è maggiore di 1,
+apre in più fino a `--audit-jobs` − 1 connessioni verso il database che sta
+leggendo (la connessione del database fa da prima), e le chiude a fine audit:
+con il default, al massimo 3 connessioni in più, da considerare in
+`max_connections` e nell'eventuale `CONNECTION LIMIT` del ruolo.
+
+### Quanto costa l'audit (`--audit-jobs`)
+
+L'audit che dimostra la sorgente intatta legge **ogni riga di ogni tabella**
+(un `md5` per riga, calcolato dal server) prima del trasferimento e di nuovo
+dopo. Su un database di centinaia di GB è la parte più lunga prima del primo
+byte. Per accorciarla:
+
+- le tabelle vengono lette da `--audit-jobs` connessioni in parallelo (default
+  `4`), le più grandi per prime;
+- da PostgreSQL 14 una tabella oltre 256 MiB viene divisa in intervalli di
+  blocchi (`ctid`, una *TID range scan* per intervallo), così anche una sola
+  tabella enorme usa tutte le connessioni. Le tabelle partizionate vengono
+  divise allo stesso modo, partizione per partizione. Su PostgreSQL 10–13 il
+  parallelismo è solo fra tabelle;
+- l'impronta è una somma delle righe, quindi il risultato è **identico** a
+  quello di una lettura sequenziale: cambia solo il tempo;
+- l'analisi riusa catalogo e conteggi dell'audit appena fatto invece di
+  rileggere il catalogo e fare un `count(*)` di ogni tabella.
+
+Misura (PostgreSQL 16, tabella da 1,28 GB in cache, server con 16 core):
+11,5 s con la 1.0.2, 11,4 s con `--audit-jobs 1`, 4,2 s con 4, 2,5 s con 8. Ogni connessione in più
+occupa un core del server per la durata dell'audit: su una sorgente di
+produzione si alza il valore verso il numero di core quando il server può
+permetterselo. La barra di avanzamento mostra le letture fatte e i byte stimati
+(`audit: checksumming every row (…), 12/240 done …`).
 
 Le sessioni di sorgente hanno `lock_timeout=30s`: se qualcun altro tiene una
 tabella in `ACCESS EXCLUSIVE`, la copia fallisce entro trenta secondi con il

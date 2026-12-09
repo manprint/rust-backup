@@ -210,6 +210,38 @@ impl ReadOnlyDatabase {
             .map_err(driver_error)
     }
 
+    /// About `size` `_id`s drawn at random from `collection`, in index order:
+    /// split points for reading a large collection in ranges. A fixed
+    /// pipeline — `$sample`, `$project`, `$sort` — rather than an arbitrary
+    /// one, so no caller can reach a writing stage through it. `$sample` is
+    /// served by a random cursor while `size` stays under 5% of the
+    /// collection, which the caller ensures by asking only of large ones.
+    pub(crate) async fn sample_ids(
+        &self,
+        collection: &str,
+        size: u64,
+    ) -> Result<Vec<mongodb::bson::Bson>> {
+        let size = i64::try_from(size).unwrap_or(i64::MAX);
+        let pipeline = [
+            doc! { "$sample": { "size": size } },
+            doc! { "$project": { "_id": 1 } },
+            doc! { "$sort": { "_id": 1 } },
+        ];
+        let documents: Vec<Document> = self
+            .inner
+            .collection::<Document>(collection)
+            .aggregate(pipeline)
+            .await
+            .map_err(driver_error)?
+            .try_collect()
+            .await
+            .map_err(driver_error)?;
+        Ok(documents
+            .into_iter()
+            .filter_map(|mut document| document.remove("_id"))
+            .collect())
+    }
+
     pub(crate) async fn estimated_document_count(&self, collection: &str) -> Result<u64> {
         self.inner
             .collection::<Document>(collection)
@@ -519,6 +551,7 @@ mod tests {
             allow_skipped_namespaces: false,
             auth_db: None,
             overwrite: false,
+            audit_jobs: None,
         };
         let mut opts = client_options(&params).await.expect("parse uri");
         assert!(

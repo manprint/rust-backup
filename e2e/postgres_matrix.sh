@@ -17,11 +17,17 @@
 # Usage: bash e2e/postgres_matrix.sh [SOURCE[:DESTINATION] ...] (default: 16)
 # Env:   RB_PG_IMAGE_REPO=postgis/postgis runs the PostGIS image set and the
 #        M-PG-GIS-* rows.
+#        RB_PG_AUDIT_JOBS=n (default 4) is the source's --audit-jobs; the
+#        connection budget grows by n - 1 with it.
 # Needs: docker, cargo. No sudo. Relay-only (--no-udp) for CI determinism.
 # Exits: 0 all rows passed, 1 any row failed, 77 the environment cannot run the
 #        case (no image tag for this major).
 set -euo pipefail
 cd "$(dirname "$0")/.."
+AUDIT_JOBS=${RB_PG_AUDIT_JOBS:-4}
+# T-PG-CONN: one boot connection, one per database, one of tolerance, and the
+# audit's extra readers (`--audit-jobs` minus the pooled connection it reuses).
+CONN_BUDGET=$((3 + AUDIT_JOBS - 1))
 source e2e/lib.sh
 
 CASES=("${@:-16}")
@@ -437,6 +443,7 @@ run_transfer() { # src_port dst_port channel [abort|overwrite|source-only] [data
   "$BIN" postgres source --to "127.0.0.1:${CTRL_PORT}" --channel "$channel" \
     --no-udp --insecure --host 127.0.0.1 --port "$src_port" --user "$SOURCE_USER" \
     --password "$SOURCE_PASSWORD" --database "$database" --sslmode disable \
+    --audit-jobs "$AUDIT_JOBS" \
     ${EXTRA_SRC_ARGS[@]+"${EXTRA_SRC_ARGS[@]}"} >"$WORK/src.log" 2>&1 &
   local src_pid=$!; PIDS+=("$src_pid")
 
@@ -974,8 +981,9 @@ for CASE in "${CASES[@]}"; do
     pass_row "ROWS-VERIFIED"
   fi
 
-  # T-PG-CONN: one boot connection plus one per database, plus one of tolerance.
-  if rb_pg_assert_connections "$WORK/conns.samples" 3; then
+  # T-PG-CONN: one boot connection plus one per database, plus one of
+  # tolerance, plus the audit's extra readers.
+  if rb_pg_assert_connections "$WORK/conns.samples" "$CONN_BUDGET"; then
     pass_row "CONN-BUDGET"
   else
     fail_row "CONN-BUDGET" "the source opened more connections than the budget"
@@ -1176,7 +1184,7 @@ SQL
     head -20 "$WORK/lp.diff"
   elif ! rb_pg_assert_readonly_log "$SRC" rb_ro "$LP_MARK"; then
     fail_row "T-IMMUT-PG-LP" "the least-privilege source issued a non-read statement"
-  elif ! rb_pg_assert_connections "$WORK/lp.samples" 3; then
+  elif ! rb_pg_assert_connections "$WORK/lp.samples" "$CONN_BUDGET"; then
     fail_row "T-IMMUT-PG-LP" "the least-privilege source exceeded the connection budget"
   else
     pass_row "T-IMMUT-PG-LP"

@@ -1613,6 +1613,7 @@ mod tests {
         PostgresParams {
             allow_unsupported_objects: false,
             hot_backup: false,
+            audit_jobs: None,
             host: "localhost".into(),
             port: 5432,
             user: "postgres".into(),

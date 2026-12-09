@@ -49,6 +49,7 @@ sudo rust-backup filesystem destination \
 | `--overwrite[=bool]` | `RUST_BACKUP_OVERWRITE` | falso | destinazione | se la root non è vuota, **cancella tutto il suo contenuto** dopo il preflight e prima del primo byte, poi ripristina. Va confermato con la radice. Vedi la sezione su `--overwrite` più sotto |
 | `--no-preserve-ownership[=bool]` | `RUST_BACKUP_NO_PRESERVE_OWNERSHIP` | falso (cioè: ownership preservata) | destinazione | rinuncia esplicita al ripristino di uid/gid. I file diventano dell'utente che esegue il processo; contenuti, permessi, date e link restano verificati |
 | `--allow-atime-updates[=bool]` | `RUST_BACKUP_ALLOW_ATIME_UPDATES` | falso | sorgente | accetta che la lettura aggiorni l'**access time** di file e directory. Serve solo quando il processo non è proprietario dei file o delle directory e non ha `CAP_FOWNER`: in quel caso `O_NOATIME` viene rifiutato dal kernel e senza questo flag la corsa termina prima di trasferire qualsiasi byte |
+| `--audit-jobs <n>` | `RUST_BACKUP_AUDIT_JOBS` | `4` | sorgente | thread con cui l'audit di immutabilità legge e calcola l'hash dei file (1–64). Vedi [Costo dell'impronta](#costo-dellimpronta-e-limiti-di-perimetro) |
 | `--follow-symlinks[=bool]` | `RUST_BACKUP_FOLLOW_SYMLINKS` | falso | entrambi | **rifiutato da questa build**: seguire un link potrebbe uscire dalla root dichiarata e non preserverebbe il link come tale. I symlink vengono comunque copiati *come symlink* |
 | `--preserve-xattr[=bool]` | `RUST_BACKUP_PRESERVE_XATTR` | falso | entrambi | **rifiutato da questa build**: gli attributi estesi saranno supportati quando esisterà un'implementazione sicura compatibile con `forbid(unsafe_code)` |
 | `-P preserve_ownership=true\|false` | — | `true` | destinazione | stesso parametro di `--no-preserve-ownership`, ma con il nome positivo: è la forma usata nello YAML |
@@ -317,6 +318,14 @@ dopo. Una copia legge quindi l'albero sorgente **tre volte** (impronta, stream,
 impronta). Su alberi grandi è il costo dominante della corsa; è il prezzo della
 riga `BACKUP VERIFIED: source unchanged`, perché un'impronta sui soli metadati
 certificherebbe anche un albero riscritto sul posto.
+
+Per accorciarla, l'impronta legge i file con `--audit-jobs` thread (default
+`4`) e divide un file oltre 256 MiB in segmenti letti da thread diversi, così
+anche un unico file enorme usa tutti i thread. Su dischi veloci (SSD, NVMe,
+storage di rete con molte code) il tempo scende quasi in proporzione; su un
+disco meccanico singolo più letture contemporanee possono rallentare, e conviene
+`--audit-jobs 1`. L'analisi riusa l'elenco dell'albero fatto dall'impronta
+invece di ripercorrerlo.
 
 Cosa resta fuori dal perimetro, per scelta esplicita:
 

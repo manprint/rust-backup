@@ -12,6 +12,7 @@ fn params_from_env() -> Option<PostgresParams> {
     Some(PostgresParams {
         allow_unsupported_objects: false,
         hot_backup: false,
+        audit_jobs: None,
         host,
         port: std::env::var("RUST_BACKUP_PG_PORT")
             .ok()

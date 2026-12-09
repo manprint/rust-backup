@@ -27,6 +27,7 @@ use rb_core::plan::{BackupMode, BackupPlan, IntegritySpec, PlanItem, PLAN_FORMAT
 
 use crate::connect::{ReadOnlyClient, SourcePool};
 use crate::ddl::quote_qualified;
+use crate::immutability::RowsKey;
 use crate::model::*;
 use crate::PostgresParams;
 
@@ -1446,7 +1447,16 @@ pub(crate) fn count_sql(schema: &str, table: &str, only: bool, condition: Option
 /// cannot prove that nothing was left behind. The count is the other half, and
 /// it is taken on the source's read-only connection during `analyze`, in
 /// exactly the scope the item streams.
-pub async fn gather_row_counts(pool: &SourcePool, payload: &mut PgPlanPayload) -> Result<()> {
+///
+/// `known` carries the counts the pre-run immutability audit already took, in
+/// the same scopes (see [`crate::immutability::Baseline`]): a relation found
+/// there is not scanned again. Only populated materialized views, which the
+/// audit does not read, are then counted here.
+pub(crate) async fn gather_row_counts(
+    pool: &SourcePool,
+    payload: &mut PgPlanPayload,
+    known: &HashMap<RowsKey, u64>,
+) -> Result<()> {
     let delta = expected_rows_delta();
     let shift = |value: i64| Some(value.saturating_add(delta).max(0));
 
@@ -1464,6 +1474,15 @@ pub async fn gather_row_counts(pool: &SourcePool, payload: &mut PgPlanPayload) -
                 // A partition's rows ride its parent's item, so it has no item
                 // and nothing to compare a count with.
                 if table.partition_of.is_some() {
+                    continue;
+                }
+                let key = RowsKey::Table {
+                    database: db.name.clone(),
+                    schema: table.schema.clone(),
+                    table: table.name.clone(),
+                };
+                if let Some(&rows) = known.get(&key) {
+                    table.expected_rows = shift(i64::try_from(rows).unwrap_or(i64::MAX));
                     continue;
                 }
                 let qual = format!("{}.{}", table.schema, table.name);
@@ -1493,6 +1512,15 @@ pub async fn gather_row_counts(pool: &SourcePool, payload: &mut PgPlanPayload) -
         }
 
         for config in &mut db.extension_configs {
+            let key = RowsKey::Config {
+                database: db.name.clone(),
+                schema: config.schema.clone(),
+                table: config.table.clone(),
+            };
+            if let Some(&rows) = known.get(&key) {
+                config.expected_rows = shift(i64::try_from(rows).unwrap_or(i64::MAX));
+                continue;
+            }
             let sql = count_sql(
                 &config.schema,
                 &config.table,

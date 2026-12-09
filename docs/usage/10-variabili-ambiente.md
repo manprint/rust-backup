@@ -99,6 +99,7 @@ commentata nel file `--env-file`).
 | `RUST_BACKUP_OVERWRITE` | `--overwrite` | tutti i moduli (destinazione) |
 | `RUST_BACKUP_EXTENSION_VERSION` | `--extension-version` | postgres (destinazione) |
 | `RUST_BACKUP_HOT_BACKUP` | `--hot-backup` | postgres (sorgente e destinazione) |
+| `RUST_BACKUP_AUDIT_JOBS` | `--audit-jobs` | postgres, mongodb, filesystem (sorgente) |
 
 I parametri senza flag dedicato (`sslrootcert`, `allow_unsupported_objects`,
 `allow_skipped_namespaces`, `create_bucket`, `preserve_ownership`) **non** hanno
@@ -131,12 +132,17 @@ Per il modulo `s3`, quando `--access-key`/`--secret-key` non sono impostate,
 valgono le variabili standard della catena AWS (`AWS_ACCESS_KEY_ID`,
 `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_PROFILE`, ruolo dell'istanza).
 
-`RUST_BACKUP_S3_TEST_FAIL_AFTER_PART` e
-`RUST_BACKUP_PG_TEST_EXPECTED_ROWS_DELTA` sono agganci di test usati dagli
+`RUST_BACKUP_S3_TEST_FAIL_AFTER_PART`,
+`RUST_BACKUP_PG_TEST_EXPECTED_ROWS_DELTA`,
+`RUST_BACKUP_PG_TEST_AUDIT_CHUNK_BYTES` e
+`RUST_BACKUP_MONGO_TEST_AUDIT_SPLIT_BYTES` sono agganci di test usati dagli
 script e2e: non fanno parte della superficie di configurazione supportata. Il
 secondo altera di proposito, sulla sola sorgente, il numero di righe scritto nel
 piano, così l'e2e può dimostrare che la destinazione rifiuta davvero un
-ripristino incompleto.
+ripristino incompleto. Il terzo e il quarto abbassano la dimensione oltre la
+quale l'audit divide una tabella PostgreSQL in intervalli di blocchi o una
+collection MongoDB in intervalli di `_id` (256 MiB in entrambi i casi), così le
+fixture piccole percorrono lo stesso codice di una tabella grande.
 
 ## Usarle bene
 

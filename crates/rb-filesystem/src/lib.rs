@@ -75,6 +75,11 @@ pub struct FilesystemParams {
     /// followed. Without it a non-empty root fails preflight.
     #[serde(default)]
     pub overwrite: bool,
+    /// Source: threads the immutability audit hashes file contents with
+    /// (`--audit-jobs`, 1..=64, default 4). A large file is hashed in
+    /// segments by several threads at once.
+    #[serde(default)]
+    pub audit_jobs: Option<u32>,
 }
 
 fn default_preserve_ownership() -> bool {
@@ -146,7 +151,12 @@ impl BackupModule for Module {
     async fn open_source(&self, params: &TargetParams) -> Result<Box<dyn Source>> {
         let params: FilesystemParams = params.deserialize()?;
         source::validate_source_params(&params)?;
-        Ok(Box::new(FilesystemSource { params }))
+        let audit_jobs = rb_core::module::audit_jobs(params.audit_jobs)?;
+        Ok(Box::new(FilesystemSource {
+            params,
+            audit_jobs,
+            baseline: std::sync::Mutex::new(None),
+        }))
     }
 
     async fn open_destination(&self, params: &TargetParams) -> Result<Box<dyn Destination>> {
@@ -158,12 +168,28 @@ impl BackupModule for Module {
 
 struct FilesystemSource {
     params: FilesystemParams,
+    /// Threads the immutability audit hashes with.
+    audit_jobs: usize,
+    /// The tree the last fingerprint walked, handed to the analysis that
+    /// follows it (the session fingerprints the source and analyzes it
+    /// straight after): the plan describes exactly the tree the immutability
+    /// baseline committed to, and the tree is walked once instead of twice.
+    /// Every fingerprint still walks and reads the tree afresh.
+    baseline: std::sync::Mutex<Option<FilesystemPlan>>,
 }
 
 #[async_trait]
 impl Source for FilesystemSource {
     async fn analyze(&self) -> Result<BackupPlan> {
-        source::analyze(&self.params).await
+        let baseline = self
+            .baseline
+            .lock()
+            .ok()
+            .and_then(|mut cached| cached.take());
+        match baseline {
+            Some(walked) => source::analyze_walked(&self.params, walked).await,
+            None => source::analyze(&self.params).await,
+        }
     }
 
     async fn stream_out(&self, plan: &BackupPlan, sink: &mut dyn ChunkSink) -> Result<()> {
@@ -171,7 +197,11 @@ impl Source for FilesystemSource {
     }
 
     async fn fingerprint(&self) -> Result<String> {
-        immutability::fingerprint(&self.params).await
+        let (digest, walked) = immutability::fingerprint(&self.params, self.audit_jobs).await?;
+        if let Ok(mut cached) = self.baseline.lock() {
+            *cached = Some(walked);
+        }
+        Ok(digest)
     }
 }
 
@@ -341,6 +371,7 @@ mod tests {
             preserve_xattr: false,
             allow_atime_updates: false,
             overwrite: false,
+            audit_jobs: None,
         }
     }
 
@@ -395,6 +426,8 @@ mod tests {
         }
         let source = FilesystemSource {
             params: params(&root),
+            audit_jobs: 1,
+            baseline: std::sync::Mutex::new(None),
         };
         let plan = source.analyze().await.unwrap();
         for pass in ["fingerprint", "analyze", "stream_out"] {
@@ -695,6 +728,8 @@ mod tests {
         fixture(&root);
         let source = FilesystemSource {
             params: params(&root),
+            audit_jobs: 1,
+            baseline: std::sync::Mutex::new(None),
         };
         let plan = source.analyze().await.unwrap();
         let payload: FilesystemPlan = serde_json::from_value(plan.payload.clone()).unwrap();
@@ -729,6 +764,8 @@ mod tests {
     async fn plan_of(root: &Path) -> (FilesystemSource, BackupPlan) {
         let source = FilesystemSource {
             params: params(root),
+            audit_jobs: 1,
+            baseline: std::sync::Mutex::new(None),
         };
         let plan = source.analyze().await.unwrap();
         (source, plan)
@@ -1026,6 +1063,8 @@ mod tests {
 
         let source = FilesystemSource {
             params: params(&source_root),
+            audit_jobs: 1,
+            baseline: std::sync::Mutex::new(None),
         };
         let plan = source.analyze().await.unwrap();
         let payload = crate::source::payload(&plan, Phase::Analyze).unwrap();
@@ -1074,6 +1113,8 @@ mod tests {
         let listener = std::os::unix::net::UnixListener::bind(root.join("sock")).unwrap();
         let source = FilesystemSource {
             params: params(&root),
+            audit_jobs: 1,
+            baseline: std::sync::Mutex::new(None),
         };
         let error = source
             .analyze()
@@ -1653,6 +1694,8 @@ mod tests {
         fixture(&source_root);
         let source = FilesystemSource {
             params: params(&source_root),
+            audit_jobs: 1,
+            baseline: std::sync::Mutex::new(None),
         };
         let plan = source.analyze().await.unwrap();
         let mut sink = RecordingSink::default();
@@ -1852,6 +1895,8 @@ mod tests {
         fixture(&source_root);
         let source = FilesystemSource {
             params: params(&source_root),
+            audit_jobs: 1,
+            baseline: std::sync::Mutex::new(None),
         };
         let plan = source.analyze().await.unwrap();
         let item = plan
@@ -1889,11 +1934,68 @@ mod tests {
         fixture(&root);
         let source = FilesystemSource {
             params: params(&root),
+            audit_jobs: 1,
+            baseline: std::sync::Mutex::new(None),
         };
         let before = source.fingerprint().await.unwrap();
         assert_eq!(before, source.fingerprint().await.unwrap());
         fs::write(root.join("nested/data.bin"), b"changed").unwrap();
         assert_ne!(before, source.fingerprint().await.unwrap());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Rewrite `path` with `content`, keeping its mtime: only the bytes change.
+    fn rewrite_in_place(path: &Path, content: &[u8]) {
+        let mtime = fs::metadata(path).unwrap().modified().unwrap();
+        fs::write(path, content).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+    }
+
+    /// The digest does not depend on how many threads read the tree, and a
+    /// one-byte change inside any segment of a split file — size and mtime
+    /// kept — changes it.
+    #[test]
+    fn the_digest_is_thread_independent_and_sees_every_segment() {
+        let root = tempdir("audit-segments");
+        let big = root.join("big");
+        let mut content: Vec<u8> = (0..10_000_u32).map(|i| (i % 251) as u8).collect();
+        fs::write(&big, &content).unwrap();
+        fs::create_dir(root.join("sub")).unwrap();
+        for index in 0..20_u8 {
+            fs::write(root.join(format!("sub/f{index}")), vec![index; 300]).unwrap();
+        }
+        let params = params(&root);
+        let digest = |jobs| {
+            immutability::fingerprint_tree(&params, jobs, 1024, None)
+                .unwrap()
+                .0
+        };
+        let one = digest(1);
+        for jobs in [2, 4, 64] {
+            assert_eq!(digest(jobs), one, "jobs {jobs}");
+        }
+        assert_eq!(
+            immutability::fingerprint_tree(&params, 3, 4096, None)
+                .unwrap()
+                .0,
+            immutability::fingerprint_tree(&params, 1, 4096, None)
+                .unwrap()
+                .0
+        );
+
+        for offset in [0, 1023, 1024, 5000, 9999] {
+            content[offset] ^= 0xff;
+            rewrite_in_place(&big, &content);
+            assert_ne!(digest(4), one, "a change at byte {offset} went unseen");
+            content[offset] ^= 0xff;
+            rewrite_in_place(&big, &content);
+            assert_eq!(digest(4), one, "restoring byte {offset}");
+        }
+        fs::remove_dir_all(&root).unwrap();
     }
 }

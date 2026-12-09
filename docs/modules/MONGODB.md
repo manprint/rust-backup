@@ -166,12 +166,27 @@ fresh collection name and switch over if they must survive a failed attempt.
   what keeps a peer-supplied plan from dictating the destination's allocation.
   The source raises it itself, naming the ceiling, before the plan is sent.
 - **Every document is read three times per run**: the fingerprint before, the
-  transfer, and the fingerprint after. The fingerprint hashes the full
-  `_id`-ordered content of every collection in one scan — a sample could not
-  catch a mutation outside it — and I-IMMUT requires it on both sides of the
-  run, including a failed one. (It used to add a `count_documents` per
-  collection, a second scan that told it nothing the checksum did not.) The
-  destination read-back adds a fourth full read on its own side.
+  transfer, and the fingerprint after. The fingerprint hashes the full content
+  of every collection — a sample could not catch a mutation outside it — and
+  I-IMMUT requires it on both sides of the run, including a failed one. (It
+  used to add a `count_documents` per collection, a second scan that told it
+  nothing the checksum did not.) The destination read-back adds a fourth full
+  read on its own side.
+- **The fingerprint is read in parallel, in storage order.** A collection's
+  commitment is the wrapping sum of the first 128 bits of each raw document's
+  BLAKE3: `_id` is unique, so the set of documents is the collection, and the
+  sum is the same in whatever order the documents arrive. The audit therefore
+  scans each collection in storage order (`$natural`, no `_id` index walk and
+  its random fetches), runs `audit_jobs` reads at a time (default 4, each a
+  task of its own so hashing uses as many cores), and reads a collection over
+  256 MiB in `_id` ranges: split points come from a fixed `$sample` →
+  `$project` → `$sort` pipeline, and each range is a `find` hinted on `_id`
+  with `min`/`max`, which bound the index scan in index order across BSON
+  types, so the ranges cover the collection exactly. A capped collection, whose
+  `$natural` order is state, is still read by one cursor in that order and
+  hashed in order; so is one with a clustered index. Prefix
+  `rust-backup/mongo-fingerprint/v2`. The analysis reuses the catalog the
+  pre-run fingerprint introspected.
 - Source cursors are opened with `noCursorTimeout`, because backpressure is
   supposed to stall them: the cursor advances only when the destination has
   taken the previous chunk, and a `--max-rate` cap stalls it further. Without

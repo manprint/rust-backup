@@ -20,6 +20,30 @@ use crate::error::{BackupError, Result};
 use crate::plan::{printable, BackupPlan, Preflight};
 use crate::verification::{RestoreEvidence, VerificationReport};
 
+/// Readers an immutability audit runs at once when the operator sets none
+/// (`audit_jobs`, `--audit-jobs`).
+///
+/// A full-content audit reads the whole source, before and after every run;
+/// one reader at a time leaves a database server's other cores, and a disk's
+/// queue, idle while a large source takes hours. Four keeps the extra load on a
+/// production source modest. The operator raises it toward the source's core
+/// count when the source can take it.
+pub const DEFAULT_AUDIT_JOBS: u32 = 4;
+/// The most readers an audit may be asked for: each is one database
+/// connection or one thread on the source.
+pub const MAX_AUDIT_JOBS: u32 = 64;
+
+/// Validate a module's `audit_jobs` parameter and apply the default.
+pub fn audit_jobs(requested: Option<u32>) -> Result<usize> {
+    match requested {
+        None => Ok(DEFAULT_AUDIT_JOBS as usize),
+        Some(jobs) if (1..=MAX_AUDIT_JOBS).contains(&jobs) => Ok(jobs as usize),
+        Some(jobs) => Err(BackupError::Config(format!(
+            "audit_jobs={jobs} is outside the supported range 1..={MAX_AUDIT_JOBS}"
+        ))),
+    }
+}
+
 /// Opaque per-target parameter bag (merged from CLI/env/yaml). Each module
 /// deserializes it into its own typed params struct.
 #[derive(Clone, Debug, Default)]

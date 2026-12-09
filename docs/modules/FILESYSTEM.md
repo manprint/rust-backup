@@ -153,8 +153,8 @@ Files are read with `O_RDONLY` and `O_NOATIME`, and directories are listed
 through a descriptor opened `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NOATIME`,
 so a backup leaves even the access times untouched. Directories matter as much
 as files: listing one is a read (`getdents`), the walk lists every directory of
-the tree on each of the three source passes (analyze, fingerprint before and
-after), and through a plain descriptor each of them moved the directory's atime
+the tree on each source walk (the fingerprint before, whose walk the analysis
+reuses, and the fingerprint after), and through a plain descriptor each of them moved the directory's atime
 — on a `relatime` mount whenever it was older than a day or not newer than the
 directory's mtime/ctime. The kernel allows `O_NOATIME` only to the owner or to a
 process with `CAP_FOWNER`; for anything else it answers `EPERM`, and the read
@@ -224,6 +224,17 @@ of the run, and on a slow disk it roughly triples the time a plain copy would
 take. It is not an optimisation that was forgotten: it is the evidence behind
 `BACKUP VERIFIED: source unchanged`, and a fingerprint over metadata alone would
 certify a tree whose contents had been rewritten in place.
+
+What can be made faster is how it reads. The fingerprint hashes file contents
+with `audit_jobs` threads (default 4, `--audit-jobs`, 1..=64), each opening
+files through its own `Tree` with the same opener the transfer uses, and cuts
+a file larger than 256 MiB into segments that different threads read with
+`pread`; the content enters the digest as the BLAKE3 of each segment, in order
+(prefix `rust-backup/fs-fingerprint/v2`). The last segment of a file reads to
+end of file, so a file that grew after the walk still reads as changed. The
+analysis reuses the walk the pre-run fingerprint made instead of walking the
+tree again. On a single spinning disk, concurrent reads can be slower than one;
+`--audit-jobs 1` reads one file at a time as before.
 
 ## Current limits
 

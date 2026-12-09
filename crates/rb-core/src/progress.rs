@@ -125,11 +125,12 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    /// The byte counter the current stage advances: the read-back bytes while
-    /// verifying, the payload bytes otherwise. A caller computing a recent rate
+    /// The byte counter the current stage advances: the bytes the audit or the
+    /// read-back went through while auditing or verifying, the payload bytes
+    /// otherwise. A caller computing a recent rate
     /// differences this value between two snapshots.
     pub fn moving_bytes(&self) -> u64 {
-        if self.stage == Stage::Verifying {
+        if matches!(self.stage, Stage::Verifying | Stage::Auditing) {
             self.work_bytes
         } else {
             self.bytes_done
@@ -150,7 +151,26 @@ impl Snapshot {
                 format!("connecting: {what}, {since}")
             }
             Stage::Auditing => {
-                format!("audit: fingerprinting the source for the immutability check, {since}")
+                let what = if self.detail.is_empty() {
+                    "fingerprinting the source for the immutability check"
+                } else {
+                    self.detail.as_str()
+                };
+                if self.work_total > 0 {
+                    // A module that announces its audit work (scans, files,
+                    // bytes) gets counts; the bytes are its estimate.
+                    format!(
+                        "audit: {what}, {}/{} done  {}/~{}  ({:.1}%)  {}/s, {since}",
+                        self.work_done,
+                        self.work_total,
+                        human_bytes(self.work_bytes),
+                        human_bytes(self.work_bytes_total),
+                        percent(self.work_bytes, self.work_bytes_total),
+                        human_bytes(rate),
+                    )
+                } else {
+                    format!("audit: {what}, {since}")
+                }
             }
             Stage::Analyzing => {
                 format!("analyze: reading the source and building the plan, {since}")
@@ -598,6 +618,30 @@ mod tests {
         );
         assert!(verify.contains("50 B/s"), "{verify}");
         assert!(verify.ends_with("4s in this stage"), "{verify}");
+    }
+
+    /// An audit that announces its work shows how far it got; one that does
+    /// not keeps the plain line.
+    #[test]
+    fn an_announced_audit_renders_its_counts() {
+        let progress = Progress::default();
+        progress.set_stage(Stage::Auditing);
+        assert_eq!(
+            progress.snapshot().render(0, 5.0),
+            "audit: fingerprinting the source for the immutability check, 5s in this stage"
+        );
+        progress.begin_work(Stage::Auditing, "checksumming every row", 4, 4096);
+        progress.work_step();
+        progress.work_bytes(1024);
+        let snapshot = progress.snapshot();
+        assert_eq!(snapshot.moving_bytes(), 1024);
+        let line = snapshot.render(512, 5.0);
+        assert!(
+            line.starts_with("audit: checksumming every row, 1/4 done"),
+            "{line}"
+        );
+        assert!(line.contains("(25.0%)"), "{line}");
+        assert!(line.ends_with("5s in this stage"), "{line}");
     }
 
     #[test]

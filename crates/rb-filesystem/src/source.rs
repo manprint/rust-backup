@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use nix::errno::Errno;
 use nix::fcntl::{fcntl, open, openat, FcntlArg, OFlag};
 use nix::sys::stat::{fstat, Mode, SFlag};
+use nix::sys::uio::pread;
 use nix::unistd::read;
 use rb_core::channel::ChunkSink;
 use rb_core::error::{BackupError, Phase, Result};
@@ -37,9 +38,26 @@ pub(crate) async fn analyze(params: &FilesystemParams) -> Result<BackupPlan> {
     crate::blocking(Phase::Analyze, move || analyze_tree(&params)).await
 }
 
+/// The plan for a tree the pre-run fingerprint has already walked.
+pub(crate) async fn analyze_walked(
+    params: &FilesystemParams,
+    walked: FilesystemPlan,
+) -> Result<BackupPlan> {
+    let params = params.clone();
+    crate::blocking(Phase::Analyze, move || {
+        let root = checked_root(&params, Phase::Analyze)?;
+        build_plan(&root, walked)
+    })
+    .await
+}
+
 fn analyze_tree(params: &FilesystemParams) -> Result<BackupPlan> {
     let root = checked_root(params, Phase::Analyze)?;
     let payload = crate::walk::collect(&root, Atime::of_source(params))?;
+    build_plan(&root, payload)
+}
+
+fn build_plan(root: &Path, payload: FilesystemPlan) -> Result<BackupPlan> {
     let mut next_id = 1_u32;
     let items = payload
         .entries
@@ -477,6 +495,35 @@ impl NoAtimeReader {
                 // our behalf: a signal delivered mid-read is an interruption of
                 // the syscall, not a failure of the file, and abandoning a tree
                 // halfway over one would be a self-inflicted backup failure.
+                Err(Errno::EINTR) => continue,
+                Err(error) => {
+                    return Err(BackupError::phase(
+                        self.phase,
+                        format!("read {}: {error}", self.path.display()),
+                    ))
+                }
+            }
+        }
+        Ok(used)
+    }
+}
+
+impl NoAtimeReader {
+    /// Fill `buf` from byte `offset` of the file, without moving any shared
+    /// position: fewer bytes than `buf.len()` only at end of file. Lets the
+    /// audit hash segments of one large file on several threads.
+    pub(crate) fn fill_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        let mut used = 0;
+        while used < buf.len() {
+            let at = i64::try_from(offset.saturating_add(used as u64)).map_err(|_| {
+                BackupError::phase(
+                    self.phase,
+                    format!("read {}: offset {offset} out of range", self.path.display()),
+                )
+            })?;
+            match pread(&self.fd, &mut buf[used..], at) {
+                Ok(0) => break,
+                Ok(n) => used += n,
                 Err(Errno::EINTR) => continue,
                 Err(error) => {
                     return Err(BackupError::phase(
