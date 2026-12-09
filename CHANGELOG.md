@@ -1,6 +1,17 @@
 # Changelog
 
-## Unreleased
+## 1.1.0 — release (2026-12-09)
+
+Minor release that shortens the wait before the first byte on large
+sources. The immutability audit, which reads the whole source before and
+after every run, now runs on several readers (`--audit-jobs`, default 4)
+for PostgreSQL, MongoDB and the filesystem. A huge table, collection or file
+is split so that it uses every reader. The analysis reuses what the audit
+just read instead of reading the source again. An S3 source walks the bucket
+once before the plan instead of twice. The plan and wire formats, the exit
+codes and the existing options are unchanged. The new option is additive.
+Note the connection cost: a PostgreSQL source opens up to `audit_jobs - 1`
+extra connections during the audit.
 
 ### Added
 
