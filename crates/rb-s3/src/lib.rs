@@ -1275,7 +1275,10 @@ async fn read_back_object(
     let mut hasher = blake3::Hasher::new();
     let mut offset = 0_u64;
     let mut resumes = 0_u32;
-    let mut buffer = vec![0_u8; CHUNK_SIZE];
+    // Sized to the object, up to one wire chunk: a zeroed 1 MiB buffer per
+    // object was a 1 MiB memset per GET on a bucket of small objects. A body
+    // longer than planned is still read to its end, one buffer at a time.
+    let mut buffer = vec![0_u8; read_buffer_len(object.size)];
     loop {
         let read = read_resuming(
             &mut body,
@@ -1338,6 +1341,12 @@ async fn read_back_object(
         })
         .await
         .map_err(|_| verifier_gone())
+}
+
+/// The buffer one object is read through: its size, at least one byte, at
+/// most one wire chunk.
+pub(crate) fn read_buffer_len(size: u64) -> usize {
+    usize::try_from(size).map_or(CHUNK_SIZE, |size| size.clamp(1, CHUNK_SIZE))
 }
 
 /// The verifier stopped consuming, which it only does after failing; that

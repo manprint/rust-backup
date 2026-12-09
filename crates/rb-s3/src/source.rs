@@ -112,6 +112,10 @@ pub(crate) struct S3Source {
     /// immutability baseline committed to. Every fingerprint still reads the
     /// bucket afresh — the post-run audit must never see a cached answer.
     baseline: Mutex<Option<BucketState>>,
+    /// Whether the analysis has run. Until it has, a fingerprint also makes the
+    /// analysis' per-object tag and ACL probes alongside each `HeadObject`
+    /// (see [`BucketState::probes`]); the post-run fingerprint does not.
+    analyzed: AtomicBool,
     /// Whether the "bucket policy not readable" warning was already printed:
     /// the policy is read up to three times per run.
     policy_warned: AtomicBool,
@@ -122,6 +126,13 @@ pub(crate) struct S3Source {
 struct BucketState {
     objects: Vec<S3Object>,
     policy: Option<String>,
+    /// The outcome of each object's tag and ACL probe, aligned with `objects`,
+    /// when they were made in the same pass as the headers: `Some(error)` for
+    /// an object the analysis must refuse or could not probe. Issued together
+    /// with the `HeadObject`, the three reads of an object cost one round-trip
+    /// of waiting, and the bucket is walked once before the plan instead of
+    /// twice.
+    probes: Option<Vec<Option<BackupError>>>,
 }
 
 impl S3Source {
@@ -131,14 +142,21 @@ impl S3Source {
             params,
             s3,
             baseline: Mutex::new(None),
+            analyzed: AtomicBool::new(false),
             policy_warned: AtomicBool::new(false),
         }
     }
 
-    async fn read_bucket(&self, phase: Phase) -> Result<BucketState> {
-        let objects = list_objects(&self.s3, &self.params, phase).await?;
+    /// One read of the bucket; with `probe`, every object's tag and ACL probe
+    /// too.
+    async fn read_bucket(&self, phase: Phase, probe: bool) -> Result<BucketState> {
+        let (objects, probes) = list_objects(&self.s3, &self.params, phase, probe).await?;
         let policy = self.read_policy(phase).await?;
-        Ok(BucketState { objects, policy })
+        Ok(BucketState {
+            objects,
+            policy,
+            probes,
+        })
     }
 
     /// The bucket policy, `None` when the bucket has none.
@@ -401,11 +419,12 @@ impl Source for S3Source {
             .lock()
             .ok()
             .and_then(|mut cached| cached.take());
+        self.analyzed.store(true, Ordering::Relaxed);
         let state = match baseline {
             Some(state) => state,
-            None => self.read_bucket(Phase::Analyze).await?,
+            None => self.read_bucket(Phase::Analyze, false).await?,
         };
-        validate_source_fidelity(&self.s3, &self.params, &state.objects).await?;
+        validate_source_fidelity(&self.s3, &self.params, &state.objects, state.probes).await?;
         build_plan(&self.params, state.objects, state.policy, now_rfc3339())
     }
 
@@ -503,7 +522,8 @@ impl Source for S3Source {
     }
 
     async fn fingerprint(&self) -> Result<String> {
-        let state = self.read_bucket(Phase::Analyze).await?;
+        let probe = !self.analyzed.load(Ordering::Relaxed);
+        let state = self.read_bucket(Phase::Analyze, probe).await?;
         let objects = serde_json::to_vec(&state.objects).map_err(|error| {
             BackupError::phase_src(Phase::Analyze, "serialize S3 fingerprint listing", error)
         })?;
@@ -573,6 +593,7 @@ async fn validate_source_fidelity(
     s3: &ReadOnlyS3,
     params: &S3Params,
     objects: &[S3Object],
+    probes: Option<Vec<Option<BackupError>>>,
 ) -> Result<()> {
     let versioning = s3
         .get_bucket_versioning()
@@ -597,6 +618,14 @@ async fn validate_source_fidelity(
                 format!("S3 object {:?}: {}", object.key, unsupported.join("; ")),
             ));
         }
+    }
+    // The probes made with the headers: the refusal names the first offending
+    // object in key order, as below.
+    if let Some(probes) = probes {
+        return match probes.into_iter().flatten().next() {
+            Some(fault) => Err(fault),
+            None => Ok(()),
+        };
     }
     // `objects` arrives in key order and `buffered` preserves it, so the object
     // named in the refusal is the first offending key and not whichever probe
@@ -630,50 +659,43 @@ async fn check_object_fidelity(
     params: &S3Params,
     object: &S3Object,
 ) -> Result<()> {
+    probe_object_fidelity(s3, params, &object.key).await
+}
+
+/// [`check_object_fidelity`] by key, for the pass that has not described the
+/// object yet.
+async fn probe_object_fidelity(s3: &ReadOnlyS3, params: &S3Params, key: &str) -> Result<()> {
     // The two probes are independent reads: issued together, an object costs
     // one round-trip of waiting instead of two. Their answers are still judged
     // in a fixed order, so the refusal does not depend on which came first.
     let (tags, acl) = futures_util::future::join(
         s3.get_object_tagging()
             .bucket(&params.bucket)
-            .key(&object.key)
+            .key(key)
             .send(),
-        s3.get_object_acl()
-            .bucket(&params.bucket)
-            .key(&object.key)
-            .send(),
+        s3.get_object_acl().bucket(&params.bucket).key(key).send(),
     )
     .await;
-    let tags = tags.map_err(|e| {
-        sdk_error(
-            Phase::Analyze,
-            format!("read S3 object tags {:?}", object.key),
-            e,
-        )
-    })?;
+    let tags =
+        tags.map_err(|e| sdk_error(Phase::Analyze, format!("read S3 object tags {:?}", key), e))?;
     if !tags.tag_set().is_empty() {
         return Err(BackupError::phase(
             Phase::Analyze,
             format!(
                 "S3 object {:?} has tags; object tags are not preserved",
-                object.key
+                key
             ),
         ));
     }
-    let acl = acl.map_err(|e| {
-        sdk_error(
-            Phase::Analyze,
-            format!("read S3 object ACL {:?}", object.key),
-            e,
-        )
-    })?;
+    let acl =
+        acl.map_err(|e| sdk_error(Phase::Analyze, format!("read S3 object ACL {:?}", key), e))?;
     let owner_id = acl.owner().and_then(|owner| owner.id());
     if !acl_is_owner_only_full_control(owner_id, acl.grants()) {
         return Err(BackupError::phase(
             Phase::Analyze,
             format!(
                 "S3 object {:?} has a non-default ACL; object ACLs are not preserved",
-                object.key
+                key
             ),
         ));
     }
@@ -684,32 +706,56 @@ async fn check_object_fidelity(
 const PROGRESS_EVERY: usize = 10_000;
 
 /// Every object under the selected prefix, described by its `HeadObject`, in
-/// key order.
-async fn list_objects(s3: &ReadOnlyS3, params: &S3Params, phase: Phase) -> Result<Vec<S3Object>> {
+/// key order; with `probe`, each object's tag and ACL probe outcome as well.
+async fn list_objects(
+    s3: &ReadOnlyS3,
+    params: &S3Params,
+    phase: Phase,
+    probe: bool,
+) -> Result<(Vec<S3Object>, Option<Vec<Option<BackupError>>>)> {
     let keys = list_keys(s3, params, phase).await?;
     let total = keys.len();
-    tracing::info!(
-        bucket = %params.bucket,
-        objects = total,
-        "S3 listing complete; reading object headers"
-    );
+    if probe {
+        tracing::info!(
+            bucket = %params.bucket,
+            objects = total,
+            "S3 listing complete; reading object headers, tags and ACLs"
+        );
+    } else {
+        tracing::info!(
+            bucket = %params.bucket,
+            objects = total,
+            "S3 listing complete; reading object headers"
+        );
+    }
     // The HEAD per key is not avoidable — `ListObjectsV2` carries neither the
     // user metadata nor the entity headers a 1:1 copy has to reproduce — but
     // serialising it made the listing one round-trip deep per object. One
     // stream over the whole listing, not one per page, so no page waits for
     // the slowest HEAD of the one before it; `buffered` keeps the key order.
     let mut heads = stream::iter(keys)
-        .map(|key| describe_object(s3, params, key, phase))
+        .map(|key| async move {
+            if !probe {
+                return Ok((describe_object(s3, params, key, phase).await?, None));
+            }
+            let (object, fidelity) = futures_util::future::join(
+                describe_object(s3, params, key.clone(), phase),
+                probe_object_fidelity(s3, params, &key),
+            )
+            .await;
+            Ok::<_, BackupError>((object?, fidelity.err()))
+        })
         .buffered(REQUEST_CONCURRENCY);
-    let mut objects = Vec::with_capacity(total);
+    let mut described = Vec::with_capacity(total);
     while let Some(object) = heads.next().await {
-        objects.push(object?);
-        if objects.len().is_multiple_of(PROGRESS_EVERY) {
-            tracing::info!(described = objects.len(), total, "S3 object headers read");
+        described.push(object?);
+        if described.len().is_multiple_of(PROGRESS_EVERY) {
+            tracing::info!(described = described.len(), total, "S3 object headers read");
         }
     }
-    objects.sort_by(|a, b| a.key.cmp(&b.key));
-    Ok(objects)
+    described.sort_by(|a, b| a.0.key.cmp(&b.0.key));
+    let (objects, probes): (Vec<_>, Vec<_>) = described.into_iter().unzip();
+    Ok((objects, probe.then_some(probes)))
 }
 
 /// The keys under the selected prefix, refused past [`MAX_PLAN_ITEMS`].
