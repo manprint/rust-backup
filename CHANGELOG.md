@@ -1,6 +1,16 @@
 # Changelog
 
-## Unreleased
+## 1.0.2 — release (2026-12-09)
+
+Patch release for large S3 buckets. A bucket over the 200 000-object
+ceiling is now refused in seconds, from the listing alone; 1.0.1 refused it
+only after a `HeadObject` per object, which took 38 minutes on a remote
+endpoint. Every pass over a bucket is about four times more concurrent, and
+small objects are pipelined on both sides, so a bucket of small objects
+copies many times faster. The command line, the session file, the exit codes
+and the plan and wire formats are unchanged. The ceiling stays at 200 000
+objects per run; the usage guide shows how to split a larger bucket by
+prefix.
 
 ### Changed
 
