@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Changed
+
+- **deploy:** the kit and the container examples of the usage guide pin
+  `1.0.2`.
+
 ### Fixed
 
 - **s3:** a bucket over the 200 000-object ceiling was refused only after
