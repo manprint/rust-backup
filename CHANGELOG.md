@@ -11,6 +11,8 @@
   - 1.0.230 only aligns serde's declared `rust-version` with serde_derive's
     and drops `#[automatically_derived]` from inherent impls. Neither changes
     what rust-backup does, and the 1.0.0 binaries are unaffected.
+- **deploy:** the kit and the container examples of the usage guide pin
+  `1.0.1`.
 
 ### Fixed
 
