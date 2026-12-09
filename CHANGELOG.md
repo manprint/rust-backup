@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+## 1.0.1 — release (2026-12-09)
+
+Patch release. Configuration mistakes now exit `2`, as the usage guide always
+said; six of them exited `1`. A script that tested for `1` on those errors must
+test for `2`. Nothing else changes for the command line, the session file or
+the peers. The release also moves serde off a yanked version and corrects the
+usage guide where it disagreed with the program.
 
 ### Changed
 
