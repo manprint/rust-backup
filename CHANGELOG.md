@@ -12,6 +12,22 @@
     and drops `#[automatically_derived]` from inherent impls. Neither changes
     what rust-backup does, and the 1.0.0 binaries are unaffected.
 
+### Fixed
+
+- **cli:** six configuration mistakes exited `1`, the code of an unclassified
+  failure, while the usage guide promises `2`. Scripts could not tell a typo
+  from a crash. They now exit `2` and print `configuration error: …` like
+  every other configuration error:
+  - `--channel is required`;
+  - `--secret and --secret-file are mutually exclusive`, on clients and on the
+    server;
+  - a secret file that is empty or cannot be read;
+  - `carriers=N is outside the supported range 1..=32`;
+  - a `server:` section in a `run --config` file.
+
+  `--to is required` already exited `2`, because the exit-code fallback
+  matched its wording.
+
 ## 1.0.0 — release (2026-12-08)
 
 First stable release. From here on the version follows semantic versioning:

@@ -444,7 +444,9 @@ fn resolve_target(
         transport.channel = channel.clone();
     }
     if a.secret.is_some() && a.secret_file.is_some() {
-        return Err(anyhow!("--secret and --secret-file are mutually exclusive"));
+        return Err(config_error(
+            "--secret and --secret-file are mutually exclusive",
+        ));
     }
     if let Some(secret) = &a.secret {
         transport.secret = Some(secret.clone());
@@ -472,16 +474,18 @@ fn resolve_target(
     }
 
     if transport.to.is_empty() {
-        return Err(anyhow!("--to is required (or set it in --config)"));
+        return Err(config_error("--to is required (or set it in --config)"));
     }
     if transport.channel.is_empty() {
-        return Err(anyhow!("--channel is required (or set it in --config)"));
+        return Err(config_error(
+            "--channel is required (or set it in --config)",
+        ));
     }
     if !(1..=32).contains(&transport.carriers) {
-        return Err(anyhow!(
+        return Err(config_error(format!(
             "carriers={} is outside the supported range 1..=32",
             transport.carriers
-        ));
+        )));
     }
 
     let params = merge_params(underlay.as_ref().map(|t| &t.params), a.module.overlay()?);
@@ -643,7 +647,9 @@ async fn dispatch(cmd: Cmd, registry: &ModuleRegistry) -> anyhow::Result<()> {
     match cmd {
         Cmd::Server(a) => {
             if a.secret.is_some() && a.secret_file.is_some() {
-                return Err(anyhow!("--secret and --secret-file are mutually exclusive"));
+                return Err(config_error(
+                    "--secret and --secret-file are mutually exclusive",
+                ));
             }
             let server_secret = if let Some(secret) = a.secret {
                 Some(secret)
@@ -725,12 +731,21 @@ fn exit_code_backup(error: &rb_core::BackupError) -> i32 {
     }
 }
 
+/// A mistake in the operator's configuration: exit code 2 ("fix the command or
+/// the file"), the code `docs/usage/11-codici-uscita.md` promises for it. Typed
+/// rather than left to [`exit_code`]'s text fallback, which knows only a few
+/// wordings: an untyped `anyhow!` here exited 1, the code of an unclassified
+/// failure, and a script could not tell a typo from a crash.
+fn config_error(message: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(rb_core::BackupError::Config(message.into()))
+}
+
 fn read_secret_file(path: &str) -> anyhow::Result<String> {
     let value = std::fs::read_to_string(path)
-        .with_context(|| format!("failed to read secret file {path}"))?;
+        .map_err(|e| config_error(format!("failed to read secret file {path}: {e}")))?;
     let value = value.trim_end_matches(['\r', '\n']).to_string();
     if value.is_empty() {
-        return Err(anyhow!("secret file {path} is empty"));
+        return Err(config_error(format!("secret file {path} is empty")));
     }
     Ok(value)
 }
@@ -782,8 +797,8 @@ async fn run_session(
 ) -> anyhow::Result<()> {
     let mut cfg = SessionConfig::from_path(path).map_err(anyhow::Error::new)?;
     if cfg.server.is_some() {
-        return Err(anyhow!(
-            "`run --config` does not start `server:`; start `rust-backup server` separately"
+        return Err(config_error(
+            "`run --config` does not start `server:`; start `rust-backup server` separately",
         ));
     }
     // Refused before the first target starts: found at its turn, a bad later
@@ -1549,7 +1564,89 @@ targets:
         .await
         .expect_err("server section must not be silently ignored");
         assert!(error.to_string().contains("does not start `server:`"));
+        assert_eq!(exit_code(&error), 2, "a server section is a config mistake");
         std::fs::remove_file(yaml).ok();
+    }
+
+    /// Every configuration mistake the usage guide lists exits 2. These used to
+    /// be untyped errors that only `--to is required` escaped, by its wording:
+    /// the others exited 1, the code of an unclassified failure.
+    #[test]
+    fn configuration_mistakes_exit_with_code_2() {
+        let dir = std::env::temp_dir().join(format!("rb-config-exit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let empty = dir.join("empty.secret");
+        let secret = dir.join("good.secret");
+        std::fs::write(&empty, "\n").expect("write empty secret");
+        std::fs::write(&secret, "s3cret\n").expect("write secret");
+        let (empty, secret) = (
+            empty.to_str().expect("utf8").to_string(),
+            secret.to_str().expect("utf8").to_string(),
+        );
+        let missing = dir
+            .join("absent.secret")
+            .to_str()
+            .expect("utf8")
+            .to_string();
+        let base = ["rust-backup", "filesystem", "source", "--root", "/srv/data"];
+        let cases: [(&str, Vec<&str>); 6] = [
+            ("--to is required", vec!["--channel", "c"]),
+            ("--channel is required", vec!["--to", "coord:7835"]),
+            (
+                "mutually exclusive",
+                vec![
+                    "--to",
+                    "coord:7835",
+                    "--channel",
+                    "c",
+                    "--secret",
+                    "x",
+                    "--secret-file",
+                    &secret,
+                ],
+            ),
+            (
+                "is empty",
+                vec![
+                    "--to",
+                    "coord:7835",
+                    "--channel",
+                    "c",
+                    "--secret-file",
+                    &empty,
+                ],
+            ),
+            (
+                "failed to read secret file",
+                vec![
+                    "--to",
+                    "coord:7835",
+                    "--channel",
+                    "c",
+                    "--secret-file",
+                    &missing,
+                ],
+            ),
+            (
+                "outside the supported range",
+                vec!["--to", "coord:7835", "--channel", "c", "--carriers", "64"],
+            ),
+        ];
+        for (expected, extra) in cases {
+            let args: Vec<&str> = base.iter().copied().chain(extra).collect();
+            let Cmd::Filesystem(a) = parse(&args).cmd else {
+                panic!("expected filesystem subcommand")
+            };
+            let Err(error) = resolve_target(&a, "filesystem", Role::Source) else {
+                panic!("{expected}: the configuration must be refused")
+            };
+            assert!(
+                error.to_string().contains(expected),
+                "{expected}: {error:#}"
+            );
+            assert_eq!(exit_code(&error), 2, "{expected}: {error:#}");
+        }
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
