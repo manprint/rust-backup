@@ -262,7 +262,7 @@ leggere tutto né usare `O_NOATIME`. Entrambi i lati girano quindi come root,
 con le sole capability necessarie:
 
 ```bash
-IMAGE=ghcr.io/manprint/rust-backup:1.0.2
+IMAGE=ghcr.io/manprint/rust-backup:1.1.0
 SECRET="/etc/rust-backup/coordination.secret"
 
 # sorgente: leggere tutto (DAC_READ_SEARCH) senza toccare l'atime (FOWNER)

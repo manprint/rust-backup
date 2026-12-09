@@ -44,6 +44,8 @@
 - **s3:** the destination read-back reads each object through a buffer sized
   to it instead of a zeroed 1 MiB one, which was a 1 MiB `memset` per `GET` on
   a bucket of small objects.
+- **deploy:** the kit and the container examples of the usage guide pin
+  `1.1.0`.
 - **progress:** the audit stage shows reads done, bytes read against the
   estimate, percentage and rate.
 
