@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A verified restore was rolled back when the source's last packet was
+  lost.** At the end of a run over the direct QUIC path the source printed
+  `BACKUP VERIFIED` and exited the instant it queued its close. Neither the
+  stream FIN nor the `CONNECTION_CLOSE` reached the destination before the
+  process ended, and there was no process left to resend them over a lossy link.
+  The destination already held both proofs (its read-back and the source's
+  audit acknowledgement), but it waited for that close and got the QUIC idle
+  timeout 10 s later. It then failed with `[Transfer] frame len read:
+  connection lost: timed out` and dropped every collection it had restored.
+  Reported on a 6 GiB MongoDB 9 run: source `verified`, destination `failed
+  during verify` with the four collections removed.
+  - The destination is certified once it holds `CompleteAckAck`. A source close
+    it does not see afterwards is a warning, not a failure, and no longer
+    undoes the restore.
+  - The source waits, up to 10 s, for the destination to close in turn before it
+    exits, so its own close is delivered (and resent) first. The destination
+    closes as soon as it reads the source's close: normally one round trip.
+    Measured over the direct path on loopback: both peers exit within 2 ms of
+    each other.
+  - Peers interoperate with 1.3.x in both directions. Against an older source the
+    destination is still exposed to the lost close, but it no longer rolls back.
+    Against an older destination the source waits for that destination to exit.
+
 ## 1.3.2 — release (2026-12-10)
 
 Patch release for interactive destinations. While the destination's operator

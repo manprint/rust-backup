@@ -154,7 +154,56 @@ where
         }
     }
     wire::send_frame(stream, &ControlFrame::VerificationComplete).await?;
-    await_peer_close(stream, "source").await
+    // Certified from here: the destination holds its own read-back proof and
+    // the source's acknowledgement of its audit. What is left only lets the
+    // source learn the verdict and leave, so it must not undo the restore: a
+    // source that exits without its close reaching the wire (a QUIC FIN and
+    // CONNECTION_CLOSE lost as the process ends) surfaced here as `frame len
+    // read: connection lost: timed out` and rolled back a verified copy.
+    if let Err(error) = await_peer_close(stream, "source").await {
+        warn!(
+            %error,
+            "the source's close after the verified handshake was not seen; the restore stays \
+             certified — both proofs (the destination read-back and the source's \
+             acknowledgement of its audit) were exchanged before it"
+        );
+    }
+    // Answer the source's close: it waits for this before it exits, which
+    // gives its own close the time to be delivered.
+    let _ = stream.shutdown().await;
+    Ok(())
+}
+
+/// How long a source that finished its handshake waits for the destination
+/// to close in turn before it exits anyway.
+const CLOSE_LINGER: Duration = Duration::from_secs(10);
+
+/// Wait, bounded by [`CLOSE_LINGER`], for the destination to close the
+/// completion stream after the source closed its side.
+///
+/// The source's close is the last thing its destination waits for. Exiting
+/// the moment it is queued lets the process end before the transport sends it
+/// — or before a lost packet is sent again — and the destination then sees a
+/// dead connection instead of a close. The destination closes its side once
+/// it has read the source's, so its EOF here proves the source's close
+/// arrived. Whatever ends the wait, the source's run is already verified.
+async fn linger_for_destination_close<R>(reader: &mut R)
+where
+    R: AsyncRead + Unpin,
+{
+    match tokio::time::timeout(CLOSE_LINGER, wire::recv_frame::<_, ControlFrame>(reader)).await {
+        Ok(Ok(None)) => {}
+        Ok(Ok(Some(frame))) => {
+            tracing::debug!(?frame, "unexpected frame after the verified handshake");
+        }
+        Ok(Err(error)) => {
+            tracing::debug!(%error, "the destination's close was not clean");
+        }
+        Err(_) => tracing::debug!(
+            linger = ?CLOSE_LINGER,
+            "the destination did not close within the linger"
+        ),
+    }
 }
 
 async fn send_completion_ack_ack<S>(stream: &mut S) -> Result<()>
@@ -169,7 +218,9 @@ where
             "gracefully close source completion stream",
             error,
         )
-    })
+    })?;
+    linger_for_destination_close(stream).await;
+    Ok(())
 }
 
 async fn send_completion_ack_ack_split<R, W>(reader: &mut R, writer: &mut W) -> Result<()>
@@ -185,7 +236,9 @@ where
             "gracefully close source completion stream",
             error,
         )
-    })
+    })?;
+    linger_for_destination_close(reader).await;
+    Ok(())
 }
 
 async fn await_verification_complete<R>(reader: &mut R) -> Result<()>
@@ -2473,8 +2526,8 @@ impl PeerProgressForwarder {
 #[cfg(test)]
 mod pacing_tests {
     use super::{
-        carrier_index, exchange_timeout_with, send_completion_ack_ack, validate_completion_ack,
-        PacedSink,
+        carrier_index, exchange_timeout_with, send_completion_ack, send_completion_ack_ack,
+        validate_completion_ack, PacedSink,
     };
     use crate::channel::ChunkSink;
     use crate::error::{BackupError, Phase, Result};
@@ -2542,13 +2595,142 @@ mod pacing_tests {
         )
         .await
         .unwrap();
-        confirmation.await.unwrap().unwrap();
         assert!(
             crate::wire::recv_frame::<_, crate::wire::ControlFrame>(&mut destination)
                 .await
                 .unwrap()
                 .is_none()
         );
+        drop(destination);
+        confirmation.await.unwrap().unwrap();
+    }
+
+    // The source's close is the last thing its destination waits for, so the
+    // source must not exit the moment it queues it: it stays until the
+    // destination has read it and closed in turn. Exiting at once let a QUIC
+    // FIN — and the CONNECTION_CLOSE behind it — die with the process.
+    #[tokio::test]
+    async fn the_source_stays_until_the_destination_has_read_its_close() {
+        use tokio::io::AsyncWriteExt;
+        let (mut source, mut destination) = tokio::io::duplex(4096);
+        let mut confirmation =
+            tokio::spawn(async move { send_completion_ack_ack(&mut source).await });
+        let frame = crate::wire::recv_frame::<_, crate::wire::ControlFrame>(&mut destination)
+            .await
+            .unwrap();
+        assert!(matches!(
+            frame,
+            Some(crate::wire::ControlFrame::CompleteAckAck)
+        ));
+        crate::wire::send_frame(
+            &mut destination,
+            &crate::wire::ControlFrame::VerificationComplete,
+        )
+        .await
+        .unwrap();
+        assert!(
+            crate::wire::recv_frame::<_, crate::wire::ControlFrame>(&mut destination)
+                .await
+                .unwrap()
+                .is_none(),
+            "the source closes its side once it holds the final confirmation"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut confirmation)
+                .await
+                .is_err(),
+            "the source must wait for the destination to close in turn"
+        );
+        destination.shutdown().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), confirmation)
+            .await
+            .expect("the destination's close releases the source at once")
+            .unwrap()
+            .unwrap();
+    }
+
+    /// A stream whose peer vanished without closing: its end reads as the
+    /// error a QUIC connection reports when its idle timeout fires.
+    struct LostAtEnd(tokio::io::DuplexStream);
+
+    impl tokio::io::AsyncRead for LostAtEnd {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let before = buf.filled().len();
+            match std::pin::Pin::new(&mut self.0).poll_read(cx, buf) {
+                std::task::Poll::Ready(Ok(())) if buf.filled().len() == before => {
+                    std::task::Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "connection lost: timed out",
+                    )))
+                }
+                other => other,
+            }
+        }
+    }
+
+    impl tokio::io::AsyncWrite for LostAtEnd {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::pin::Pin::new(&mut self.0).poll_write(cx, buf)
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.0).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.0).poll_shutdown(cx)
+        }
+    }
+
+    // Production, MongoDB 9, 6 GiB over the direct path: the source verified
+    // and exited; neither its FIN nor its CONNECTION_CLOSE reached the
+    // destination, whose QUIC idle timeout fired 10 s later. The destination
+    // already held both proofs, yet it failed with `frame len read: connection
+    // lost: timed out` and dropped the four collections it had restored.
+    #[tokio::test]
+    async fn a_certified_restore_survives_a_source_that_vanishes_without_closing() {
+        let (destination, mut source) = tokio::io::duplex(4096);
+        let mut destination = LostAtEnd(destination);
+        let report = crate::verification::run_report(&[]);
+        let certify =
+            tokio::spawn(async move { send_completion_ack(&mut destination, report).await });
+        let frame = crate::wire::recv_frame::<_, crate::wire::ControlFrame>(&mut source)
+            .await
+            .unwrap();
+        assert!(matches!(
+            frame,
+            Some(crate::wire::ControlFrame::VerificationAck { .. })
+        ));
+        crate::wire::send_frame(&mut source, &crate::wire::ControlFrame::CompleteAckAck)
+            .await
+            .unwrap();
+        let frame = crate::wire::recv_frame::<_, crate::wire::ControlFrame>(&mut source)
+            .await
+            .unwrap();
+        assert!(matches!(
+            frame,
+            Some(crate::wire::ControlFrame::VerificationComplete)
+        ));
+        drop(source);
+        tokio::time::timeout(Duration::from_secs(2), certify)
+            .await
+            .expect("the destination ends without waiting out a timeout")
+            .unwrap()
+            .expect("both proofs were exchanged: the restore stays certified");
     }
 
     struct BlockingSink;

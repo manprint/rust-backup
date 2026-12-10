@@ -10,9 +10,23 @@ the source BLAKE3 commitments. Only then does it send the evidence-bearing
 `VerificationAck`.
 The source verifies its own full post-run fingerprint and sends
 `CompleteAckAck`; the destination answers `VerificationComplete`. The source
-then closes and the destination verifies that close. This explicit four-step
-exchange works consistently across relay and direct QUIC streams and prevents a
-peer from treating an unobserved semantic acknowledgement as success. The old
+then closes its side and the destination reads that close and closes in turn.
+This explicit four-step exchange works consistently across relay and direct
+QUIC streams and prevents a peer from treating an unobserved semantic
+acknowledgement as success.
+
+The destination is certified once it holds `CompleteAckAck`: its own read-back
+proof and the source's audit acknowledgement are both in hand. The close that
+follows only lets the source learn the verdict and leave, so a source close the
+destination never sees — a connection error or a timeout instead of EOF — is
+logged as a warning and does not fail, or roll back, the restore. The source,
+for its part, does not exit the moment its close is queued: it waits up to
+`CLOSE_LINGER` (10 s) for the destination's close, which proves its own
+arrived. Exiting at once let a process end before QUIC sent its stream FIN and
+`CONNECTION_CLOSE` (or before a lost packet was sent again); the destination
+then saw only its 10 s QUIC idle timeout. Normally the wait is one round trip;
+a 1.3.2 or older destination, which does not close in turn, ends it when its
+process exits. The old
 evidence-free `CompleteAck` can be decoded for a precise compatibility error but
 is rejected as unsuccessful.
 
