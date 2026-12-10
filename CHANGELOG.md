@@ -27,6 +27,11 @@
     destination is still exposed to the lost close, but it no longer rolls back.
     Against an older destination the source waits for that destination to exit.
 
+### Changed
+
+- **deploy:** the kit and the container examples of the usage guide pin
+  `1.3.3`.
+
 ## 1.3.2 — release (2026-12-10)
 
 Patch release for interactive destinations. While the destination's operator

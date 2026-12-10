@@ -17,7 +17,7 @@
 name: rust-backup-destination
 
 x-client: &client
-  image: ${RB_IMAGE:-ghcr.io/manprint/rust-backup:1.3.2}
+  image: ${RB_IMAGE:-ghcr.io/manprint/rust-backup:1.3.3}
   # Host network: 127.0.0.1 is this host (local databases, a local
   # coordinator), and the direct UDP path does not cross Docker's NAT.
   network_mode: host
