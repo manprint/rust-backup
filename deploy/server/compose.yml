@@ -13,7 +13,7 @@ name: rust-backup-server
 
 services:
   coordinator:
-    image: ${RB_IMAGE:-ghcr.io/manprint/rust-backup:1.3.1}
+    image: ${RB_IMAGE:-ghcr.io/manprint/rust-backup:1.3.2}
     command: [server]
     restart: unless-stopped
     environment:

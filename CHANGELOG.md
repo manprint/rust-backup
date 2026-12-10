@@ -1,6 +1,14 @@
 # Changelog
 
-## Unreleased
+## 1.3.2 — release (2026-12-10)
+
+Patch release for interactive destinations. While the destination's operator
+decides at the confirmation prompt, the destination prints nothing over it,
+keeps the source waiting for as long as the operator takes, and leaves the
+prompt with the reason if the source gives up. The new `decision_progress`
+plan field is optional: peers interoperate with 1.3.x, and the operator
+wait is unbounded only when both are 1.3.2 or later. No option, plan format
+version or exit code changes.
 
 ### Fixed
 
@@ -29,6 +37,11 @@
   - A source whose wait still runs out (a destination before 1.3.2) says why:
     `the destination sent nothing for … s`, and to answer in time or use
     `--yes` / `--confirm-overwrite`.
+
+### Changed
+
+- **deploy:** the kit and the container examples of the usage guide pin
+  `1.3.2`.
 
 ## 1.3.1 — release (2026-12-10)
 
