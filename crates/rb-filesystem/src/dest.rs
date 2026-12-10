@@ -952,7 +952,7 @@ fn top_level_entries(root: &Path) -> Result<usize> {
 /// may be a mount point). Entries are classified without following links: a
 /// symlink is unlinked, never traversed, and `remove_dir_all` does not follow
 /// symlinks inside the trees it removes, so nothing outside `root` is touched.
-fn clear_destination_root(root: &Path) -> Result<()> {
+pub(crate) fn clear_destination_root(root: &Path) -> Result<()> {
     if let Some(reason) = overwrite_refusal(root) {
         return Err(BackupError::phase(Phase::Validate, reason));
     }
@@ -964,11 +964,11 @@ fn clear_destination_root(root: &Path) -> Result<()> {
             .file_type()
             .map_err(|e| io_error(Phase::Apply, &path, e))?;
         let removed = if kind.is_dir() {
-            fs::remove_dir_all(&path)
+            remove_tree(&path)
         } else {
-            fs::remove_file(&path)
+            fs::remove_file(&path).map_err(|e| io_error(Phase::Apply, &path, e))
         };
-        removed.map_err(|e| io_error(Phase::Apply, &path, e))?;
+        removed?;
         deleted += 1;
     }
     tracing::info!(
@@ -977,6 +977,50 @@ fn clear_destination_root(root: &Path) -> Result<()> {
         "--overwrite: deleted the existing entries of the destination root"
     );
     Ok(())
+}
+
+/// Remove directory `path` and everything below it, never following a
+/// symlink. A directory without write permission for the restore — a
+/// read-only directory a previous restore reproduced, as a non-root user —
+/// cannot have its entries unlinked: `remove_dir_all` then failed halfway
+/// through, with part of the root already gone. Such a run makes every
+/// directory of the tree owner-writable (through `O_NOFOLLOW` descriptors)
+/// and removes it again.
+fn remove_tree(path: &Path) -> Result<()> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {}
+        Err(error) => return Err(io_error(Phase::Apply, path, error)),
+    }
+    let mut pending = vec![path.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let writable = FilesystemEntry {
+            path: String::new(),
+            kind: "dir".into(),
+            size: 0,
+            mode: OWNER_ONLY_DIR,
+            uid: 0,
+            gid: 0,
+            mtime: 0,
+            mtime_nsec: 0,
+            target: None,
+            hardlink_to: None,
+            rdev: None,
+            xattrs: std::collections::BTreeMap::new(),
+        };
+        chmod_no_follow(&dir, &writable)?;
+        for entry in fs::read_dir(&dir).map_err(|e| io_error(Phase::Apply, &dir, e))? {
+            let entry = entry.map_err(|e| io_error(Phase::Apply, &dir, e))?;
+            if entry
+                .file_type()
+                .map_err(|e| io_error(Phase::Apply, &entry.path(), e))?
+                .is_dir()
+            {
+                pending.push(entry.path());
+            }
+        }
+    }
+    fs::remove_dir_all(path).map_err(|e| io_error(Phase::Apply, path, e))
 }
 
 fn destination_is_empty(path: &Path) -> Result<bool> {

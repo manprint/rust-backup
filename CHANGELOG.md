@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **filesystem:** `--overwrite` as a non-root user stopped halfway with
+  `Permission denied` when the destination held read-only directories — what a
+  previous restore of a tree with `0555` directories leaves — after part of the
+  root was already deleted. Such directories are now made owner-writable,
+  without following symlinks, and removed.
+
 ## 1.1.0 — release (2026-12-09)
 
 Minor release that shortens the wait before the first byte on large

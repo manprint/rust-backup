@@ -1544,6 +1544,21 @@ mod tests {
     }
 
     /// A symlinked root would redirect the deletion: `--overwrite` refuses it.
+    /// `--overwrite` empties a root holding read-only directories — what a
+    /// previous restore of such a tree leaves — as a non-root user too.
+    #[tokio::test]
+    async fn overwrite_empties_read_only_directories() {
+        let root = tempdir("overwrite-read-only");
+        fs::create_dir_all(root.join("ro/inner")).unwrap();
+        fs::write(root.join("ro/inner/file"), b"x").unwrap();
+        fs::write(root.join("ro/file"), b"x").unwrap();
+        fs::set_permissions(root.join("ro/inner"), fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(root.join("ro"), fs::Permissions::from_mode(0o555)).unwrap();
+        dest::clear_destination_root(&root).unwrap();
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn overwrite_refuses_a_symlinked_root() {
         let real = tempdir("overwrite-real");

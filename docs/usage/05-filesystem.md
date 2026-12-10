@@ -216,6 +216,10 @@ ogni voce contenuta nella root. Da sapere:
   dalla root, non viene toccato;
 - sono rifiutate una root che è un symlink, una root che non è una directory e
   `/`;
+- le directory in sola lettura (per esempio quelle ricreate da un ripristino
+  precedente di un albero con directory `0555`) vengono rese scrivibili dal
+  proprietario, senza seguire symlink, e poi cancellate: anche senza root la
+  pulizia non si ferma a metà;
 - non è un "riprova senza rischi": il contenuto precedente è già cancellato
   quando il trasferimento comincia. Se il ripristino fallisce a metà, la root
   contiene un albero parziale non certificato; per ripetere basta rilanciare
