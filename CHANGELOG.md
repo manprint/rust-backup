@@ -1,6 +1,18 @@
 # Changelog
 
-## Unreleased
+## 1.2.0 — release (2026-12-10)
+
+Minor release that removes the limit on the number of objects or entries
+a run can copy. A filesystem tree or an S3 bucket larger than one plan
+(more than 100 000 entries or objects) used to be refused at the plan's
+200 000-item ceiling. It is now copied in one run cut into segments. The
+commands stay the same and there is no new option. Each segment is planned,
+transferred and verified in turn. The source is audited per segment and, as
+a whole, before and after the run. A run that fits one plan is unchanged on
+the wire and still interoperates with 1.1.x. A segmented run needs 1.2.0 on
+both peers; an older destination refuses it before anything is written.
+Also fixes `--overwrite` as a non-root user on a destination holding
+read-only directories.
 
 ### Added
 
