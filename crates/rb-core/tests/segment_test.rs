@@ -448,6 +448,40 @@ async fn a_slow_segment_audit_keeps_the_destination_waiting() {
     restored.expect("the destination waited");
 }
 
+/// Once a segmented run is laid out, the source waits for the destination
+/// as a handshake with its plan ready — the progress line says so, and a
+/// session's board tells the operator to start the destination — not in the
+/// stage that laid the run out. Cold and hot alike.
+#[tokio::test]
+async fn a_laid_out_run_waits_for_the_destination_as_a_handshake() {
+    for hot in [false, true] {
+        let mut source = SegSource::new(7, 3);
+        source.hot = hot;
+        let channel = PairingChannel::new(1);
+        let progress = Progress::default();
+        let watched = progress.clone();
+        let task =
+            tokio::spawn(async move { session::run_source(&source, &*channel, &progress).await });
+        let mut waited = Duration::ZERO;
+        while watched.stage() != rb_core::progress::Stage::Handshake {
+            assert!(
+                waited < Duration::from_secs(5),
+                "never reached the handshake"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            waited += Duration::from_millis(10);
+        }
+        assert!(watched.plan_ready(), "hot={hot}");
+        let line = watched.snapshot().render(0, 1.0);
+        assert!(
+            line.contains("handshake: run laid out (3 segments); waiting for the destination"),
+            "hot={hot}: {line}"
+        );
+        assert!(line.starts_with("[segment 1/3]"), "{line}");
+        task.abort();
+    }
+}
+
 fn hot_source(items: u32, per_segment: u32, skip: &[u32]) -> SegSource {
     let mut source = SegSource::new(items, per_segment);
     source.hot = true;

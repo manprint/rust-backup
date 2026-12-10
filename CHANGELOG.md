@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Segmented runs: the wait for the destination looked like analysis.** Once
+  a run larger than one plan is laid out, the source waits for the destination
+  before it plans the first segment. That wait stayed in the stage that laid
+  the run out, so the progress line said `[segment 1/7] analyze: reading the
+  source and building the plan` (or `audit:`) for up to ten minutes while
+  nothing was being read, and a session's board never printed `ALL SOURCE
+  PLANS READY … start the destination now`. The wait is now the handshake it
+  is: `[segment 1/7] handshake: run laid out (7 segments); waiting for the
+  destination to connect to the channel and open the plan stream of segment
+  1/7`, the plan counts as ready, and the log line says to start the
+  destination and that `RUST_BACKUP_PLAN_TIMEOUT` (600 s) bounds the wait.
+
 ## 1.3.0 — release (2026-12-10)
 
 Minor release for sources that stay online. `--hot-backup`, until now

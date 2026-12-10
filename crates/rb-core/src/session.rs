@@ -635,8 +635,27 @@ async fn segmented_source_run(
         // is audited and analyzed, which can take far longer than a plan
         // exchange may stall. Only a destination that restores segmented runs
         // reads such lines; an older one refuses the run on the first.
+        //
+        // The run is laid out: the destination can start now. The wait is a
+        // handshake — not the stage that laid the run out — so the progress
+        // line and a session's "plans ready" board say what is awaited.
+        progress.begin_work(
+            Stage::Handshake,
+            &format!(
+                "run laid out ({} segments); waiting for the destination to connect to the \
+                 channel and open the plan stream of segment {}",
+                layout.segments,
+                segment.position()
+            ),
+            0,
+            0,
+        );
         if index == 0 {
-            info!("waiting for the destination to open the plan stream");
+            info!(
+                timeout_secs = plan_exchange_timeout().as_secs(),
+                "waiting for the destination to open the plan stream (start it now; \
+                 RUST_BACKUP_PLAN_TIMEOUT bounds the wait)"
+            );
         }
         let control = exchange_timeout(
             &format!(

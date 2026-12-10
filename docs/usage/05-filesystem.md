@@ -246,6 +246,11 @@ segmenti**, senza nulla da configurare:
 the source is larger than one plan: the run is cut into 44 segments of at most 50000 items, each planned, transferred and verified in turn
 ```
 
+Da qui la sorgente **aspetta la destinazione** prima di pianificare il primo
+segmento (`[segment 1/44] handshake: run laid out (44 segments); waiting for the
+destination …`): avviarla adesso. L'attesa dura al massimo
+`RUST_BACKUP_PLAN_TIMEOUT` (600 s), poi la sorgente termina con codice `7`.
+
 Come funziona:
 
 1. **Una passata sui soli metadati** (nessun file viene aperto) percorre
