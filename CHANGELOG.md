@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased
+## 1.2.1 — release (2026-12-10)
+
+Patch release that shortens the wait before the first byte on large S3
+buckets. Every S3 listing, on both sides, now runs level by level in
+parallel and is reassembled in key order, so fingerprints, segments and
+read-backs are unchanged. A network that blocks UDP to the public STUN
+servers no longer repeats the same warning every 20 seconds. No option,
+plan format, wire format or exit code changes.
 
 ### Changed
 
