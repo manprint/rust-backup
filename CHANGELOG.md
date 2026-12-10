@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **s3: parallel listing.** `ListObjectsV2` is sequential by design (each
+  page needs the previous page's token), and on a slow server the listing was
+  the longest wait before the first byte — four full listings in a segmented
+  run. Every listing, on both sides, now walks the prefix level by level with
+  the delimiter `/`, each common prefix listed by a task of its own, up to 32
+  requests in flight, and splices the results back in key order, so
+  fingerprints, segments and read-backs are unchanged. Measured on a MinIO
+  RELEASE.2022-09-17 (single drive, 4 busy vCPUs, 21 ms) serving an Odoo
+  filestore of 330 000 objects: full listing 190 s → 119 s, `plan` 807 s →
+  532 s; that server is I/O-bound, so the gain is what it allows.
+
+### Fixed
+
+- **transport:** a network that blocks UDP to the public STUN servers logged
+  `STUN reflexive discovery failed` for every server every 20 s for the whole
+  run, burying the progress lines. It is now one warning per server, saying it
+  is harmless and how to choose or skip STUN; repeats go to debug level.
+
 ## 1.2.0 — release (2026-12-10)
 
 Minor release that removes the limit on the number of objects or entries

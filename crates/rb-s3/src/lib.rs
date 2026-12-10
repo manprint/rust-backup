@@ -34,6 +34,7 @@ use rb_core::plan::{human_bytes, summarize, BackupPlan, PlanItem, Preflight};
 use rb_core::verification::{RestoreEvidence, VerificationReport, VerificationSink};
 use rb_core::wire::CHUNK_SIZE;
 
+mod listing;
 mod source;
 
 use source::S3Source;
@@ -505,32 +506,27 @@ async fn list_keys(
     range: Option<&KeyRange>,
     phase: Phase,
 ) -> Result<BTreeSet<String>> {
-    let mut token = None;
+    let (client, owned_bucket) = (client.clone(), bucket.to_owned());
+    let pages: listing::PageFn = std::sync::Arc::new(move |request: listing::PageRequest| {
+        let (client, bucket) = (client.clone(), owned_bucket.clone());
+        Box::pin(async move {
+            let page = client
+                .list_objects_v2()
+                .bucket(&bucket)
+                .set_prefix((!request.prefix.is_empty()).then_some(request.prefix))
+                .delimiter("/")
+                .set_start_after(request.start_after)
+                .set_continuation_token(request.token)
+                .send()
+                .await
+                .map_err(|error| sdk_error(phase, "list destination S3 scope", error))?;
+            listing::page_of(&page, phase)
+        })
+    });
     let mut keys = BTreeSet::new();
-    let start_after = range.and_then(|range| range.after.clone());
-    let upto = range.and_then(|range| range.upto.as_deref());
-    'pages: loop {
-        let page = client
-            .list_objects_v2()
-            .bucket(bucket)
-            .set_prefix(prefix.map(str::to_owned))
-            .set_start_after(start_after.clone())
-            .set_continuation_token(token)
-            .send()
-            .await
-            .map_err(|error| sdk_error(phase, "list destination S3 scope", error))?;
-        for object in page.contents() {
-            if let Some(key) = object.key() {
-                if upto.is_some_and(|upto| key > upto) {
-                    break 'pages;
-                }
-                keys.insert(key.to_string());
-            }
-        }
-        token = page.next_continuation_token().map(str::to_owned);
-        if token.is_none() {
-            break;
-        }
+    let mut listed = listing::list(pages, prefix, range, listing::LIST_CONCURRENCY, phase);
+    while let Some(object) = listed.next().await {
+        keys.insert(object?.key);
     }
     Ok(keys)
 }

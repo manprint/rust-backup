@@ -239,9 +239,9 @@ impl S3Source {
 
     /// One pass over the listing alone — key, size, ETag and last-modified
     /// time of every object, plus the bucket policy — hashed as it streams
-    /// past; with `cut`, the segment bounds as well. A request per 1 000 keys
-    /// and no per-object request: cheap enough to bracket a run of millions
-    /// of objects. Any write to an object — new content, new metadata (a copy
+    /// past; with `cut`, the segment bounds as well. A request per 1 000 keys,
+    /// [`crate::listing::LIST_CONCURRENCY`] at a time, and no per-object
+    /// request: cheap enough to bracket a run of millions of objects. Any write to an object — new content, new metadata (a copy
     /// onto itself), a new or removed key — changes its listing entry.
     ///
     /// `cut` is `(per_segment, single_plan)`: a listing of at most
@@ -259,23 +259,17 @@ impl S3Source {
         let (mut in_segment, mut cost, mut total_cost) = (0_usize, 0_u64, 0_u64);
         let mut pending_bound: Option<String> = None;
         let mut previous: Option<String> = None;
-        let mut token = None;
-        loop {
-            let page = self
-                .s3
-                .list_objects_v2()
-                .bucket(&self.params.bucket)
-                .set_prefix(self.params.prefix.clone())
-                .set_continuation_token(token)
-                .send()
-                .await
-                .map_err(|e| {
-                    sdk_error(phase, format!("list S3 bucket {:?}", self.params.bucket), e)
-                })?;
-            for object in page.contents() {
-                let key = object
-                    .key()
-                    .ok_or_else(|| BackupError::phase(phase, "S3 object without key"))?;
+        let mut listing = crate::listing::list(
+            source_pages(&self.s3, &self.params.bucket, phase),
+            self.params.prefix.as_deref(),
+            None,
+            crate::listing::LIST_CONCURRENCY,
+            phase,
+        );
+        {
+            while let Some(object) = listing.next().await {
+                let object = object?;
+                let key = object.key.as_str();
                 // The segments are key ranges, so the listing must come in key
                 // order — as S3 and MinIO list a general-purpose bucket.
                 if previous.as_deref().is_some_and(|previous| previous >= key) {
@@ -292,15 +286,11 @@ impl S3Source {
                 if let Some(bound) = pending_bound.take() {
                     bounds.push(bound);
                 }
-                let size = object.size().unwrap_or(0).max(0) as u64;
+                let size = object.size;
                 hasher.update(
                     format!(
                         "{key}\t{size}\t{}\t{}\n",
-                        object.e_tag().unwrap_or_default(),
-                        object
-                            .last_modified()
-                            .map(|time| format!("{}.{:09}", time.secs(), time.subsec_nanos()))
-                            .unwrap_or_default()
+                        object.e_tag, object.last_modified
                     )
                     .as_bytes(),
                 );
@@ -320,10 +310,6 @@ impl S3Source {
                 if count.is_multiple_of(PROGRESS_EVERY as u64 * 10) {
                     tracing::info!(listed = count, "S3 listing in progress");
                 }
-            }
-            token = page.next_continuation_token().map(str::to_owned);
-            if token.is_none() {
-                break;
             }
         }
         if let Some((_, single_plan)) = cut {
@@ -1068,29 +1054,16 @@ async fn list_keys(
     phase: Phase,
     range: Option<&KeyRange>,
 ) -> Result<Vec<String>> {
-    let mut token = None;
     let mut keys: Vec<String> = Vec::new();
-    let start_after = range.and_then(|range| range.after.clone());
-    let upto = range.and_then(|range| range.upto.as_deref());
-    'pages: loop {
-        let page = s3
-            .list_objects_v2()
-            .bucket(&params.bucket)
-            .set_prefix(params.prefix.clone())
-            .set_start_after(start_after.clone())
-            .set_continuation_token(token)
-            .send()
-            .await
-            .map_err(|e| sdk_error(phase, format!("list S3 bucket {:?}", params.bucket), e))?;
-        for object in page.contents() {
-            let key = object
-                .key()
-                .ok_or_else(|| BackupError::phase(phase, "S3 object without key"))?;
-            if upto.is_some_and(|upto| key > upto) {
-                break 'pages;
-            }
-            keys.push(key.to_owned());
-        }
+    let mut listing = crate::listing::list(
+        source_pages(s3, &params.bucket, phase),
+        params.prefix.as_deref(),
+        range,
+        crate::listing::LIST_CONCURRENCY,
+        phase,
+    );
+    while let Some(object) = listing.next().await {
+        keys.push(object?.key);
         if keys.len() > MAX_PLAN_ITEMS {
             // A run cuts a bucket into segments of at most half this many
             // objects; a segment only reaches it when objects keep arriving in
@@ -1112,18 +1085,30 @@ async fn list_keys(
                 },
             ));
         }
-        // Drive the loop off the continuation token alone. Treating a missing
-        // `IsTruncated` as "complete" silently truncated the plan at 1 000 keys
-        // — and because the plan, the destination scope and the read-back all
-        // derive from this same listing, the run then certified itself as a
-        // verified copy of a bucket it had only partly read. Trusting
-        // `IsTruncated=true` with no token re-fetched page one forever.
-        token = page.next_continuation_token().map(str::to_owned);
-        if token.is_none() {
-            break;
-        }
     }
     Ok(keys)
+}
+
+/// The source's `ListObjectsV2` pages for [`crate::listing::list`], through
+/// the read-only handle.
+fn source_pages(s3: &ReadOnlyS3, bucket: &str, phase: Phase) -> crate::listing::PageFn {
+    let (s3, bucket) = (s3.clone(), bucket.to_owned());
+    std::sync::Arc::new(move |request: crate::listing::PageRequest| {
+        let (s3, bucket) = (s3.clone(), bucket.clone());
+        Box::pin(async move {
+            let page = s3
+                .list_objects_v2()
+                .bucket(&bucket)
+                .set_prefix((!request.prefix.is_empty()).then_some(request.prefix))
+                .delimiter("/")
+                .set_start_after(request.start_after)
+                .set_continuation_token(request.token)
+                .send()
+                .await
+                .map_err(|e| sdk_error(phase, format!("list S3 bucket {bucket:?}"), e))?;
+            crate::listing::page_of(&page, phase)
+        })
+    })
 }
 
 /// One object's restorable description, from a single `HeadObject`.

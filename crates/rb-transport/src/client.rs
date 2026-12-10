@@ -507,13 +507,39 @@ async fn gather_candidates(socket: &tokio::net::UdpSocket) -> anyhow::Result<Gat
             }
             Ok(addr) if !reflexive_addrs.contains(&addr) => reflexive_addrs.push(addr),
             Ok(_) => {}
-            Err(e) => warn!("STUN reflexive discovery failed ({stun}): {e:#}"),
+            Err(e) => stun_failed(&stun, &e),
         }
     }
     Ok(GatheredCandidates {
         candidates,
         reflexive_addrs,
     })
+}
+
+/// Report a failed STUN query: once per server and process as a warning,
+/// then at debug level. Candidates are gathered again on every reconnect and
+/// refresh, and a network that blocks outbound UDP to public STUN servers made
+/// the same warning repeat every 20 s for the whole run, burying the progress
+/// lines — for a condition that is harmless on a LAN or over the relay.
+#[cfg(feature = "udp")]
+fn stun_failed(stun: &str, error: &anyhow::Error) {
+    static WARNED: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeSet<String>>> =
+        std::sync::OnceLock::new();
+    let first = WARNED
+        .get_or_init(Default::default)
+        .lock()
+        .map(|mut warned| warned.insert(stun.to_owned()))
+        .unwrap_or(false);
+    if first {
+        warn!(
+            "STUN reflexive discovery failed ({stun}): {error:#}; the direct path keeps its local \
+             candidates and the relay stays available (further failures of this server are \
+             logged at debug level; RUST_BACKUP_STUN_SERVERS chooses the servers, --no-udp \
+             skips the direct path)"
+        );
+    } else {
+        tracing::debug!("STUN reflexive discovery failed ({stun}): {error:#}");
+    }
 }
 
 /// Ordered best-effort STUN chain. Operators may replace it with a comma-separated

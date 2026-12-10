@@ -85,6 +85,12 @@ regola che rende impossibile il riordino dei chunk.
 Per forzare il solo relay (NAT esotici, policy di rete, test riproducibili):
 `--no-udp` su entrambi i lati, oppure `--udp=false` sul server.
 
+Se la rete blocca l'UDP verso i server STUN pubblici, il client lo segnala con un
+solo `WARN` per server (`STUN reflexive discovery failed`); i tentativi
+successivi, ripetuti a ogni rinnovo dei candidati, finiscono a livello debug. È
+innocuo: sulla stessa rete bastano i candidati locali, altrimenti resta il
+relay.
+
 ## TLS lato client
 
 Non c'è un flag: decide lo schema di `--to`.
