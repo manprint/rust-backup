@@ -552,6 +552,7 @@ mod tests {
             auth_db: None,
             overwrite: false,
             audit_jobs: None,
+            hot_backup: false,
         };
         let mut opts = client_options(&params).await.expect("parse uri");
         assert!(

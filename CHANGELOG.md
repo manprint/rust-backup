@@ -1,5 +1,55 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **`--hot-backup` on every module.** It was PostgreSQL only; MongoDB, S3 and
+  the filesystem now take it too, on both peers, for a source whose
+  application keeps writing (an Odoo filestore, a live bucket). The
+  immutability audit is skipped — run and segment fingerprints alike, and
+  never run-and-ignored — and the handles stay read-only. What the copy is
+  depends on the backend: PostgreSQL keeps its one snapshot per database;
+  MongoDB copies each collection as its `_id`-ordered cursor reads it; S3 and
+  the filesystem copy each object or file as it is when read, and **skip** one
+  replaced, resized or removed since it was planned instead of failing the run
+  (S3: `If-Match` `412`, `404`, a body of another size; filesystem: gone,
+  another kind of entry, another size at open or while read). A file rewritten
+  in place at its size is copied as it reads. Large hot sources are segmented
+  like cold ones, each segment planned from a fresh read of its range. A 1:1
+  copy still needs the application stopped and a cold run.
+- **core: explicit skips.** A new data frame, `ItemSkipped { item_id, reason }`
+  (reason bounded to 8 KiB), takes the place of an item's end. The destination
+  drops what arrived of the item (S3: aborts the multipart upload and, with
+  `--overwrite`, deletes an older copy at the key; filesystem: the active file
+  and every hard link to it, in later segments too), leaves it out of the
+  read-back and holds every other item to the bytes and BLAKE3 the source
+  read. A cold plan refuses the frame, as does a skip of an item already
+  finished. Each skip is named on the source (the first 100, then debug
+  level), and both verification records count them: `items skipped: N`.
+  Exit code `0`.
+- **e2e: T-HOT** (`e2e/hot_backup_test.sh`, CI job `hot-backup`): a
+  filesystem tree, an S3 bucket and a MongoDB database written for the whole
+  segmented run. Both peers exit 0 with one hot-backup commitment, skipped
+  items are named and counted (77 files, 26 objects in the local run), every
+  restored file or object is a state the source really held, a destination
+  without the flag refuses the plan (exit 3), and the same writes under a cold
+  run still exit 6.
+
+### Changed
+
+- **Hot-backup headlines** no longer speak of a snapshot, which only
+  PostgreSQL has: `BACKUP VERIFIED (hot backup): destination read-back matches
+  what the source read; …`, `RESTORE VERIFIED (hot backup): persisted
+  destination matches what the online source sent`; the preflight refusal ends
+  `pass --hot-backup to the destination to accept a copy of an online source`.
+  The `(hot backup)` prefixes that scripts match are unchanged.
+- **Compatibility:** a hot plan of MongoDB, S3 or the filesystem needs this
+  release on both peers; an older destination refuses it before writing
+  anything. Cold runs are unchanged and interoperate with 1.2.x.
+- **e2e:** T-PG-HOT drops HOT-04 (`--hot-backup` on the filesystem module was a
+  configuration error; it is now supported).
+
 ## 1.2.1 — release (2026-12-10)
 
 Patch release that shortens the wait before the first byte on large S3

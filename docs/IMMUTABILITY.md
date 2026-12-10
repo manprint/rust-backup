@@ -100,33 +100,58 @@ documented as harmless.
 
 ## Hot backup: the one opt-out
 
-`--hot-backup` (PostgreSQL only, both peers) is for a source that cannot be
+`--hot-backup` (every module, both peers) is for a source that cannot be
 stopped. Its application keeps writing, so the fingerprint audit would fail
 every run; the session therefore **skips it** — it does not measure and ignore,
 it does not measure — and says so in a warning and in the `BACKUP VERIFIED (hot
-backup)` headline, which never claims an unchanged source.
+backup)` headline, which never claims an unchanged source. A segmented run
+skips both levels of the audit (run and segment fingerprints).
 
 What still holds:
 
-- **Nothing written by this tool.** Every guard in the table above stays on:
-  the read-only type, the statement allowlist, the read-only session, and a
-  transaction opened `READ ONLY`.
-- **A consistent copy.** Each database is read through one `REPEATABLE READ`
-  snapshot, so the plan, the row counts and every `COPY` describe one instant,
-  and the destination's read-back is as strict as for a cold copy — against that
-  snapshot.
+- **Nothing written by this tool.** Every guard in the tables above stays on:
+  the read-only types, the PostgreSQL statement allowlist and read-only
+  session, MongoDB's read-only commands, the S3 client's read-only operations,
+  the filesystem's read-only opens.
+- **Each item is a state the source really held.** How much more depends on
+  what the backend can offer:
+
+  | Module | What the copy is |
+  |---|---|
+  | PostgreSQL | one consistent instant per database: each is read through one `REPEATABLE READ, READ ONLY` snapshot, so the plan, the row counts and every `COPY` describe the same state. Nothing is ever skipped. |
+  | MongoDB | each collection is read by one cursor; a document written during the run may or may not be in the copy. Collections are not consistent with each other. Nothing is skipped. |
+  | S3 | each object is read whole under `If-Match` on the ETag it was planned with. One replaced (412, or a changed size) or removed (404) by then is **skipped**. Objects written after the listing are not in the copy. |
+  | filesystem | each file is read whole; one removed, replaced by another kind of entry, or resized by then is **skipped**. A file rewritten in place at the same size is copied as it reads. Entries created after the walk are not in the copy; ones that vanish during the walk are left out of the plan. |
+
+- **A skip is explicit, never silent.** The source sends a `ItemSkipped` frame
+  in place of the item's end; the destination discards what arrived of it
+  (and, for a file, its hard links; for an S3 object, the multipart upload and
+  — with `--overwrite` — an older copy at its key). Each skip is named in a
+  warning on the source (the first 100; the rest at debug level), and both
+  peers count them in the verification record (`items skipped: N`). A cold run
+  refuses an `ItemSkipped` frame: the skip exists only in a hot plan.
+- **The read-back is as strict as a cold one for what was copied.** Every
+  restored item is checked against the bytes and BLAKE3 digest the source read;
+  only the skipped items are left out of the comparison.
 - **Consent on both sides.** The plan is `HotSnapshot`; a destination without
   its own `--hot-backup` fails it at preflight (exit `3`) before applying
-  anything, and a module that cannot take a snapshot refuses the flag (exit
-  `2`).
+  anything.
 
 What is given up is the proof that the source did not change — by construction
-it did — and, for the length of the run, vacuum progress and DDL on the tables
-already read (the transaction holds them). Evidence: T-PG-HOT
-(`e2e/postgres_hot_backup.sh`), `a_hot_backup_skips_the_immutability_audit`,
+it did — and, outside PostgreSQL, a single instant: the copy is item by item
+consistent, not as a whole. A 1:1 copy needs the application stopped and a
+cold run. On PostgreSQL the snapshot also holds back vacuum and DDL on the
+tables already read for the length of the run. Evidence: T-PG-HOT
+(`e2e/postgres_hot_backup.sh`), T-HOT (`e2e/hot_backup_test.sh`: filesystem,
+S3 and MongoDB under writes), `a_hot_backup_skips_the_immutability_audit`,
 `a_hot_plan_fails_preflight_without_destination_consent`,
 `a_source_whose_plan_mode_contradicts_its_hot_flag_is_refused`,
-`snapshot_pool_reads_one_state_while_another_session_writes`.
+`snapshot_pool_reads_one_state_while_another_session_writes`,
+`a_hot_segmented_run_skips_what_changed_and_is_never_audited`,
+`a_cold_run_cannot_skip_an_item`, `a_skipped_item_is_discarded_and_only_where_allowed`,
+`a_hot_backup_skips_the_files_that_changed_under_it`,
+`a_hot_restore_holds_nothing_for_a_skipped_file`,
+`only_a_hot_backup_skips_and_only_a_changed_object`.
 
 ## Fingerprint contract
 

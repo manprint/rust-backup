@@ -79,6 +79,15 @@ pub struct MongoDbParams {
     /// is read in `_id` ranges.
     #[serde(default)]
     pub audit_jobs: Option<u32>,
+
+    /// Both sides: a hot backup of a deployment that stays in use
+    /// (`--hot-backup`). The source is not audited for immutability; each
+    /// collection is copied as its cursor reads it, so documents written
+    /// during the run may or may not be in the copy, and collections are not
+    /// consistent with each other (as `mongodump` without `--oplog`). The
+    /// destination accepts such a plan only with it.
+    #[serde(default)]
+    pub hot_backup: bool,
 }
 
 fn default_mongo_host() -> String {
@@ -105,6 +114,7 @@ impl std::fmt::Debug for MongoDbParams {
             .field("auth_db", &self.auth_db)
             .field("overwrite", &self.overwrite)
             .field("audit_jobs", &self.audit_jobs)
+            .field("hot_backup", &self.hot_backup)
             .finish()
     }
 }
@@ -137,6 +147,12 @@ impl BackupModule for Module {
 
     fn version_support(&self) -> &'static str {
         "MongoDB 4..=8 (logical, pure Rust)"
+    }
+
+    fn supports_hot_backup(&self) -> bool {
+        // Not a snapshot: each collection as its `_id`-ordered cursor reads
+        // it, every document once.
+        true
     }
 
     async fn open_source(&self, params: &TargetParams) -> Result<Box<dyn Source>> {
@@ -173,6 +189,10 @@ struct MongoDbSource {
 
 #[async_trait]
 impl Source for MongoDbSource {
+    fn hot_backup(&self) -> bool {
+        self.params.hot_backup
+    }
+
     async fn analyze(&self) -> Result<BackupPlan> {
         let baseline = self
             .baseline
@@ -183,7 +203,11 @@ impl Source for MongoDbSource {
             Some(payload) => payload,
             None => introspect::introspect_cluster(&self.params).await?,
         };
-        Ok(introspect::build_plan(&payload, introspect::now_rfc3339()))
+        let mut plan = introspect::build_plan(&payload, introspect::now_rfc3339());
+        if self.params.hot_backup {
+            plan.mode = rb_core::plan::BackupMode::HotSnapshot;
+        }
+        Ok(plan)
     }
 
     async fn stream_out(&self, plan: &BackupPlan, sink: &mut dyn ChunkSink) -> Result<()> {
@@ -209,6 +233,10 @@ struct MongoDbDestination {
 
 #[async_trait]
 impl Destination for MongoDbDestination {
+    fn accepts_hot_backup(&self) -> bool {
+        self.params.hot_backup
+    }
+
     async fn validate(&self, plan: &BackupPlan) -> Result<Preflight> {
         dest::validate(&self.params, plan).await
     }
@@ -281,6 +309,7 @@ mod tests {
             auth_db: Some("admin".into()),
             overwrite: false,
             audit_jobs: None,
+            hot_backup: false,
             allow_skipped_namespaces: false,
         };
         assert_eq!(p.command_db(), "admin");
@@ -302,6 +331,7 @@ mod tests {
             auth_db: None,
             overwrite: false,
             audit_jobs: None,
+            hot_backup: false,
             allow_skipped_namespaces: false,
         };
         let rendered = format!("{params:?}");

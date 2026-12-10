@@ -184,6 +184,12 @@ pub enum DataFrame {
         total: u64,
         blake3: String,
     },
+    /// Hot backup only: `item_id` will not be delivered. The source found it
+    /// changed or removed when it came to read it — an online source keeps
+    /// changing — and sends this instead of its `ItemEnd`, after whatever
+    /// chunks it had already sent, which the destination discards. A run that
+    /// is not a hot backup refuses it (`ChunkEvent::ItemSkipped`).
+    ItemSkipped { item_id: u32, reason: String },
     /// No more items on this substream.
     StreamEnd,
     /// The producer failed mid-stream and will send nothing further. Carried in

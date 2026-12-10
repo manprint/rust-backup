@@ -77,7 +77,7 @@ Backup plan  module=filesystem  mode=Copy1to1  created=2026-09-15T19:00:51Z
 | Campo | Significato |
 |-------|-------------|
 | `module` | modulo che ha prodotto il piano |
-| `mode` | modalità di copia: `Copy1to1` (ricostruzione fedele 1:1) oppure `HotSnapshot` (con `--hot-backup`, solo PostgreSQL) |
+| `mode` | modalità di copia: `Copy1to1` (ricostruzione fedele 1:1) oppure `HotSnapshot` (con `--hot-backup`: sorgente in linea, nessun audit) |
 | `created` | istante UTC dell'analisi |
 | riga descrittiva | riepilogo specifico del backend (albero, cluster, bucket…) |
 | `items` | numero di elementi che verranno trasferiti |

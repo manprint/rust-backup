@@ -245,7 +245,7 @@ struct ModuleParamArgs {
         require_equals = true
     )]
     allow_atime_updates: Option<bool>,
-    /// postgres, both sides: hot backup of an online source — one consistent snapshot, no immutability audit.
+    /// both sides: hot backup of an online source, no immutability audit — postgres reads one snapshot; mongodb, filesystem and s3 copy each item as read and skip one that changes meanwhile.
     #[arg(
         long = "hot-backup",
         env = "RUST_BACKUP_HOT_BACKUP",
@@ -787,11 +787,7 @@ async fn print_plan(reg: &ModuleRegistry, a: &PlanArgs) -> anyhow::Result<()> {
     let src = m.open_source(&params).await.map_err(anyhow::Error::new)?;
     // A source larger than one plan is shown as the run would cut it: every
     // segment's plan, each refused exactly as the run would refuse it.
-    let layout = if src.hot_backup() {
-        None
-    } else {
-        src.segment_layout().await.map_err(anyhow::Error::new)?
-    };
+    let layout = src.segment_layout().await.map_err(anyhow::Error::new)?;
     if let Some(layout) = layout.filter(|layout| layout.segments > 1) {
         println!(
             "Segmented run: {} items, {} in {} segments of at most {} items, each planned, \
@@ -1723,15 +1719,42 @@ targets:
         assert!(!prompt_one_at_a_time(|| {}, || None, is_yes));
     }
 
+    /// A module that cannot take a hot backup, as a third-party one may be.
+    struct ColdOnly;
+
+    #[async_trait::async_trait]
+    impl rb_core::BackupModule for ColdOnly {
+        fn name(&self) -> &'static str {
+            "coldonly"
+        }
+        fn version_support(&self) -> &'static str {
+            "test"
+        }
+        async fn open_source(
+            &self,
+            _: &TargetParams,
+        ) -> rb_core::Result<Box<dyn rb_core::module::Source>> {
+            Err(rb_core::BackupError::Config("test module".into()))
+        }
+        async fn open_destination(
+            &self,
+            _: &TargetParams,
+        ) -> rb_core::Result<Box<dyn rb_core::module::Destination>> {
+            Err(rb_core::BackupError::Config("test module".into()))
+        }
+    }
+
     #[tokio::test]
     async fn a_bad_later_target_is_refused_before_any_target_runs() {
+        let mut registry = build_registry();
+        registry.register(Arc::new(ColdOnly));
         for (second, expected) in [
             (
                 "module: nosuch\n    role: source\n    params: {}",
                 "target 1: unknown module 'nosuch'",
             ),
             (
-                "module: filesystem\n    role: source\n    params: { root: /, hot_backup: true }",
+                "module: coldonly\n    role: source\n    params: { hot_backup: true }",
                 "--hot-backup is not supported",
             ),
         ] {
@@ -1741,14 +1764,9 @@ targets:
                  params: {{ root: /nonexistent-rust-backup-root }}\n  - {second}\n    \
                  transport: {{ to: \"127.0.0.1:1\", channel: second }}\n"
             ));
-            let error = run_session(
-                &build_registry(),
-                yaml.to_str().expect("utf8 path"),
-                None,
-                false,
-            )
-            .await
-            .expect_err("the session must be refused");
+            let error = run_session(&registry, yaml.to_str().expect("utf8 path"), None, false)
+                .await
+                .expect_err("the session must be refused");
             assert!(format!("{error:#}").contains(expected), "{error:#}");
             std::fs::remove_file(yaml).ok();
         }
@@ -2160,11 +2178,11 @@ targets:
         ));
     }
 
-    /// `--hot-backup` reaches the module as `hot_backup` on either side, and is
-    /// a configuration error on a module that cannot read a consistent
-    /// snapshot of an online source — never silently ignored.
+    /// `--hot-backup` reaches the module as `hot_backup` on either side, every
+    /// built-in module takes it, and it is a configuration error on a module
+    /// that cannot back up an online source — never silently ignored.
     #[test]
-    fn hot_backup_flag_reaches_postgres_and_is_refused_elsewhere() {
+    fn hot_backup_flag_reaches_every_module_and_is_refused_by_one_that_cannot() {
         for role in ["source", "destination"] {
             let cli = parse(&[
                 "rust-backup",
@@ -2194,16 +2212,19 @@ targets:
             rb_mongodb::module(),
             rb_s3::module(),
         ] {
-            let error = refuse_unsupported_hot_backup(&module, &hot)
-                .expect_err("only postgres can take a hot backup");
-            assert_eq!(exit_code(&error), 2, "{}: {error}", module.name());
-            assert!(
-                error.to_string().contains("--hot-backup is not supported"),
-                "{error}"
-            );
+            refuse_unsupported_hot_backup(&module, &hot)
+                .unwrap_or_else(|error| panic!("{}: {error}", module.name()));
         }
+        let cold_only: Arc<dyn rb_core::BackupModule> = Arc::new(ColdOnly);
+        let error = refuse_unsupported_hot_backup(&cold_only, &hot)
+            .expect_err("a module without hot backup refuses it");
+        assert_eq!(exit_code(&error), 2, "{error}");
+        assert!(
+            error.to_string().contains("--hot-backup is not supported"),
+            "{error}"
+        );
         let cold = TargetParams(serde_json::json!({ "hot_backup": false }));
-        refuse_unsupported_hot_backup(&rb_filesystem::module(), &cold)
+        refuse_unsupported_hot_backup(&cold_only, &cold)
             .expect("an explicit false is not a request");
     }
 

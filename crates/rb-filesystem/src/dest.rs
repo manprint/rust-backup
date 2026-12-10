@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::fd::AsRawFd;
@@ -12,7 +12,7 @@ use nix::unistd::{fchownat, mkfifo, Gid, Uid};
 use rb_core::channel::{ChunkEvent, ChunkSource};
 use rb_core::error::{BackupError, Phase, Result};
 use rb_core::module::OverwriteTarget;
-use rb_core::plan::{BackupPlan, Preflight};
+use rb_core::plan::{BackupMode, BackupPlan, Preflight};
 
 use crate::source::payload;
 use crate::walk::{at_root, io_error};
@@ -95,7 +95,8 @@ pub(crate) fn validate_with(
         // not empty, but nothing may sit in this segment's own range yet, and
         // what it builds on — the directories above it, the files its hard
         // links point at — must be what the earlier segments restored.
-        match later_segment_refusal(root, &payload)? {
+        let hot = plan.mode == BackupMode::HotSnapshot;
+        match later_segment_refusal(root, &payload, hot)? {
             Some(reason) => (false, reason),
             None => (
                 true,
@@ -192,6 +193,7 @@ pub(crate) async fn stream_in(
     let prepared = std::sync::Arc::clone(&payload);
     let overwrite = params.overwrite;
     let first = first_part(plan);
+    let hot = plan.mode == BackupMode::HotSnapshot;
     let root_path = std::path::PathBuf::from(&params.root);
     crate::blocking(Phase::Apply, move || {
         validate_entries(&prepared)?;
@@ -199,7 +201,7 @@ pub(crate) async fn stream_in(
         let root = root_path.as_path();
         if !first {
             // Never emptied: the root holds the earlier segments of the run.
-            if let Some(reason) = later_segment_refusal(root, &prepared)? {
+            if let Some(reason) = later_segment_refusal(root, &prepared, hot)? {
                 return Err(BackupError::phase(Phase::Apply, reason));
             }
             create_destination_root(root)?;
@@ -226,6 +228,8 @@ pub(crate) async fn stream_in(
 
     let by_id: HashMap<_, _> = plan.items.iter().map(|item| (item.id, item)).collect();
     let mut active: Option<ActiveFile> = None;
+    // The files a hot backup's source gave up, by path.
+    let mut skipped: HashSet<String> = HashSet::new();
     loop {
         match src.next().await? {
             ChunkEvent::Chunk {
@@ -285,6 +289,24 @@ pub(crate) async fn stream_in(
                 }
                 complete.commit();
             }
+            // Only a hot backup's transport lets one through.
+            ChunkEvent::ItemSkipped { item_id, .. } => {
+                let item = by_id.get(&item_id).ok_or_else(|| {
+                    BackupError::phase(Phase::Apply, format!("unknown filesystem item {item_id}"))
+                })?;
+                match active.take() {
+                    // Dropping it uncommitted removes what was written of it.
+                    Some(file) if file.item_id == item_id => drop(file),
+                    Some(_) => {
+                        return Err(BackupError::phase(
+                            Phase::Apply,
+                            "filesystem items arrived out of order",
+                        ))
+                    }
+                    None => {}
+                }
+                skipped.insert(item.name.clone());
+            }
             ChunkEvent::End => break,
         }
     }
@@ -297,11 +319,107 @@ pub(crate) async fn stream_in(
     let chown = params.preserve_ownership && has_cap_chown();
     let root_path = root.to_path_buf();
     crate::blocking(Phase::Apply, move || {
-        create_nodes(&root_path, &payload)?;
-        apply_metadata(&root_path, &payload, chown)?;
+        // A hot backup restores what arrived: nothing for a skipped file, nor
+        // for the hard links to it.
+        let absent = if hot {
+            absent_entries(&root_path, &payload, &skipped)
+        } else {
+            HashSet::new()
+        };
+        let restored = if absent.is_empty() {
+            payload
+        } else {
+            std::sync::Arc::new(without(&payload, &absent))
+        };
+        create_nodes(&root_path, &restored)?;
+        apply_metadata(&root_path, &restored, chown)?;
         sync_destination(&root_path)
     })
     .await
+}
+
+/// The entries of a hot backup's `plan` its restore holds nothing for: the
+/// files the source skipped (`skipped`, by path), the hard links to them, and
+/// — in a later segment — the hard links to a file of an earlier segment that
+/// is not in the destination, because that segment's source skipped it.
+fn absent_entries(
+    root: &Path,
+    plan: &FilesystemPlan,
+    skipped: &HashSet<String>,
+) -> HashSet<String> {
+    let mut absent = skipped.clone();
+    for entry in &plan.entries {
+        let Some(target) = entry.hardlink_to.as_deref() else {
+            continue;
+        };
+        let earlier = plan
+            .range
+            .as_ref()
+            .is_some_and(|range| !range.contains(target));
+        let missing = earlier
+            && !at_root(root, target, Phase::Apply)
+                .ok()
+                .and_then(|path| fs::symlink_metadata(path).ok())
+                .is_some_and(|meta| meta.is_file());
+        if skipped.contains(target) || missing {
+            absent.insert(entry.path.clone());
+        }
+    }
+    absent
+}
+
+/// `plan` without the entries named in `absent`.
+fn without(plan: &FilesystemPlan, absent: &HashSet<String>) -> FilesystemPlan {
+    let entries: Vec<FilesystemEntry> = plan
+        .entries
+        .iter()
+        .filter(|entry| !absent.contains(&entry.path))
+        .cloned()
+        .collect();
+    FilesystemPlan {
+        total_bytes: entries
+            .iter()
+            .filter(|entry| entry.kind == "file")
+            .map(|entry| entry.size)
+            .sum(),
+        entries,
+        root: plan.root.clone(),
+        ownership_note: plan.ownership_note.clone(),
+        range: plan.range.clone(),
+        context: plan.context.clone(),
+    }
+}
+
+/// The plan the destination holds after a hot backup's restore: `plan`
+/// without the files the source skipped (by item id, `skipped`) and the
+/// entries that went with them ([`absent_entries`]). Any other plan as it is.
+pub(crate) fn restored_plan(
+    params: &FilesystemParams,
+    plan: &BackupPlan,
+    skipped: &std::collections::BTreeMap<u32, String>,
+) -> Result<BackupPlan> {
+    if plan.mode != BackupMode::HotSnapshot {
+        return Ok(plan.clone());
+    }
+    let payload = payload(plan, Phase::Verify)?;
+    let skipped: HashSet<String> = plan
+        .items
+        .iter()
+        .filter(|item| skipped.contains_key(&item.id))
+        .map(|item| item.name.clone())
+        .collect();
+    let absent = absent_entries(Path::new(&params.root), &payload, &skipped);
+    if absent.is_empty() {
+        return Ok(plan.clone());
+    }
+    let kept = without(&payload, &absent);
+    let mut restored = plan.clone();
+    restored.items.retain(|item| !absent.contains(&item.name));
+    restored.estimated_bytes = kept.total_bytes;
+    restored.payload = serde_json::to_value(kept).map_err(|error| {
+        BackupError::phase(Phase::Verify, format!("filesystem payload: {error}"))
+    })?;
+    Ok(restored)
 }
 
 /// Flush the restored tree to stable storage. The read-back verification is
@@ -383,6 +501,7 @@ pub(crate) fn verify_metadata(params: &FilesystemParams, plan: &BackupPlan) -> R
         crate::walk::Atime::Ignore,
         expected.range.as_ref(),
         Some(&earlier_link_targets(&root, &expected, Phase::Verify)?),
+        false,
     )
     .map_err(|error| BackupError::phase_src(Phase::Verify, "scan restored filesystem", error))?;
     verify_context(params, &root, &expected)?;
@@ -517,7 +636,11 @@ pub(crate) fn validate_segment_scope(plan: &FilesystemPlan) -> Result<()> {
 /// something already sits in its range, a context directory is not the
 /// directory an earlier segment restored, or a hard link's target is not a
 /// regular file.
-fn later_segment_refusal(root: &Path, plan: &FilesystemPlan) -> Result<Option<String>> {
+///
+/// `hot`: a hot backup's earlier segment may have skipped a hard link's
+/// target; then nothing is there, and the link is not restored either
+/// ([`absent_entries`]). Something else in its place is still refused.
+fn later_segment_refusal(root: &Path, plan: &FilesystemPlan, hot: bool) -> Result<Option<String>> {
     let meta = match fs::symlink_metadata(root) {
         Ok(meta) => meta,
         Err(error) => {
@@ -574,7 +697,12 @@ fn later_segment_refusal(root: &Path, plan: &FilesystemPlan) -> Result<Option<St
     }
     for target in outside_link_targets(plan) {
         let path = at_root(root, target, Phase::Validate)?;
-        if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
+        let found = fs::symlink_metadata(&path);
+        let skipped_earlier = hot
+            && found
+                .as_ref()
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+        if !skipped_earlier && !found.is_ok_and(|meta| meta.is_file()) {
             return Ok(Some(format!(
                 "{} is not the regular file an earlier segment restored",
                 path.display()

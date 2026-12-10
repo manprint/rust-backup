@@ -973,6 +973,15 @@ async fn read_batches(
                 }
                 open.finish()?.into_iter().collect()
             }
+            // A MongoDB source copies a collection as its cursor reads it and
+            // never gives one up; its documents are inserted as they arrive,
+            // so a skipped collection could not be taken back anyway.
+            ChunkEvent::ItemSkipped { item_id, reason } => {
+                return Err(BackupError::phase(
+                    Phase::Apply,
+                    format!("MongoDB restore cannot skip item={item_id}: {reason}"),
+                ));
+            }
             ChunkEvent::End => {
                 if let Some(open) = current.take() {
                     forward(tx, open.finish()?).await;

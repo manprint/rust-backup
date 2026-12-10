@@ -236,6 +236,29 @@ analysis reuses the walk the pre-run fingerprint made instead of walking the
 tree again. On a single spinning disk, concurrent reads can be slower than one;
 `--audit-jobs 1` reads one file at a time as before.
 
+## Hot backup (`hot_backup`)
+
+`--hot-backup` on both peers copies a tree that stays in use. No fingerprint is
+taken — not before, not after, not per segment; a segmented hot run plans each
+segment with a fresh walk of its range. The walk leaves out an entry that
+vanishes under it (`ENOENT` on `lstat`, a link gone before `readlink`, a
+directory removed while it is listed). Each file is then read whole when it is
+streamed:
+
+- removed, or replaced by another kind of entry (`ENOENT`, `ELOOP`, `ENOTDIR`,
+  not a regular file at open), or of another size than the walk saw — at open,
+  or growing or shrinking while it is read — it is **skipped**: the source sends
+  `ItemSkipped` with the reason and goes on;
+- rewritten in place at the same size, it is copied as it reads.
+
+The destination drops the uncommitted active file of a skipped item, leaves out
+every hard link to it (in a later segment too: a link whose earlier-segment
+target is absent is not restored, where a cold run would refuse the segment),
+and verifies the rest against the bytes and BLAKE3 the source read; restored
+metadata are the walk's. The plan is `BackupMode::HotSnapshot`, which a
+destination restores only with its own `hot_backup`; a cold plan refuses
+`ItemSkipped`.
+
 ## Current limits
 
 - `--follow-symlinks` is rejected. Following a link could escape the declared

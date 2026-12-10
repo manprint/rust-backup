@@ -50,6 +50,7 @@ sudo rust-backup filesystem destination \
 | `--no-preserve-ownership[=bool]` | `RUST_BACKUP_NO_PRESERVE_OWNERSHIP` | falso (cioè: ownership preservata) | destinazione | rinuncia esplicita al ripristino di uid/gid. I file diventano dell'utente che esegue il processo; contenuti, permessi, date e link restano verificati |
 | `--allow-atime-updates[=bool]` | `RUST_BACKUP_ALLOW_ATIME_UPDATES` | falso | sorgente | accetta che la lettura aggiorni l'**access time** di file e directory. Serve solo quando il processo non è proprietario dei file o delle directory e non ha `CAP_FOWNER`: in quel caso `O_NOATIME` viene rifiutato dal kernel e senza questo flag la corsa termina prima di trasferire qualsiasi byte |
 | `--audit-jobs <n>` | `RUST_BACKUP_AUDIT_JOBS` | `4` | sorgente | thread con cui l'audit di immutabilità legge e calcola l'hash dei file (1–64). Vedi [Costo dell'impronta](#costo-dellimpronta-e-limiti-di-perimetro) |
+| `--hot-backup[=bool]` | `RUST_BACKUP_HOT_BACKUP` | falso | entrambi | backup **a caldo** di un albero che resta in uso: niente audit di immutabilità, i file cambiati mentre vengono letti sono saltati invece di far fallire la copia; la destinazione deve passarlo anch'essa. Vedi [Backup a caldo](#backup-a-caldo---hot-backup) |
 | `--follow-symlinks[=bool]` | `RUST_BACKUP_FOLLOW_SYMLINKS` | falso | entrambi | **rifiutato da questa build**: seguire un link potrebbe uscire dalla root dichiarata e non preserverebbe il link come tale. I symlink vengono comunque copiati *come symlink* |
 | `--preserve-xattr[=bool]` | `RUST_BACKUP_PRESERVE_XATTR` | falso | entrambi | **rifiutato da questa build**: gli attributi estesi saranno supportati quando esisterà un'implementazione sicura compatibile con `forbid(unsafe_code)` |
 | `-P preserve_ownership=true\|false` | — | `true` | destinazione | stesso parametro di `--no-preserve-ownership`, ma con il nome positivo: è la forma usata nello YAML |
@@ -293,6 +294,65 @@ Misura su un solo host (NVMe): 300 000 file (614 MB) in 21,8 s, 7 segmenti,
 0,34 GB di memoria di picco per lato. La 1.1.0 rifiutava alberi oltre 200 000
 voci.
 
+## Backup a caldo (`--hot-backup`)
+
+Di norma l'albero sorgente deve restare **fermo**: l'impronta presa all'inizio e
+alla fine (contenuto dei file e metadati, ctime compreso) fa fallire con codice
+`6` qualunque scrittura durante la copia. Per un albero che un'applicazione
+continua a scrivere (per esempio il filestore di Odoo) la copia fallirebbe
+sempre.
+
+`--hot-backup`, su **entrambi** i lati, copia un albero che resta in uso:
+
+```bash
+rust-backup filesystem source      … --root /srv/odoo/filestore --hot-backup
+rust-backup filesystem destination … --root /backup/filestore --yes --hot-backup
+```
+
+**Cosa fa.** Nessuna impronta, né prima né dopo, né per segmento. La scansione
+costruisce il piano; ogni file viene poi letto **per intero** al momento del
+trasferimento:
+
+| Cosa succede al file dopo la scansione | Risultato |
+|---|---|
+| nulla | copiato |
+| riscritto **alla stessa dimensione** | copiato come viene letto (il contenuto nuovo) |
+| cresciuto o accorciato (anche durante la lettura) | **saltato** |
+| rimosso, o sostituito da una directory, un link, … | **saltato** |
+| creato dopo la scansione | non è nella copia |
+| sparito *durante* la scansione | non entra nel piano |
+
+Un file saltato **non** è nella copia: la destinazione scarta i byte già
+arrivati e non crea nemmeno gli hard link che puntano a lui (anche in un
+segmento successivo). Tutto il resto è verificato **severo come a freddo**:
+ogni file ripristinato è riletto e confrontato con i byte e il digest BLAKE3
+che la sorgente ha letto. Permessi, proprietario e date sono quelli della
+scansione. La copia è coerente **file per file**, non come un istante unico
+dell'albero.
+
+Funziona anche con alberi grandi: i segmenti vengono pianificati uno alla
+volta, ciascuno con una nuova scansione del proprio intervallo.
+
+**Cosa stampa.** Ogni file saltato è nominato sulla sorgente (i primi 100; gli
+altri a livello debug), e il totale compare su entrambi i lati; il codice resta
+`0`:
+
+```text
+WARN hot backup: the source stays online and is not audited for immutability; every item is copied as it is when it is read, and one found changed or removed by then is skipped
+WARN hot backup: skipped, not in the copy: file "d01/f00241" is 13487 bytes, not the 13200 it had when walked
+WARN hot backup: skipped, not in the copy: file "d01/f00701" changed: [Transfer] /srv/odoo/filestore/d01/f00701: removed since the tree was walked
+BACKUP VERIFIED (hot backup): destination read-back matches what the source read; the online source was not audited
+RESTORE VERIFIED (hot backup): persisted destination matches what the online source sent
+items skipped: 2 (changed or removed on the online source before they could be read whole; not in the copy)
+```
+
+Il piano mostra `mode=HotSnapshot`. Una destinazione avviata senza
+`--hot-backup` lo rifiuta in preflight (codice `3`) prima di scrivere qualsiasi
+cosa; una build precedente alla 1.3.0 non riconosce il piano.
+
+Per una copia **1:1** fermare l'applicazione e lanciare la copia senza
+`--hot-backup`: solo allora l'audit prova che l'albero non è cambiato.
+
 ## Interruzioni
 
 `SIGINT`/`SIGTERM` interrompono: il file attivo viene rimosso, nessuna riga
@@ -415,4 +475,5 @@ Cosa resta fuori dal perimetro, per scelta esplicita:
 | `a unix socket cannot be reproduced` | rimuovere il socket dall'albero copiato (o copiarne una sottodirectory che non lo contiene): un socket non è riproducibile |
 | `follow_symlinks is unsupported`, `preserve_xattr is not implemented` o `follow_symlinks and preserve_xattr are not supported` | rimuovere quei flag: non sono supportati da questa build |
 | trasferimento lento su molti file piccoli | alzare `--carriers` (fino a 32) su entrambi i lati |
-| exit `6` | l'albero sorgente è cambiato durante la copia: fermare le scritture e ripetere |
+| exit `6` | l'albero sorgente è cambiato durante la copia: fermare le scritture e ripetere, oppure `--hot-backup` su entrambi i lati ([Backup a caldo](#backup-a-caldo---hot-backup)) |
+| exit `3`, `pass --hot-backup to the destination` | la sorgente ha fatto un backup a caldo: aggiungere `--hot-backup` anche alla destinazione |

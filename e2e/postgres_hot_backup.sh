@@ -16,8 +16,8 @@
 #           preflight (exit 3) and creates nothing.
 #   HOT-03  the same writes under a cold backup still fail the immutability
 #           audit (exit 6): the audit is off only when asked for.
-#   HOT-04  --hot-backup on a module that cannot take a snapshot is a
-#           configuration error (exit 2).
+#
+# The other modules' hot backups are e2e/hot_backup_test.sh (T-HOT).
 #
 # Usage: bash e2e/postgres_hot_backup.sh [MAJOR]     (default: 16)
 # Needs: docker, cargo. No sudo. Relay-only (--no-udp) for determinism.
@@ -121,18 +121,7 @@ show_logs() { # case
   tail -15 "$WORK/$1.dst.log" || true
 }
 
-# --- HOT-04 needs no database ----------------------------------------------
 rb_build_release
-mkdir -p "$WORK/fs-root"
-fs_rc=0
-"$BIN" filesystem source --to 127.0.0.1:9 --channel hot-fs --no-udp --insecure \
-  --root "$WORK/fs-root" --hot-backup >"$WORK/hot04.log" 2>&1 || fs_rc=$?
-if (( fs_rc == 2 )) && grep -q 'not supported by the filesystem module' "$WORK/hot04.log"; then
-  pass "HOT-04 --hot-backup on filesystem is a configuration error (exit 2)"
-else
-  fail "HOT-04 filesystem --hot-backup: exit $fs_rc"
-  cat "$WORK/hot04.log" >&2 || true
-fi
 
 SRC_PORT=$(rb_free_port)
 DST_PORT=$(rb_free_port)

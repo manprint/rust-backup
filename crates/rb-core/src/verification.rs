@@ -11,11 +11,18 @@ use crate::progress::Progress;
 
 /// Source commitments already checked by the transport receiver. A destination
 /// module must independently reproduce these digests from its persisted state.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct RestoreEvidence {
+    /// Bytes of the delivered items (`item_blake3`); a skipped item's are not
+    /// counted.
     pub total_bytes: u64,
     pub payload_blake3: String,
     pub item_blake3: BTreeMap<u32, String>,
+    /// Hot backup only: the items the source skipped — found changed or
+    /// removed on the online source when it came to read them — with its
+    /// reason. The destination holds nothing for them, and its read-back must
+    /// not find them.
+    pub skipped: BTreeMap<u32, String>,
 }
 
 /// Proof returned to both CLIs after destination read-back succeeds.
@@ -50,6 +57,11 @@ pub struct VerificationReport {
     /// source peer, which only ever sees the report itself.
     #[serde(default)]
     pub deviations: Vec<String>,
+    /// Hot backup only: items the source skipped because the online source
+    /// changed or removed them before they could be read whole. Set by the
+    /// session from the transport's evidence, never by a module.
+    #[serde(default)]
+    pub items_skipped: u64,
 }
 
 impl VerificationReport {
@@ -98,6 +110,13 @@ impl VerificationReport {
         for deviation in &self.deviations {
             lines.push(format!("deviation: {deviation}"));
         }
+        if self.items_skipped > 0 {
+            lines.push(format!(
+                "items skipped: {} (changed or removed on the online source before they could \
+                 be read whole; not in the copy)",
+                self.items_skipped
+            ));
+        }
         lines
     }
 
@@ -125,6 +144,7 @@ pub fn run_report(segments: &[VerificationReport]) -> VerificationReport {
         constraints_verified: 0,
         constraints_not_valid: 0,
         deviations: Vec::new(),
+        items_skipped: 0,
     };
     for (index, segment) in segments.iter().enumerate() {
         hasher.update(format!("{index}\t{}\n", segment.payload_blake3).as_bytes());
@@ -142,6 +162,7 @@ pub fn run_report(segments: &[VerificationReport]) -> VerificationReport {
         report.constraints_not_valid = report
             .constraints_not_valid
             .saturating_add(segment.constraints_not_valid);
+        report.items_skipped = report.items_skipped.saturating_add(segment.items_skipped);
         for deviation in &segment.deviations {
             if !report.deviations.contains(deviation) {
                 report.deviations.push(deviation.clone());
@@ -174,6 +195,7 @@ impl RestoreEvidence {
             constraints_verified: 0,
             constraints_not_valid: 0,
             deviations: Vec::new(),
+            items_skipped: self.skipped.len() as u64,
         }
     }
 }
@@ -221,6 +243,7 @@ impl VerificationSink {
             constraints_verified: 0,
             constraints_not_valid: 0,
             deviations: Vec::new(),
+            items_skipped: self.evidence.skipped.len() as u64,
         })
     }
 
@@ -356,6 +379,7 @@ mod tests {
             total_bytes: bytes.len() as u64,
             payload_blake3: completion_digest(&item_blake3),
             item_blake3,
+            skipped: Default::default(),
         }
     }
 
@@ -372,6 +396,7 @@ mod tests {
             total_bytes: 1000 * present.len() as u64,
             payload_blake3: completion_digest(&item_blake3),
             item_blake3,
+            skipped: Default::default(),
         };
         let mut sink = VerificationSink::new(&evidence);
         sink.send_chunk(0, 0, present).await.unwrap();

@@ -98,8 +98,10 @@ Regole operative che valgono sempre:
 - **La sorgente non viene mai modificata.** È l'invariante centrale del
   programma: la sua impronta viene verificata prima e dopo ogni esecuzione,
   comprese quelle fallite, e una deriva chiude con exit code `6`. Due casi
-  non hanno la seconda impronta. `--hot-backup` (solo PostgreSQL, su richiesta
-  esplicita di entrambi i lati) copia una sorgente in linea senza audit.
+  non hanno la seconda impronta. `--hot-backup` (tutti i moduli, su richiesta
+  esplicita di entrambi i lati) copia una sorgente in linea senza audit: gli
+  elementi cambiati durante la lettura (S3, filesystem) vengono saltati e
+  contati invece di far fallire la copia.
   Un'interruzione con `SIGINT`/`SIGTERM` chiude subito: quella corsa non
   certifica nulla, nemmeno l'immutabilità della sorgente.
 

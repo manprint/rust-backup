@@ -1549,6 +1549,14 @@ async fn apply_data(
                 }
                 close_and_check!();
             }
+            // A PostgreSQL source reads one snapshot and never gives up a
+            // table; a peer that says otherwise is not followed.
+            ChunkEvent::ItemSkipped { item_id, reason } => {
+                return Err(BackupError::phase(
+                    Phase::Apply,
+                    format!("PostgreSQL restore cannot skip item={item_id}: {reason}"),
+                ));
+            }
             ChunkEvent::End => {
                 close_and_check!();
                 break;

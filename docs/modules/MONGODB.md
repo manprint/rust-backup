@@ -142,6 +142,19 @@ fingerprints, and drift ends it as a source mutation. The vector list, the
 fingerprint contract and the read-only role recipe are in
 [docs/IMMUTABILITY.md](../IMMUTABILITY.md).
 
+## Hot backup (`hot_backup`)
+
+`--hot-backup` on both peers copies a deployment that stays in use. Neither
+fingerprint is taken. MongoDB has no snapshot shared across collections, so
+each collection is copied as its `_id`-ordered cursor reads it: every document
+once, a document written during the run may or may not be in the copy, and
+collections are not consistent with each other (as `mongodump` without its
+oplog capture). The catalog (collections, indexes, users) is the one read at
+analysis. Nothing is skipped; the destination's read-back is as strict as in a
+cold run, against what the source sent. A collection dropped or renamed while
+its cursor reads it ends the run. The plan is `BackupMode::HotSnapshot`, which a
+destination restores only with its own `hot_backup`.
+
 ## Privileges
 
 The source needs read access to listed databases/collections and catalog commands

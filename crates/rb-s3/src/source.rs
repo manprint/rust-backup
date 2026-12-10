@@ -415,10 +415,7 @@ impl S3Source {
             offset += read as u64;
         }
         if offset != item.estimated_bytes {
-            return Err(BackupError::phase(
-                Phase::Transfer,
-                format!("S3 object {:?} changed size during transfer", object.key),
-            ));
+            return Err(changed_size(&object.key));
         }
         let digest = hasher.finalize().to_hex();
         sink.finish_item(item.id, offset, digest.as_ref()).await
@@ -452,6 +449,11 @@ async fn open_body(
                     "S3 object {:?} changed after the plan was made (ETag no longer {})",
                     object.key,
                     object.etag.as_deref().unwrap_or("?")
+                ))
+            } else if http_status(&error) == Some(404) {
+                BackupError::SourceMutated(format!(
+                    "S3 object {:?} was removed after the plan was made",
+                    object.key
                 ))
             } else {
                 sdk_error(
@@ -546,12 +548,26 @@ async fn fetch_whole(s3: ReadOnlyS3, bucket: String, object: S3Object) -> Result
     )
     .await?;
     if filled != size || extra != 0 {
-        return Err(BackupError::phase(
-            Phase::Transfer,
-            format!("S3 object {:?} changed size during transfer", object.key),
-        ));
+        return Err(changed_size(&object.key));
     }
     Ok(whole)
+}
+
+/// An object whose body is not the size its plan entry says: it was replaced
+/// while it was read.
+fn changed_size(key: &str) -> BackupError {
+    BackupError::SourceMutated(format!("S3 object {key:?} changed size during transfer"))
+}
+
+/// The reason to skip an object a hot backup could not read whole, if that is
+/// why `error` happened: [`BackupError::SourceMutated`] is what a read reports
+/// for an object replaced (`If-Match` failed, or its size moved) or removed
+/// since its plan entry was made. Anything else still fails the run.
+fn changed_since_planned(hot: bool, error: BackupError) -> Result<String> {
+    match error {
+        BackupError::SourceMutated(reason) if hot => Ok(reason),
+        error => Err(error),
+    }
 }
 
 /// What the transfer pipeline hands the sender for one plan item (by its
@@ -565,6 +581,9 @@ enum Ahead {
     },
     /// A large object, streamed by the sender itself.
     Stream { index: usize },
+    /// A hot backup's small object that could not be read whole: replaced or
+    /// removed since it was planned.
+    Changed { index: usize, reason: String },
 }
 
 /// How a failed `GetBucketPolicy` is taken.
@@ -594,6 +613,10 @@ pub(crate) fn policy_error_kind(code: Option<&str>, status: Option<u16>) -> Poli
 
 #[async_trait]
 impl Source for S3Source {
+    fn hot_backup(&self) -> bool {
+        self.params.hot_backup
+    }
+
     async fn analyze(&self) -> Result<BackupPlan> {
         let baseline = self
             .baseline
@@ -603,7 +626,12 @@ impl Source for S3Source {
         self.analyzed.store(true, Ordering::Relaxed);
         let state = match baseline {
             Some(state) => state,
-            None => self.read_bucket(Phase::Analyze, false).await?,
+            // A hot backup has no fingerprint before it: its analysis reads the
+            // bucket itself, and probes every object in the same pass.
+            None => {
+                self.read_bucket(Phase::Analyze, self.params.hot_backup)
+                    .await?
+            }
         };
         validate_source_fidelity(&self.s3, &self.params, &state.objects, state.probes).await?;
         build_plan(&self.params, state.objects, state.policy, now_rfc3339())
@@ -649,13 +677,17 @@ impl Source for S3Source {
                     };
                     let object = objects[index].clone();
                     let fetch = fetch_whole(self.s3.clone(), self.params.bucket.clone(), object);
+                    let hot = self.params.hot_backup;
                     ahead.push_back(AbortOnDrop(tokio::spawn(async move {
-                        let body = fetch.await?;
-                        Ok(Ahead::Fetched {
-                            index,
-                            body,
-                            _permit: permit,
-                        })
+                        match fetch.await {
+                            Ok(body) => Ok(Ahead::Fetched {
+                                index,
+                                body,
+                                _permit: permit,
+                            }),
+                            Err(error) => changed_since_planned(hot, error)
+                                .map(|reason| Ahead::Changed { index, reason }),
+                        }
                     })));
                 }
                 queued += 1;
@@ -678,10 +710,10 @@ impl Source for S3Source {
                 Ahead::Fetched { index, body, .. } => {
                     let item = &plan.items[index];
                     if body.len() as u64 != item.estimated_bytes {
-                        return Err(BackupError::phase(
-                            Phase::Transfer,
-                            format!("S3 object {:?} changed size during transfer", item.name),
-                        ));
+                        let error = changed_size(&item.name);
+                        let reason = changed_since_planned(self.params.hot_backup, error)?;
+                        sink.skip_item(item.id, &reason).await?;
+                        continue;
                     }
                     let mut hasher = blake3::Hasher::new();
                     let mut offset = 0_u64;
@@ -694,8 +726,18 @@ impl Source for S3Source {
                     sink.finish_item(item.id, offset, digest.as_ref()).await?;
                 }
                 Ahead::Stream { index } => {
-                    self.stream_object(&plan.items[index], objects[index], &mut buffer, sink)
-                        .await?;
+                    let item = &plan.items[index];
+                    if let Err(error) = self
+                        .stream_object(item, objects[index], &mut buffer, sink)
+                        .await
+                    {
+                        // Whatever was sent of it is dropped by the destination.
+                        let reason = changed_since_planned(self.params.hot_backup, error)?;
+                        sink.skip_item(item.id, &reason).await?;
+                    }
+                }
+                Ahead::Changed { index, reason } => {
+                    sink.skip_item(plan.items[index].id, &reason).await?;
                 }
             }
         }
@@ -788,13 +830,16 @@ impl Source for S3Source {
             .lock()
             .ok()
             .and_then(|mut cached| cached.take());
-        if let Ok(mut analyzed) = self.analyzed_segments.lock() {
-            analyzed.insert(index);
-        }
+        // Read before it counts as analyzed: a segment read here for the first
+        // time — a hot backup's, which has no fingerprint before it — makes
+        // its tag and ACL probes in the same pass as its headers.
         let state = match cached {
             Some((cached, state)) if cached == index => state,
             _ => self.read_segment(index, Phase::Analyze).await?,
         };
+        if let Ok(mut analyzed) = self.analyzed_segments.lock() {
+            analyzed.insert(index);
+        }
         validate_source_fidelity(&self.s3, &self.params, &state.objects, state.probes).await?;
         let range = self.segment_range(index)?;
         let prefix = self.params.prefix.as_deref().unwrap_or("");
@@ -850,7 +895,11 @@ pub(crate) fn build_plan(
     Ok(BackupPlan {
         format_version: PLAN_FORMAT_VERSION,
         module: "s3".into(),
-        mode: BackupMode::Copy1to1,
+        mode: if params.hot_backup {
+            BackupMode::HotSnapshot
+        } else {
+            BackupMode::Copy1to1
+        },
         created_at,
         source_summary: format!("S3 bucket {}", params.bucket),
         estimated_bytes,
@@ -949,6 +998,14 @@ async fn probe_object_fidelity(s3: &ReadOnlyS3, params: &S3Params, key: &str) ->
         s3.get_object_acl().bucket(&params.bucket).key(key).send(),
     )
     .await;
+    // A hot backup's object may be gone by now; its GET will say so, and the
+    // object is skipped then.
+    let gone = |status: Option<u16>| params.hot_backup && status == Some(404);
+    if tags.as_ref().err().is_some_and(|e| gone(http_status(e)))
+        || acl.as_ref().err().is_some_and(|e| gone(http_status(e)))
+    {
+        return Ok(());
+    }
     let tags =
         tags.map_err(|e| sdk_error(Phase::Analyze, format!("read S3 object tags {:?}", key), e))?;
     if !tags.tag_set().is_empty() {
@@ -1031,11 +1088,26 @@ async fn list_objects_in(
         })
         .buffered(REQUEST_CONCURRENCY);
     let mut described = Vec::with_capacity(total);
+    let (mut headed, mut gone) = (0_usize, 0_usize);
     while let Some(object) = heads.next().await {
-        described.push(object?);
-        if described.len().is_multiple_of(PROGRESS_EVERY) {
-            tracing::info!(described = described.len(), total, "S3 object headers read");
+        let (object, probe) = object?;
+        headed += 1;
+        // Listed, then removed before its `HeadObject`: only a hot backup
+        // gets here, and the object is simply not in its plan.
+        match object {
+            Some(object) => described.push((object, probe)),
+            None => gone += 1,
         }
+        if headed.is_multiple_of(PROGRESS_EVERY) {
+            tracing::info!(described = headed, total, "S3 object headers read");
+        }
+    }
+    if gone > 0 {
+        tracing::info!(
+            gone,
+            "hot backup: S3 objects listed but removed before their headers were read; not in \
+             the plan"
+        );
     }
     described.sort_by(|a, b| a.0.key.cmp(&b.0.key));
     let (objects, probes): (Vec<_>, Vec<_>) = described.into_iter().unzip();
@@ -1111,21 +1183,26 @@ fn source_pages(s3: &ReadOnlyS3, bucket: &str, phase: Phase) -> crate::listing::
     })
 }
 
-/// One object's restorable description, from a single `HeadObject`.
+/// One object's restorable description, from a single `HeadObject`; `None`
+/// for an object a hot backup listed and then found removed.
 async fn describe_object(
     s3: &ReadOnlyS3,
     params: &S3Params,
     key: String,
     phase: Phase,
-) -> Result<S3Object> {
-    let head = s3
+) -> Result<Option<S3Object>> {
+    let head = match s3
         .head_object()
         .bucket(&params.bucket)
         .key(&key)
         .send()
         .await
-        .map_err(|e| sdk_error(phase, format!("head S3 object {key:?}"), e))?;
-    Ok(S3Object {
+    {
+        Ok(head) => head,
+        Err(error) if params.hot_backup && http_status(&error) == Some(404) => return Ok(None),
+        Err(error) => return Err(sdk_error(phase, format!("head S3 object {key:?}"), error)),
+    };
+    Ok(Some(S3Object {
         key,
         size: head.content_length().unwrap_or(0).max(0) as u64,
         etag: head.e_tag().map(str::to_owned),
@@ -1144,5 +1221,24 @@ async fn describe_object(
         content_language: head.content_language().map(str::to_owned),
         expires: head.expires_string().map(str::to_owned),
         website_redirect_location: head.website_redirect_location().map(str::to_owned),
-    })
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A hot backup skips an object replaced or removed since it was planned,
+    /// and nothing else; a cold run fails on it as always.
+    #[test]
+    fn only_a_hot_backup_skips_and_only_a_changed_object() {
+        let reason = changed_since_planned(true, changed_size("k")).expect("hot: a skip");
+        assert!(reason.contains("\"k\" changed size"), "{reason}");
+        assert!(matches!(
+            changed_since_planned(false, changed_size("k")),
+            Err(BackupError::SourceMutated(_))
+        ));
+        let transfer = BackupError::phase(Phase::Transfer, "connection reset");
+        assert!(changed_since_planned(true, transfer).is_err());
+    }
 }

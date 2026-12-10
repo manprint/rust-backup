@@ -84,7 +84,7 @@ targets:
       sslmode: require
       # solo destinazione: source (default) | default
       extension_version: source
-      # solo postgres, su entrambi i lati: backup a caldo di una sorgente in linea
+      # tutti i moduli, su entrambi i lati: backup a caldo di una sorgente in linea
       hot_backup: false
       # solo filesystem, solo sorgente: accetta l'aggiornamento dell'atime
       allow_atime_updates: false

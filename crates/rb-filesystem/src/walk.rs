@@ -104,8 +104,12 @@ pub(crate) fn at_root(root: &Path, path: &str, phase: Phase) -> Result<PathBuf> 
     Ok(root.join(relative_path(path, phase)?))
 }
 
-pub(crate) fn collect(root: &Path, atime: Atime) -> Result<FilesystemPlan> {
-    collect_range(root, atime, None, None)
+/// `live`: the tree is a hot backup's, in use while it is walked. An entry
+/// removed or replaced between its directory's listing and its own `lstat`
+/// is left out, as if the walk had come a moment later, instead of failing
+/// the walk.
+pub(crate) fn collect(root: &Path, atime: Atime, live: bool) -> Result<FilesystemPlan> {
+    collect_range(root, atime, None, None, live)
 }
 
 /// Hard-linked files seen so far, by `(device, inode)`: the path the walk met
@@ -122,11 +126,13 @@ pub(crate) fn collect_range(
     atime: Atime,
     range: Option<&PathRange>,
     seed: Option<&Hardlinks>,
+    live: bool,
 ) -> Result<FilesystemPlan> {
     let mut entries = Vec::new();
     let mut links = Links {
         seed,
         seen: Hardlinks::new(),
+        live,
     };
     walk(root, atime, range, &mut links, &mut |entry, _| {
         entries.push(entry);
@@ -174,6 +180,8 @@ pub(crate) fn walk(
 pub(crate) struct Links<'a> {
     pub(crate) seed: Option<&'a Hardlinks>,
     pub(crate) seen: Hardlinks,
+    /// The walk of a tree in use (a hot backup): see [`collect`].
+    pub(crate) live: bool,
 }
 
 impl Links<'_> {
@@ -222,9 +230,17 @@ fn visit(
     // The root may be a symlink the operator named; every directory below it
     // is opened with `O_NOFOLLOW`, so one swapped for a link since its parent
     // was listed fails instead of listing what the link points at.
-    let names = list_names(&dir, !rel.as_os_str().is_empty(), atime, |path, flags| {
+    let names = match list_names(&dir, !rel.as_os_str().is_empty(), atime, |path, flags| {
         open(path, flags, Mode::empty())
-    })?;
+    }) {
+        Ok(names) => names,
+        // Removed or replaced since its parent was listed: its subtree is
+        // gone with it.
+        Err(_) if hardlinks.live && !rel.as_os_str().is_empty() && !is_dir_now(&dir) => {
+            return Ok(())
+        }
+        Err(error) => return Err(error),
+    };
 
     for name in names {
         let path = dir.join(&name);
@@ -242,7 +258,13 @@ fn visit(
         if !in_range && !below {
             continue;
         }
-        let meta = fs::symlink_metadata(&path).map_err(|e| io_error(Phase::Analyze, &path, e))?;
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if hardlinks.live && error.kind() == std::io::ErrorKind::NotFound => {
+                continue
+            }
+            Err(error) => return Err(io_error(Phase::Analyze, &path, error)),
+        };
         let file_type = meta.file_type();
         let mut entry = entry_from_meta(&child_rel, &meta);
         if file_type.is_dir() {
@@ -264,7 +286,20 @@ fn visit(
             // `O_NOATIME`: recording a link target moves it (subject to the
             // mount's `relatime`/`noatime`). A documented limit
             // (docs/modules/FILESYSTEM.md), not an oversight.
-            let link = fs::read_link(&path).map_err(|e| io_error(Phase::Analyze, &path, e))?;
+            let link = match fs::read_link(&path) {
+                Ok(link) => link,
+                // Removed, or replaced by something that is not a link.
+                Err(error)
+                    if hardlinks.live
+                        && matches!(
+                            error.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidInput
+                        ) =>
+                {
+                    continue
+                }
+                Err(error) => return Err(io_error(Phase::Analyze, &path, error)),
+            };
             entry.target = Some(
                 require_utf8(&link, &path, "symlink target")?
                     .to_string_lossy()
@@ -396,6 +431,11 @@ pub(crate) fn list_names(
     }
     names.sort();
     Ok(names)
+}
+
+/// Whether `path` is a directory, not following a symlink, at this moment.
+fn is_dir_now(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
 }
 
 /// Return `path` unchanged when it is valid UTF-8, otherwise a phase-tagged

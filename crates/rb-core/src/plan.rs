@@ -82,10 +82,13 @@ pub enum BackupMode {
     /// Full 1:1 copy — destination becomes byte/logical-equivalent to source.
     Copy1to1,
     /// Full copy of a source that stays online (`--hot-backup`). The source
-    /// reads one consistent snapshot, the destination is verified against that
-    /// snapshot, and the source is NOT audited for immutability: its live state
-    /// moves on while it is read. A destination restores such a plan only when
-    /// its own operator accepted it too
+    /// is NOT audited for immutability: its live state moves on while it is
+    /// read. What the copy is consistent with is the module's: PostgreSQL reads
+    /// one snapshot per database; MongoDB, S3 and the filesystem copy every
+    /// item as it is when it is read, and an item found changed or removed by
+    /// then is skipped ([`crate::channel::ChunkSink::skip_item`]) rather than
+    /// failing the run. The destination is verified against what the source
+    /// sent. It restores such a plan only when its own operator accepted it too
     /// ([`crate::module::Destination::accepts_hot_backup`]). A build that
     /// predates this variant cannot decode the plan and refuses it.
     HotSnapshot,

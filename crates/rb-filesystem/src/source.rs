@@ -46,18 +46,18 @@ pub(crate) async fn analyze_walked(
     let params = params.clone();
     crate::blocking(Phase::Analyze, move || {
         let root = checked_root(&params, Phase::Analyze)?;
-        build_plan(&root, walked)
+        build_plan(&root, walked, params.hot_backup)
     })
     .await
 }
 
 fn analyze_tree(params: &FilesystemParams) -> Result<BackupPlan> {
     let root = checked_root(params, Phase::Analyze)?;
-    let payload = crate::walk::collect(&root, Atime::of_source(params))?;
-    build_plan(&root, payload)
+    let payload = crate::walk::collect(&root, Atime::of_source(params), params.hot_backup)?;
+    build_plan(&root, payload, params.hot_backup)
 }
 
-fn build_plan(root: &Path, payload: FilesystemPlan) -> Result<BackupPlan> {
+fn build_plan(root: &Path, payload: FilesystemPlan, hot: bool) -> Result<BackupPlan> {
     let mut next_id = 1_u32;
     let items = payload
         .entries
@@ -79,7 +79,11 @@ fn build_plan(root: &Path, payload: FilesystemPlan) -> Result<BackupPlan> {
     Ok(BackupPlan {
         format_version: PLAN_FORMAT_VERSION,
         module: "filesystem".into(),
-        mode: BackupMode::Copy1to1,
+        mode: if hot {
+            BackupMode::HotSnapshot
+        } else {
+            BackupMode::Copy1to1
+        },
         created_at: now_rfc3339(),
         source_summary: format!(
             "filesystem tree {} ({} entries)",
@@ -123,6 +127,9 @@ enum Read {
         total: u64,
         blake3: String,
     },
+    /// A hot backup's file that could not be read as planned: removed,
+    /// replaced by something else, or resized since the walk.
+    Skip { item_id: u32, reason: String },
 }
 
 /// Stream every planned file, in plan order, in full `CHUNK_SIZE` chunks.
@@ -133,10 +140,16 @@ enum Read {
 /// included — whenever the source filesystem is slow. A sink that blocks on a
 /// full window fills the channel and stops the reader: backpressure still
 /// reaches the disk (I-BANDWIDTH).
+///
+/// `live` (a hot backup's source): a file found removed, replaced or resized
+/// since the walk is skipped — [`ChunkSink::skip_item`], after whatever was
+/// already sent of it — instead of failing the run. A file whose content
+/// changes in place without changing its size is copied as it reads.
 pub(crate) async fn stream_out(
     params: &FilesystemParams,
     plan: &BackupPlan,
     sink: &mut dyn ChunkSink,
+    live: bool,
 ) -> Result<()> {
     let root = checked_root(params, Phase::Transfer)?;
     let payload = payload(plan, Phase::Transfer)?;
@@ -166,7 +179,7 @@ pub(crate) async fn stream_out(
     let (tx, mut rx) = tokio::sync::mpsc::channel(READ_AHEAD);
     let (spare_tx, spare_rx) = std::sync::mpsc::channel();
     let reader = tokio::task::spawn_blocking(move || {
-        read_files(&root, allow_atime_updates, &files, &tx, &spare_rx)
+        read_files(&root, allow_atime_updates, live, &files, &tx, &spare_rx)
     });
     let sent = send_files(&mut rx, sink, &spare_tx).await;
     // A reader still ahead of a failed sink is blocked on the full channel;
@@ -206,6 +219,7 @@ async fn send_files(
                 total,
                 blake3,
             } => sink.finish_item(item_id, total, &blake3).await?,
+            Read::Skip { item_id, reason } => sink.skip_item(item_id, &reason).await?,
         }
     }
     // The reader closed the channel: finished, or failed and reports why.
@@ -217,14 +231,42 @@ async fn send_files(
 fn read_files(
     root: &Path,
     allow_atime_updates: bool,
+    live: bool,
     files: &[Planned],
     tx: &tokio::sync::mpsc::Sender<Read>,
     spare: &std::sync::mpsc::Receiver<Vec<u8>>,
 ) -> Result<()> {
     let mut tree = Tree::open(root, allow_atime_updates, Phase::Transfer)?;
     let mut unused = None;
-    for file in files {
-        let mut reader = tree.open_file(&file.path)?;
+    // A hot backup's file that is no longer what its plan entry says.
+    let skip = |file: &Planned, why: String| Read::Skip {
+        item_id: file.item_id,
+        reason: format!("file {:?} {why}", file.path),
+    };
+    'files: for file in files {
+        let mut reader = match tree.open_planned(&file.path) {
+            Ok(reader) => reader,
+            Err(Unreadable::Changed(error)) if live => {
+                if tx
+                    .blocking_send(skip(file, format!("changed: {error}")))
+                    .is_err()
+                {
+                    return Ok(());
+                }
+                continue;
+            }
+            Err(unreadable) => return Err(unreadable.into_error()),
+        };
+        if live {
+            let size = reader.size()?;
+            if size != file.size {
+                let why = format!("is {size} bytes, not the {} it had when walked", file.size);
+                if tx.blocking_send(skip(file, why)).is_err() {
+                    return Ok(());
+                }
+                continue;
+            }
+        }
         let mut digest = blake3::Hasher::new();
         let mut offset = 0_u64;
         loop {
@@ -242,6 +284,14 @@ fn read_files(
             // Refuse a growing file at the first byte past its planned size,
             // not after streaming however much it grew.
             if offset + len as u64 > file.size {
+                if live {
+                    unused = Some(buf);
+                    let why = "grew while it was read".to_string();
+                    if tx.blocking_send(skip(file, why)).is_err() {
+                        return Ok(());
+                    }
+                    continue 'files;
+                }
                 return Err(BackupError::phase(
                     Phase::Transfer,
                     format!("source file grew while streaming: {}", file.path),
@@ -264,6 +314,13 @@ fn read_files(
             }
         }
         if offset != file.size {
+            if live {
+                let why = "shrank while it was read".to_string();
+                if tx.blocking_send(skip(file, why)).is_err() {
+                    return Ok(());
+                }
+                continue;
+            }
             return Err(BackupError::phase(
                 Phase::Transfer,
                 format!("source file changed size while streaming: {}", file.path),
@@ -333,10 +390,23 @@ impl Tree {
 
     /// Open the planned regular file `path` (a plan path, relative to the root).
     pub(crate) fn open_file(&mut self, path: &str) -> Result<NoAtimeReader> {
-        let rel = relative_path(path, self.phase)?;
+        self.open_planned(path).map_err(Unreadable::into_error)
+    }
+
+    /// [`Tree::open_file`], telling a file that is no longer what the walk
+    /// recorded — removed, or it or a directory on its path replaced by
+    /// something else — from any other failure.
+    pub(crate) fn open_planned(
+        &mut self,
+        path: &str,
+    ) -> std::result::Result<NoAtimeReader, Unreadable> {
+        let rel = relative_path(path, self.phase).map_err(Unreadable::Failed)?;
         let full = self.root.join(&rel);
         let name = rel.file_name().ok_or_else(|| {
-            BackupError::phase(self.phase, format!("unsafe filesystem plan path: {path:?}"))
+            Unreadable::Failed(BackupError::phase(
+                self.phase,
+                format!("unsafe filesystem plan path: {path:?}"),
+            ))
         })?;
         let parent_rel = rel.parent().unwrap_or_else(|| Path::new(""));
         if self.parent.as_ref().map(|(cached, _)| cached.as_path()) != Some(parent_rel) {
@@ -365,12 +435,47 @@ impl Tree {
     }
 }
 
+/// Why a planned file could not be opened.
+#[derive(Debug)]
+pub(crate) enum Unreadable {
+    /// It is no longer what the walk recorded: removed, or replaced — it or a
+    /// directory on its path — by something that is not a regular file or a
+    /// directory. A hot backup skips it.
+    Changed(BackupError),
+    /// Anything else: a refusal, an I/O error.
+    Failed(BackupError),
+}
+
+impl std::fmt::Display for Unreadable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Unreadable::Changed(error) | Unreadable::Failed(error) => error.fmt(f),
+        }
+    }
+}
+
+impl Unreadable {
+    pub(crate) fn into_error(self) -> BackupError {
+        match self {
+            Unreadable::Changed(error) | Unreadable::Failed(error) => error,
+        }
+    }
+}
+
 /// `ELOOP` (a symlink under `O_NOFOLLOW`) and `ENOTDIR` (a non-directory on the
-/// path) both mean the entry is no longer what the walk recorded.
-fn open_error(phase: Phase, path: &Path, error: Errno) -> BackupError {
+/// path) both mean the entry is no longer what the walk recorded, and
+/// `ENOENT` that it is gone.
+fn open_error(phase: Phase, path: &Path, error: Errno) -> Unreadable {
     match error {
-        Errno::ELOOP | Errno::ENOTDIR => changed_type(phase, path),
-        error => BackupError::phase(phase, format!("{}: {error}", path.display())),
+        Errno::ELOOP | Errno::ENOTDIR => Unreadable::Changed(changed_type(phase, path)),
+        Errno::ENOENT => Unreadable::Changed(BackupError::phase(
+            phase,
+            format!("{}: removed since the tree was walked", path.display()),
+        )),
+        error => Unreadable::Failed(BackupError::phase(
+            phase,
+            format!("{}: {error}", path.display()),
+        )),
     }
 }
 
@@ -413,7 +518,7 @@ impl NoAtimeReader {
         path: &Path,
         allow_atime_updates: bool,
         phase: Phase,
-    ) -> Result<Self> {
+    ) -> std::result::Result<Self, Unreadable> {
         Self::open_at_with(
             dir,
             name,
@@ -438,7 +543,13 @@ impl NoAtimeReader {
         allow_atime_updates: bool,
         phase: Phase,
         mut opener: impl FnMut(BorrowedFd<'_>, &OsStr, OFlag) -> nix::Result<OwnedFd>,
-    ) -> Result<Self> {
+    ) -> std::result::Result<Self, Unreadable> {
+        let failed = |error: Errno| {
+            Unreadable::Failed(BackupError::phase(
+                phase,
+                format!("{}: {error}", path.display()),
+            ))
+        };
         let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
         let fd = match opener(dir, name, flags | OFlag::O_NOATIME) {
             Ok(fd) => fd,
@@ -448,7 +559,7 @@ impl NoAtimeReader {
             // first reader is the fingerprint-before pass, so the refusal lands
             // before a single byte has been transferred.
             Err(Errno::EPERM) if !allow_atime_updates => {
-                return Err(BackupError::phase(
+                return Err(Unreadable::Failed(BackupError::phase(
                     phase,
                     format!(
                         "cannot open {} without updating its access time (O_NOATIME needs file \
@@ -456,7 +567,7 @@ impl NoAtimeReader {
                          --allow-atime-updates to accept atime changes on the source",
                         path.display()
                     ),
-                ));
+                )));
             }
             Err(Errno::EPERM) => {
                 atime_fallback_accepted();
@@ -464,19 +575,14 @@ impl NoAtimeReader {
             }
             Err(error) => return Err(open_error(phase, path, error)),
         };
-        let stat = fstat(&fd)
-            .map_err(|e| BackupError::phase(phase, format!("{}: {e}", path.display())))?;
+        let stat = fstat(&fd).map_err(failed)?;
         if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT != SFlag::S_IFREG {
-            return Err(changed_type(phase, path));
+            return Err(Unreadable::Changed(changed_type(phase, path)));
         }
         // Reads block again from here on: some FUSE filesystems honour
         // `O_NONBLOCK` on a regular file and answer `EAGAIN`.
-        let status = OFlag::from_bits_truncate(
-            fcntl(&fd, FcntlArg::F_GETFL)
-                .map_err(|e| BackupError::phase(phase, format!("{}: {e}", path.display())))?,
-        );
-        fcntl(&fd, FcntlArg::F_SETFL(status - OFlag::O_NONBLOCK))
-            .map_err(|e| BackupError::phase(phase, format!("{}: {e}", path.display())))?;
+        let status = OFlag::from_bits_truncate(fcntl(&fd, FcntlArg::F_GETFL).map_err(failed)?);
+        fcntl(&fd, FcntlArg::F_SETFL(status - OFlag::O_NONBLOCK)).map_err(failed)?;
         Ok(Self {
             fd,
             path: path.to_path_buf(),
@@ -510,6 +616,13 @@ impl NoAtimeReader {
 }
 
 impl NoAtimeReader {
+    /// The file's size now, from its open descriptor.
+    pub(crate) fn size(&self) -> Result<u64> {
+        let stat = fstat(&self.fd)
+            .map_err(|e| BackupError::phase(self.phase, format!("{}: {e}", self.path.display())))?;
+        Ok(u64::try_from(stat.st_size).unwrap_or_default())
+    }
+
     /// Fill `buf` from byte `offset` of the file, without moving any shared
     /// position: fewer bytes than `buf.len()` only at end of file. Lets the
     /// audit hash segments of one large file on several threads.

@@ -165,6 +165,17 @@ a pipeline that panicked. A source that changed during the run ends the transfer
 with `SOURCE-IMMUTABILITY VIOLATION` and exit `6`, and a destination that had
 already written the payload drops it instead of certifying it.
 
+A source that cannot be stopped — an application that keeps writing — is
+copied with `--hot-backup` on **both** peers (every module). The audit, which a
+live source fails by construction, is then skipped and reported as such; the
+handles stay read-only. PostgreSQL reads each database through one snapshot,
+MongoDB each collection through one cursor, and S3 and the filesystem copy each
+object or file as it is when read: one replaced or removed since it was planned
+is skipped — named, counted by both peers, not in the copy — instead of
+failing the run. Every item that is copied is verified as strictly as in a cold
+run ([`docs/IMMUTABILITY.md`](docs/IMMUTABILITY.md#hot-backup-the-one-opt-out)).
+A 1:1 copy still needs the application stopped and a cold run.
+
 Give the source a least-privilege account anyway, so the *server* refuses a
 write even if this program were wrong:
 

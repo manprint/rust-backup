@@ -2,7 +2,7 @@
 //! plan is cut into segments that are planned, streamed, verified and audited
 //! one after the other, and the run is audited as a whole at the end.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -78,6 +78,11 @@ struct SegSource {
     failing_segment: Option<u32>,
     /// Segment fingerprints take this long (keepalive test).
     slow: Duration,
+    /// A hot backup: plans are `HotSnapshot`, nothing may be fingerprinted.
+    hot: bool,
+    /// Items the source gives up (changed while read); an odd id after one
+    /// chunk of it has been sent.
+    skip: BTreeSet<u32>,
 }
 
 impl SegSource {
@@ -91,6 +96,8 @@ impl SegSource {
             run_reads: AtomicUsize::new(0),
             failing_segment: None,
             slow: Duration::ZERO,
+            hot: false,
+            skip: BTreeSet::new(),
         }
     }
 
@@ -113,7 +120,11 @@ impl SegSource {
         BackupPlan {
             format_version: rb_core::plan::PLAN_FORMAT_VERSION,
             module: "mock".into(),
-            mode: BackupMode::Copy1to1,
+            mode: if self.hot {
+                BackupMode::HotSnapshot
+            } else {
+                BackupMode::Copy1to1
+            },
             created_at: "2026-12-10T00:00:00Z".into(),
             source_summary: format!("{} items", self.items),
             estimated_bytes: items.iter().map(|item| item.estimated_bytes).sum(),
@@ -127,6 +138,10 @@ impl SegSource {
 
 #[async_trait]
 impl Source for SegSource {
+    fn hot_backup(&self) -> bool {
+        self.hot
+    }
+
     async fn analyze(&self) -> Result<BackupPlan> {
         Ok(self.plan(1..=self.items))
     }
@@ -134,6 +149,14 @@ impl Source for SegSource {
     async fn stream_out(&self, plan: &BackupPlan, sink: &mut dyn ChunkSink) -> Result<()> {
         for item in &plan.items {
             let data = item_bytes(item.id);
+            if self.skip.contains(&item.id) {
+                if item.id % 2 == 1 {
+                    sink.send_chunk(item.id, 0, &data[..4]).await?;
+                }
+                sink.skip_item(item.id, &format!("item-{} changed while read", item.id))
+                    .await?;
+                continue;
+            }
             sink.send_chunk(item.id, 0, &data).await?;
             sink.finish_item(
                 item.id,
@@ -146,6 +169,7 @@ impl Source for SegSource {
     }
 
     async fn fingerprint(&self) -> Result<String> {
+        assert!(!self.hot, "a hot backup is never fingerprinted");
         Ok("whole".into())
     }
 
@@ -197,6 +221,7 @@ struct SegDest {
     plans: Mutex<Vec<BackupPlan>>,
     received: Mutex<BTreeMap<u32, Vec<u8>>>,
     refuses_segments: bool,
+    accepts_hot: bool,
 }
 
 #[async_trait]
@@ -206,6 +231,9 @@ impl Destination for SegDest {
     }
     fn accepts_segments(&self) -> bool {
         !self.refuses_segments
+    }
+    fn accepts_hot_backup(&self) -> bool {
+        self.accepts_hot
     }
     async fn validate(&self, plan: &BackupPlan) -> Result<Preflight> {
         self.plans.lock().unwrap().push(plan.clone());
@@ -222,6 +250,9 @@ impl Destination for SegDest {
                     .or_default()
                     .extend_from_slice(&data),
                 ChunkEvent::ItemEnd { .. } => {}
+                ChunkEvent::ItemSkipped { item_id, .. } => {
+                    self.received.lock().unwrap().remove(&item_id);
+                }
                 ChunkEvent::End => return Ok(()),
             }
         }
@@ -233,6 +264,15 @@ impl Destination for SegDest {
     ) -> Result<VerificationReport> {
         let received = self.received.lock().unwrap();
         for item in &plan.items {
+            if evidence.skipped.contains_key(&item.id) {
+                if received.contains_key(&item.id) {
+                    return Err(BackupError::phase(
+                        Phase::Verify,
+                        format!("skipped item {} was restored", item.id),
+                    ));
+                }
+                continue;
+            }
             if received.get(&item.id) != Some(&item_bytes(item.id)) {
                 return Err(BackupError::phase(
                     Phase::Verify,
@@ -406,4 +446,123 @@ async fn a_slow_segment_audit_keeps_the_destination_waiting() {
     std::env::remove_var("RUST_BACKUP_PLAN_TIMEOUT");
     source.expect("the source finishes despite the slow audit");
     restored.expect("the destination waited");
+}
+
+fn hot_source(items: u32, per_segment: u32, skip: &[u32]) -> SegSource {
+    let mut source = SegSource::new(items, per_segment);
+    source.hot = true;
+    source.skip = skip.iter().copied().collect();
+    // Anything a fingerprint would read differs every time: a hot backup
+    // must never measure it.
+    source.drifting_run = true;
+    source.drifting_segment = Some(1);
+    source
+}
+
+fn hot_dest() -> Arc<SegDest> {
+    Arc::new(SegDest {
+        accepts_hot: true,
+        ..SegDest::default()
+    })
+}
+
+/// A hot backup is cut into segments like any large source, but never
+/// fingerprinted — not per segment, not as a run, not on a failure path — and
+/// an item the online source changed while it was read is skipped: before or
+/// after part of it was sent, it is not in the copy, the run succeeds, and
+/// both peers count it.
+#[tokio::test]
+async fn a_hot_segmented_run_skips_what_changed_and_is_never_audited() {
+    for carriers in [1, 4] {
+        let source = hot_source(7, 3, &[2, 5]);
+        let reads = Arc::new(source);
+        let dest = hot_dest();
+        let channel = PairingChannel::new(carriers);
+        let (source_channel, source_view) = (Arc::clone(&channel), Arc::clone(&reads));
+        let source_task = tokio::spawn(async move {
+            session::run_source(&*source_view, &*source_channel, &Progress::default()).await
+        });
+        let dest_view = Arc::clone(&dest);
+        let restored =
+            session::run_destination(&*dest_view, &*channel, &Progress::default(), &mut |_| true)
+                .await;
+        let outcome = source_task
+            .await
+            .unwrap()
+            .expect("a hot run with skipped items succeeds");
+        let plan = restored.expect("the destination restores it");
+        assert_eq!(plan.mode, BackupMode::HotSnapshot);
+
+        assert!(
+            reads.reads.lock().unwrap().is_empty(),
+            "no segment fingerprint"
+        );
+        assert_eq!(
+            reads.run_reads.load(Ordering::SeqCst),
+            0,
+            "no run fingerprint"
+        );
+        assert_eq!(dest.plans.lock().unwrap().len(), 3);
+        let received = dest.received.lock().unwrap();
+        assert_eq!(
+            received.keys().copied().collect::<Vec<_>>(),
+            vec![1, 3, 4, 6, 7],
+            "carriers={carriers}"
+        );
+        assert_eq!(outcome.verification.items_skipped, 2);
+        assert_eq!(outcome.verification.items_verified, 5);
+        let bytes: u64 = [1, 3, 4, 6, 7]
+            .iter()
+            .map(|id| item_bytes(*id).len() as u64)
+            .sum();
+        assert_eq!(outcome.verification.bytes_verified, bytes);
+        assert!(outcome
+            .verification
+            .extra_lines()
+            .iter()
+            .any(|line| line.starts_with("items skipped: 2")));
+    }
+}
+
+/// A hot backup small enough for one plan skips the same way.
+#[tokio::test]
+async fn a_hot_single_plan_skips_what_changed() {
+    let dest = hot_dest();
+    let (source, restored) = run(hot_source(3, 5, &[3]), Arc::clone(&dest), 1).await;
+    let outcome = source.expect("the run succeeds");
+    let plan = restored.expect("the destination restores it");
+    assert!(plan.segment.is_none());
+    assert_eq!(outcome.verification.items_skipped, 1);
+    assert_eq!(outcome.verification.items_verified, 2);
+    assert!(!dest.received.lock().unwrap().contains_key(&3));
+}
+
+/// Only a hot backup may give an item up: anywhere else the module's reason
+/// fails the run, and the destination certifies nothing.
+#[tokio::test]
+async fn a_cold_run_cannot_skip_an_item() {
+    let mut source = SegSource::new(3, 5);
+    source.skip = BTreeSet::from([2]);
+    let dest = Arc::new(SegDest::default());
+    let (source, restored) = run(source, Arc::clone(&dest), 1).await;
+    let error = source.expect_err("the cold run fails");
+    assert!(
+        error.to_string().contains("item-2 changed while read"),
+        "{error}"
+    );
+    restored.expect_err("the destination certifies nothing");
+}
+
+/// A hot plan still needs the destination operator's own consent.
+#[tokio::test]
+async fn a_hot_segmented_run_needs_the_destinations_consent() {
+    let dest = Arc::new(SegDest::default());
+    let (source, restored) = run(hot_source(7, 3, &[]), Arc::clone(&dest), 1).await;
+    let error = source.expect_err("the source is refused");
+    assert!(error.to_string().contains("--hot-backup"), "{error}");
+    assert!(
+        matches!(restored, Err(BackupError::Preflight(_))),
+        "{restored:?}"
+    );
+    assert!(dest.received.lock().unwrap().is_empty());
 }

@@ -80,6 +80,13 @@ pub struct FilesystemParams {
     /// segments by several threads at once.
     #[serde(default)]
     pub audit_jobs: Option<u32>,
+    /// Both sides: a hot backup of a tree that stays in use
+    /// (`--hot-backup`). The source is not audited for immutability; every
+    /// file is copied as it reads when it is read, and one removed, replaced
+    /// or resized since the walk is skipped instead of failing the run. The
+    /// destination accepts such a plan only with it.
+    #[serde(default)]
+    pub hot_backup: bool,
 }
 
 fn default_preserve_ownership() -> bool {
@@ -212,6 +219,12 @@ impl BackupModule for Module {
         "Filesystem (POSIX; ownership+perms preserved on Linux)"
     }
 
+    fn supports_hot_backup(&self) -> bool {
+        // Not a snapshot, but every file read whole, and the ones that changed
+        // shape meanwhile skipped.
+        true
+    }
+
     async fn open_source(&self, params: &TargetParams) -> Result<Box<dyn Source>> {
         let params: FilesystemParams = params.deserialize()?;
         source::validate_source_params(&params)?;
@@ -316,6 +329,10 @@ impl FilesystemSource {
 
 #[async_trait]
 impl Source for FilesystemSource {
+    fn hot_backup(&self) -> bool {
+        self.params.hot_backup
+    }
+
     async fn analyze(&self) -> Result<BackupPlan> {
         let baseline = self
             .baseline
@@ -329,7 +346,7 @@ impl Source for FilesystemSource {
     }
 
     async fn stream_out(&self, plan: &BackupPlan, sink: &mut dyn ChunkSink) -> Result<()> {
-        source::stream_out(&self.params, plan, sink).await
+        source::stream_out(&self.params, plan, sink, self.params.hot_backup).await
     }
 
     async fn fingerprint(&self) -> Result<String> {
@@ -373,6 +390,17 @@ impl Source for FilesystemSource {
             .and_then(|mut cached| cached.take());
         let walked = match cached {
             Some((cached, walked)) if cached == index => walked,
+            // A hot backup's segment is walked by its analysis alone, and
+            // its contents are read once, by the transfer.
+            _ if self.params.hot_backup => {
+                let layout = self.current_layout()?;
+                let range = layout.range(index)?;
+                let params = self.params.clone();
+                blocking(Phase::Analyze, move || {
+                    immutability::walk_live_segment(&params, &layout, &range)
+                })
+                .await?
+            }
             _ => self.walk_segment(index).await?.1,
         };
         source::analyze_walked(&self.params, walked).await
@@ -387,6 +415,10 @@ struct FilesystemDestination {
 impl Destination for FilesystemDestination {
     fn max_carriers(&self) -> usize {
         32
+    }
+
+    fn accepts_hot_backup(&self) -> bool {
+        self.params.hot_backup
     }
 
     fn accepts_segments(&self) -> bool {
@@ -413,13 +445,18 @@ impl Destination for FilesystemDestination {
         plan: &BackupPlan,
         evidence: &RestoreEvidence,
     ) -> Result<VerificationReport> {
-        let (params, owned_plan) = (self.params.clone(), plan.clone());
-        blocking(Phase::Verify, move || {
-            dest::verify_metadata(&params, &owned_plan)
+        // A hot backup's skipped files, and what went with them, are not in
+        // the copy: the read-back holds it to the rest.
+        let (params, owned_plan, skipped) =
+            (self.params.clone(), plan.clone(), evidence.skipped.clone());
+        let restored = blocking(Phase::Verify, move || {
+            let restored = dest::restored_plan(&params, &owned_plan, &skipped)?;
+            dest::verify_metadata(&params, &restored)?;
+            Ok(restored)
         })
         .await?;
         let mut verifier = VerificationSink::new(evidence);
-        source::stream_out(&self.params, plan, &mut verifier)
+        source::stream_out(&self.params, &restored, &mut verifier, false)
             .await
             .map_err(|error| {
                 BackupError::phase_src(
@@ -490,16 +527,32 @@ mod tests {
     struct RecordingSink {
         chunks: Vec<(u32, u64, Vec<u8>)>,
         completed: Vec<(u32, u64, String)>,
+        skipped: Vec<(u32, String)>,
+        /// Every call, in order, for [`RecordingSink::events`].
+        order: Vec<Recorded>,
+    }
+
+    enum Recorded {
+        Chunk(usize),
+        End(usize),
+        Skip(usize),
     }
 
     #[async_trait]
     impl ChunkSink for RecordingSink {
         async fn send_chunk(&mut self, id: u32, offset: u64, data: &[u8]) -> Result<()> {
+            self.order.push(Recorded::Chunk(self.chunks.len()));
             self.chunks.push((id, offset, data.to_vec()));
             Ok(())
         }
         async fn finish_item(&mut self, id: u32, total: u64, digest: &str) -> Result<()> {
+            self.order.push(Recorded::End(self.completed.len()));
             self.completed.push((id, total, digest.into()));
+            Ok(())
+        }
+        async fn skip_item(&mut self, id: u32, reason: &str) -> Result<()> {
+            self.order.push(Recorded::Skip(self.skipped.len()));
+            self.skipped.push((id, reason.into()));
             Ok(())
         }
         async fn finish(&mut self) -> Result<()> {
@@ -518,7 +571,34 @@ mod tests {
                 total_bytes: self.completed.iter().map(|(_, total, _)| total).sum(),
                 payload_blake3: rb_core::channel::completion_digest(&item_blake3),
                 item_blake3,
+                skipped: self.skipped.iter().cloned().collect(),
             }
+        }
+
+        /// What the destination reads for what was recorded, in order.
+        fn events(&self) -> VecDeque<ChunkEvent> {
+            let mut events: VecDeque<ChunkEvent> = self
+                .order
+                .iter()
+                .map(|recorded| match *recorded {
+                    Recorded::Chunk(i) => ChunkEvent::Chunk {
+                        item_id: self.chunks[i].0,
+                        offset: self.chunks[i].1,
+                        data: self.chunks[i].2.clone(),
+                    },
+                    Recorded::End(i) => ChunkEvent::ItemEnd {
+                        item_id: self.completed[i].0,
+                        total: self.completed[i].1,
+                        blake3: self.completed[i].2.clone(),
+                    },
+                    Recorded::Skip(i) => ChunkEvent::ItemSkipped {
+                        item_id: self.skipped[i].0,
+                        reason: self.skipped[i].1.clone(),
+                    },
+                })
+                .collect();
+            events.push_back(ChunkEvent::End);
+            events
         }
     }
 
@@ -553,6 +633,7 @@ mod tests {
             allow_atime_updates: false,
             overwrite: false,
             audit_jobs: None,
+            hot_backup: false,
         }
     }
 
@@ -792,7 +873,7 @@ mod tests {
         }
         let before: Vec<_> = watched.iter().map(|path| atime_of(path)).collect();
 
-        let plan = crate::walk::collect(&root, crate::walk::Atime::Preserve).unwrap();
+        let plan = crate::walk::collect(&root, crate::walk::Atime::Preserve, false).unwrap();
         assert_eq!(plan.entries.len(), 4, "a, a/b, a/b/file, c");
         let after: Vec<_> = watched.iter().map(|path| atime_of(path)).collect();
 
@@ -883,7 +964,7 @@ mod tests {
 
         let named = tempdir("swapped-dir-named").join("root-link");
         std::os::unix::fs::symlink(&outside, &named).unwrap();
-        let plan = crate::walk::collect(&named, crate::walk::Atime::Preserve)
+        let plan = crate::walk::collect(&named, crate::walk::Atime::Preserve, false)
             .expect("an operator-named symlinked root is walked");
         assert_eq!(plan.entries.len(), 1);
         fs::remove_dir_all(&root).ok();
@@ -1838,7 +1919,7 @@ mod tests {
             nix::sys::stat::UtimensatFlags::NoFollowSymlink,
         )
         .unwrap();
-        let plan = crate::walk::collect(&root, crate::walk::Atime::Preserve).unwrap();
+        let plan = crate::walk::collect(&root, crate::walk::Atime::Preserve, false).unwrap();
         let old = plan
             .entries
             .iter()
@@ -1884,7 +1965,7 @@ mod tests {
         let walk_root = root.clone();
         let walked = std::thread::Builder::new()
             .stack_size(32 * 1024 * 1024)
-            .spawn(move || crate::walk::collect(&walk_root, crate::walk::Atime::Preserve))
+            .spawn(move || crate::walk::collect(&walk_root, crate::walk::Atime::Preserve, false))
             .unwrap()
             .join()
             .unwrap();
@@ -2340,7 +2421,8 @@ mod tests {
                 .set_times(times)
                 .unwrap();
         }
-        let mut payload = crate::walk::collect(&source_root, crate::walk::Atime::Preserve).unwrap();
+        let mut payload =
+            crate::walk::collect(&source_root, crate::walk::Atime::Preserve, false).unwrap();
         for entry in &mut payload.entries {
             if entry.kind == "dir" {
                 entry.size += 4096;
@@ -2475,5 +2557,188 @@ mod tests {
             assert_eq!(digest(4), one, "restoring byte {offset}");
         }
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    // --- hot backup: a tree in use ------------------------------------------
+
+    fn hot_params(root: &Path) -> FilesystemParams {
+        FilesystemParams {
+            hot_backup: true,
+            ..params(root)
+        }
+    }
+
+    fn hot_source_of(root: &Path) -> FilesystemSource {
+        FilesystemSource {
+            params: hot_params(root),
+            ..source_of(root)
+        }
+    }
+
+    /// A hot backup copies every file as it is when it is read; one removed,
+    /// resized or replaced since the walk is skipped — named, not sent — and
+    /// the run goes on. A file rewritten in place at its size is copied as it
+    /// reads. The same changes fail a cold run, as they always did.
+    #[tokio::test]
+    async fn a_hot_backup_skips_the_files_that_changed_under_it() {
+        let root = tempdir("hot-changes");
+        for name in ["gone", "grown", "keep", "rewritten", "shrunk", "swapped"] {
+            fs::write(root.join(name), name.repeat(10)).unwrap();
+        }
+        let source = hot_source_of(&root);
+        let plan = source.analyze().await.unwrap();
+        assert_eq!(plan.mode, rb_core::plan::BackupMode::HotSnapshot);
+        fs::remove_file(root.join("gone")).unwrap();
+        fs::write(root.join("grown"), "grown".repeat(11)).unwrap();
+        fs::write(root.join("shrunk"), "shrunk".repeat(9)).unwrap();
+        fs::write(root.join("rewritten"), "REWRITTEN".repeat(10)).unwrap();
+        fs::remove_file(root.join("swapped")).unwrap();
+        std::os::unix::fs::symlink("keep", root.join("swapped")).unwrap();
+
+        let (sink, result) = stream(&source, &plan).await;
+        result.expect("a hot backup does not fail on a changed file");
+        let id = |name: &str| plan.items.iter().find(|item| item.name == name).unwrap().id;
+        let finished: Vec<u32> = sink.completed.iter().map(|(id, _, _)| *id).collect();
+        assert_eq!(finished, vec![id("keep"), id("rewritten")]);
+        let skipped: BTreeMap<u32, String> = sink.skipped.iter().cloned().collect();
+        assert_eq!(
+            skipped.keys().copied().collect::<Vec<_>>(),
+            vec![id("gone"), id("grown"), id("shrunk"), id("swapped")]
+        );
+        for (name, why) in [
+            ("gone", "removed"),
+            ("grown", "not the 50"),
+            ("shrunk", "not the 60"),
+            ("swapped", "no longer a regular file"),
+        ] {
+            let reason = &skipped[&id(name)];
+            assert!(reason.contains(name) && reason.contains(why), "{reason}");
+        }
+        assert!(streamed_bytes(&sink)
+            .windows(9)
+            .any(|window| window == b"REWRITTEN"));
+
+        let cold = source_of(&root);
+        let (_, cold_result) = stream(&cold, &plan).await;
+        cold_result.expect_err("a cold run still fails on the first changed file");
+        fs::remove_dir_all(root).ok();
+    }
+
+    /// The destination of a hot backup holds nothing for a skipped file — not
+    /// the part of it that arrived, not the hard links to it — and its
+    /// read-back holds the rest to the plan.
+    #[tokio::test]
+    async fn a_hot_restore_holds_nothing_for_a_skipped_file() {
+        let source_root = tempdir("hot-restore-source");
+        let destination_root = tempdir("hot-restore-destination");
+        fs::write(source_root.join("f"), vec![1_u8; 4096]).unwrap();
+        fs::hard_link(source_root.join("f"), source_root.join("h")).unwrap();
+        fs::write(source_root.join("g"), b"stays").unwrap();
+        let source = hot_source_of(&source_root);
+        let plan = source.analyze().await.unwrap();
+        let f = plan.items.iter().find(|item| item.name == "f").unwrap().id;
+
+        let mut sink = RecordingSink::default();
+        source.stream_out(&plan, &mut sink).await.unwrap();
+        // The source gave `f` up after its bytes had left: its end becomes a
+        // skip.
+        let end = sink
+            .order
+            .iter()
+            .position(|recorded| matches!(recorded, Recorded::End(i) if sink.completed[*i].0 == f))
+            .unwrap();
+        sink.order[end] = Recorded::Skip(0);
+        sink.skipped.push((f, "file \"f\" changed".into()));
+        let evidence = RecordingSink {
+            completed: sink
+                .completed
+                .iter()
+                .filter(|(id, _, _)| *id != f)
+                .cloned()
+                .collect(),
+            skipped: sink.skipped.clone(),
+            ..RecordingSink::default()
+        }
+        .evidence();
+
+        let destination = FilesystemDestination {
+            params: hot_params(&destination_root),
+        };
+        destination
+            .stream_in(&plan, &mut EventSource(sink.events()))
+            .await
+            .expect("the restore takes the skip");
+        assert!(!destination_root.join("f").exists());
+        assert!(!destination_root.join("h").exists());
+        assert_eq!(fs::read(destination_root.join("g")).unwrap(), b"stays");
+        destination
+            .verify(&plan, &evidence)
+            .await
+            .expect("the read-back holds the copy to what arrived");
+        // Without the skip on record, the missing file is a failure.
+        let mut unskipped = evidence.clone();
+        unskipped.skipped.clear();
+        destination
+            .verify(&plan, &unskipped)
+            .await
+            .expect_err("a file missing for no reason fails the read-back");
+        fs::remove_dir_all(source_root).ok();
+        fs::remove_dir_all(destination_root).ok();
+    }
+
+    /// A hot backup is cut into segments without a fingerprint, and a hard
+    /// link in a later segment to a file an earlier segment skipped is not
+    /// restored either: there is nothing in the destination to link to.
+    #[tokio::test]
+    async fn a_hot_segmented_restore_drops_links_to_a_file_skipped_earlier() {
+        let source_root = tempdir("hot-segmented-source");
+        let destination_root = tempdir("hot-segmented-destination");
+        segmented_fixture(&source_root);
+        let source = hot_source_of(&source_root);
+        let destination = FilesystemDestination {
+            params: hot_params(&destination_root),
+        };
+        let layout = source.layout_with(3, 3).await.unwrap().unwrap();
+        let mut skipped_total = 0;
+        for index in 0..layout.segments {
+            let mut plan = source.analyze_segment(index).await.unwrap();
+            assert_eq!(plan.mode, rb_core::plan::BackupMode::HotSnapshot);
+            if plan.items.iter().any(|item| item.name == "a/f1") {
+                // Rewritten at another size once planned: skipped.
+                fs::write(source_root.join("a/f1"), b"f1, longer than it was").unwrap();
+            }
+            plan.format_version = rb_core::plan::SEGMENTED_PLAN_FORMAT_VERSION;
+            plan.segment = Some(rb_core::plan::PlanSegment {
+                run_id: "run".into(),
+                index,
+                count: layout.segments,
+                run_items: layout.items,
+                run_bytes: layout.bytes,
+            });
+            let preflight = destination.validate(&plan).await.unwrap();
+            assert!(preflight.ok, "segment {index}: {preflight:?}");
+            let mut sink = RecordingSink::default();
+            source.stream_out(&plan, &mut sink).await.unwrap();
+            skipped_total += sink.skipped.len();
+            destination
+                .stream_in(&plan, &mut EventSource(sink.events()))
+                .await
+                .unwrap();
+            destination
+                .verify(&plan, &sink.evidence())
+                .await
+                .unwrap_or_else(|error| panic!("segment {index}: {error}"));
+        }
+        assert_eq!(skipped_total, 1);
+        assert!(!destination_root.join("a/f1").exists());
+        assert!(!destination_root.join("b/link").exists());
+        assert_eq!(
+            fs::read(destination_root.join("a/f2")).unwrap(),
+            b"f2".repeat(100)
+        );
+        writable_again(&source_root);
+        writable_again(&destination_root);
+        fs::remove_dir_all(source_root).ok();
+        fs::remove_dir_all(destination_root).ok();
     }
 }

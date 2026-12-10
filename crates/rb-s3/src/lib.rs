@@ -143,6 +143,13 @@ pub struct S3Params {
     /// Permit replacement of an existing destination object.
     #[serde(default)]
     pub overwrite: bool,
+    /// Both sides: a hot backup of a bucket that stays in use
+    /// (`--hot-backup`). The source is not audited for immutability; every
+    /// object is copied as it is when it is read, and one replaced or removed
+    /// by then is skipped instead of failing the run. The destination accepts
+    /// such a plan only with it.
+    #[serde(default)]
+    pub hot_backup: bool,
 }
 
 impl fmt::Debug for S3Params {
@@ -160,6 +167,7 @@ impl fmt::Debug for S3Params {
             .field("path_style", &self.path_style)
             .field("create_bucket", &self.create_bucket)
             .field("overwrite", &self.overwrite)
+            .field("hot_backup", &self.hot_backup)
             .finish()
     }
 }
@@ -280,6 +288,11 @@ impl BackupModule for Module {
     }
     fn version_support(&self) -> &'static str {
         "S3-compatible (AWS S3, MinIO)"
+    }
+    fn supports_hot_backup(&self) -> bool {
+        // Not a snapshot — S3 has none — but every object read whole under
+        // `If-Match`, and the ones that changed meanwhile skipped.
+        true
     }
     async fn open_source(&self, params: &TargetParams) -> Result<Box<dyn Source>> {
         let params: S3Params = params.deserialize()?;
@@ -779,6 +792,10 @@ impl Destination for S3Destination {
         overwrite_target(&self.params)
     }
 
+    fn accepts_hot_backup(&self) -> bool {
+        self.params.hot_backup
+    }
+
     fn accepts_segments(&self) -> bool {
         // Preflight, `--overwrite` and the read-back are all scoped to the
         // plan's key range (`S3Plan::range`), and the ranges of a run's
@@ -1077,7 +1094,12 @@ impl Destination for S3Destination {
                 upload_outcome(done)?;
             }
             if item.estimated_bytes > PIPELINE_OBJECT_BYTES {
-                restore_object(&client, &self.params.bucket, &key, object, item, source).await?;
+                match restore_object(&client, &self.params.bucket, &key, object, item, source)
+                    .await?
+                {
+                    Restored::Stored => {}
+                    Restored::Skipped => self.forget_skipped(&client, &key).await?,
+                }
                 continue;
             }
             ensure_declared_size_matches(&key, object, item)?;
@@ -1093,7 +1115,11 @@ impl Destination for S3Destination {
             // Stored only once the whole item has arrived and its digest
             // matched: one `PutObject` instead of the three round-trips of a
             // multipart upload, and a plain-MD5 ETag as the source has.
-            let body = receive_whole_object(item, source).await?;
+            let Some(body) = receive_whole_object(item, source).await? else {
+                drop(permit);
+                self.forget_skipped(&client, &key).await?;
+                continue;
+            };
             let (client, bucket, object) =
                 (client.clone(), self.params.bucket.clone(), object.clone());
             uploads.spawn(async move {
@@ -1137,6 +1163,32 @@ impl Destination for S3Destination {
     }
 }
 
+impl S3Destination {
+    /// A hot backup's source skipped the object at `key`: the copy holds
+    /// nothing for it. Without `--overwrite` nothing can be there (preflight
+    /// found the range free); with it, an older copy from an earlier run may
+    /// be, and is removed rather than left looking like this run's.
+    async fn forget_skipped(&self, client: &Client, key: &str) -> Result<()> {
+        if !self.params.overwrite {
+            return Ok(());
+        }
+        client
+            .delete_object()
+            .bucket(&self.params.bucket)
+            .key(key)
+            .send()
+            .await
+            .map(drop)
+            .map_err(|error| {
+                sdk_error(
+                    Phase::Apply,
+                    format!("remove the destination copy of skipped S3 object {key:?}"),
+                    error,
+                )
+            })
+    }
+}
+
 async fn verify_restored_objects(
     params: &S3Params,
     plan: &BackupPlan,
@@ -1144,10 +1196,19 @@ async fn verify_restored_objects(
 ) -> Result<VerificationReport> {
     let payload = decode_plan(plan, Phase::Verify)?;
     let client = client(params).await;
+    // A hot backup's skipped objects are not in the copy, and must not be.
+    let skipped_objects: BTreeSet<usize> = plan
+        .items
+        .iter()
+        .filter(|item| evidence.skipped.contains_key(&item.id))
+        .map(|item| item.id as usize)
+        .collect();
     let expected_keys: BTreeSet<_> = payload
         .objects
         .iter()
-        .map(|object| target_key(&payload, params.prefix.as_deref(), &object.key))
+        .enumerate()
+        .filter(|(index, _)| !skipped_objects.contains(index))
+        .map(|(_, object)| target_key(&payload, params.prefix.as_deref(), &object.key))
         .collect::<Result<_>>()?;
     let actual_keys = list_keys(
         &client,
@@ -1174,7 +1235,11 @@ async fn verify_restored_objects(
         ));
     }
     let mut reads = Vec::with_capacity(plan.items.len());
-    for item in &plan.items {
+    for item in plan
+        .items
+        .iter()
+        .filter(|item| !evidence.skipped.contains_key(&item.id))
+    {
         let object = payload
             .objects
             .get(item.id as usize)
@@ -1599,6 +1664,14 @@ fn ensure_declared_size_matches(key: &str, object: &S3Object, item: &PlanItem) -
     Ok(())
 }
 
+/// How one streamed item ended on the destination.
+#[derive(Debug, PartialEq, Eq)]
+enum Restored {
+    Stored,
+    /// The source skipped it (hot backup): nothing was stored.
+    Skipped,
+}
+
 async fn restore_object(
     client: &Client,
     bucket: &str,
@@ -1606,7 +1679,7 @@ async fn restore_object(
     object: &S3Object,
     item: &PlanItem,
     source: &mut dyn ChunkSource,
-) -> Result<()> {
+) -> Result<Restored> {
     ensure_declared_size_matches(key, object, item)?;
     if item.estimated_bytes <= PART_SIZE as u64 {
         // An object that fits one part is one `PutObject`, issued only once the
@@ -1615,8 +1688,12 @@ async fn restore_object(
         // bucket of small objects — and stored it under a `<md5>-1` ETag where
         // the source had a plain MD5. `stream_in` pipelines these itself; this
         // branch keeps the function correct for any caller.
-        let body = receive_whole_object(item, source).await?;
-        return put_whole_object(client, bucket, key, object, body).await;
+        let Some(body) = receive_whole_object(item, source).await? else {
+            return Ok(Restored::Skipped);
+        };
+        return put_whole_object(client, bucket, key, object, body)
+            .await
+            .map(|()| Restored::Stored);
     }
     let upload = client
         .create_multipart_upload()
@@ -1735,6 +1812,21 @@ async fn restore_object(
                 }
                 break;
             }
+            ChunkEvent::ItemSkipped { item_id, .. } if item_id == item.id => {
+                // The parts already uploaded are dropped with the upload.
+                discard_upload(client, bucket, key, &upload_id).await;
+                return Ok(Restored::Skipped);
+            }
+            ChunkEvent::ItemSkipped { .. } => {
+                return abort_upload(
+                    client,
+                    bucket,
+                    key,
+                    &upload_id,
+                    "S3 item stream skipped another item mid-object",
+                )
+                .await
+            }
             ChunkEvent::End => {
                 return abort_upload(
                     client,
@@ -1796,7 +1888,7 @@ async fn restore_object(
         )
         .await;
     }
-    Ok(())
+    Ok(Restored::Stored)
 }
 
 /// The result of one background `PutObject`: its own error, or the task's
@@ -1833,7 +1925,13 @@ fn server_side_encryption(object: &S3Object) -> Option<ServerSideEncryption> {
 /// multipart path does: contiguous chunks of this item only, never more bytes
 /// than declared (the buffer is sized from the declaration, so a peer cannot
 /// grow it), and a total and digest that match before anything is stored.
-async fn receive_whole_object(item: &PlanItem, source: &mut dyn ChunkSource) -> Result<Vec<u8>> {
+///
+/// `None`: the source skipped the item (hot backup), and what arrived of it is
+/// dropped.
+async fn receive_whole_object(
+    item: &PlanItem,
+    source: &mut dyn ChunkSource,
+) -> Result<Option<Vec<u8>>> {
     let declared = item.estimated_bytes;
     let mut body = Vec::with_capacity(usize::try_from(declared).unwrap_or(PART_SIZE));
     let mut hasher = blake3::Hasher::new();
@@ -1878,7 +1976,17 @@ async fn receive_whole_object(item: &PlanItem, source: &mut dyn ChunkSource) -> 
                         ),
                     ));
                 }
-                return Ok(body);
+                return Ok(Some(body));
+            }
+            ChunkEvent::ItemSkipped { item_id, .. } if item_id == item.id => return Ok(None),
+            ChunkEvent::ItemSkipped { item_id, .. } => {
+                return Err(BackupError::phase(
+                    Phase::Apply,
+                    format!(
+                        "S3 item stream skipped item {item_id} while item {} was open",
+                        item.id
+                    ),
+                ))
             }
             ChunkEvent::End => {
                 return Err(BackupError::phase(
@@ -1966,6 +2074,13 @@ async fn abort_upload<T>(
     upload_id: &str,
     detail: &str,
 ) -> Result<T> {
+    discard_upload(client, bucket, key, upload_id).await;
+    Err(BackupError::phase(Phase::Apply, detail))
+}
+
+/// Abort the multipart upload `upload_id`, dropping its parts; a failure is
+/// logged, not returned — the caller's outcome stands either way.
+async fn discard_upload(client: &Client, bucket: &str, key: &str, upload_id: &str) {
     if let Err(error) = client
         .abort_multipart_upload()
         .bucket(bucket)
@@ -1984,7 +2099,6 @@ async fn abort_upload<T>(
             "failed to abort the multipart upload; incomplete parts remain and must be cleaned up"
         );
     }
-    Err(BackupError::phase(Phase::Apply, detail))
 }
 
 #[cfg(test)]
@@ -2153,6 +2267,7 @@ mod tests {
             path_style,
             create_bucket: false,
             overwrite: false,
+            hot_backup: false,
         };
         let resolve = |params: &S3Params| {
             params
@@ -2390,13 +2505,50 @@ mod tests {
         let body = receive_whole_object(&plan_item(3, 11), &mut source)
             .await
             .expect("a contiguous, matching item is accepted");
-        assert_eq!(body, b"hello world");
+        assert_eq!(body.as_deref(), Some(&b"hello world"[..]));
 
         let mut empty = Scripted([item_end(4, b"")].into());
-        assert!(receive_whole_object(&plan_item(4, 0), &mut empty)
+        assert_eq!(
+            receive_whole_object(&plan_item(4, 0), &mut empty)
+                .await
+                .expect("an empty object is one ItemEnd"),
+            Some(Vec::new())
+        );
+
+        // A hot backup's source gave the object up after part of it: what
+        // arrived is dropped, and the next item is untouched.
+        let mut skipped = Scripted(
+            [
+                chunk(5, 0, b"hel"),
+                ChunkEvent::ItemSkipped {
+                    item_id: 5,
+                    reason: "gone".into(),
+                },
+                chunk(6, 0, b"x"),
+            ]
+            .into(),
+        );
+        assert_eq!(
+            receive_whole_object(&plan_item(5, 11), &mut skipped)
+                .await
+                .expect("a skipped item is not an error"),
+            None
+        );
+        assert!(matches!(
+            skipped.0.front(),
+            Some(ChunkEvent::Chunk { item_id: 6, .. })
+        ));
+        // Skipping any other item while one is open is a broken stream.
+        let mut crossed = Scripted(
+            [ChunkEvent::ItemSkipped {
+                item_id: 9,
+                reason: "gone".into(),
+            }]
+            .into(),
+        );
+        assert!(receive_whole_object(&plan_item(5, 11), &mut crossed)
             .await
-            .expect("an empty object is one ItemEnd")
-            .is_empty());
+            .is_err());
 
         let mut corrupted =
             Scripted([chunk(3, 0, b"hello world"), item_end(3, b"HELLO WORLD")].into());

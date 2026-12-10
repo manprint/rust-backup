@@ -98,7 +98,7 @@ commentata nel file `--env-file`).
 | `RUST_BACKUP_PATH_STYLE` | `--path-style` | s3 |
 | `RUST_BACKUP_OVERWRITE` | `--overwrite` | tutti i moduli (destinazione) |
 | `RUST_BACKUP_EXTENSION_VERSION` | `--extension-version` | postgres (destinazione) |
-| `RUST_BACKUP_HOT_BACKUP` | `--hot-backup` | postgres (sorgente e destinazione) |
+| `RUST_BACKUP_HOT_BACKUP` | `--hot-backup` | tutti i moduli (sorgente e destinazione) |
 | `RUST_BACKUP_AUDIT_JOBS` | `--audit-jobs` | postgres, mongodb, filesystem (sorgente) |
 
 I parametri senza flag dedicato (`sslrootcert`, `allow_unsupported_objects`,

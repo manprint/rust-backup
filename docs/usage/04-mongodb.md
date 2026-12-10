@@ -46,6 +46,7 @@ rust-backup mongodb destination \
 | `--auth-db <nome>` | `RUST_BACKUP_AUTH_DB` | nessuno | entrambi | database di autenticazione (di norma `admin`). È anche il database su cui vengono eseguiti i comandi di cluster (`buildInfo`, `usersInfo`); in mancanza si usa il database di destinazione della copia, altrimenti `admin` |
 | `--overwrite[=bool]` | `RUST_BACKUP_OVERWRITE` | falso | destinazione | autorizza il ripristino su collection già esistenti, eliminandole prima. Va confermato con gli host (vedi `--overwrite` più sotto) |
 | `--audit-jobs <n>` | `RUST_BACKUP_AUDIT_JOBS` | `4` | sorgente | letture parallele dell'audit di immutabilità (1–64). Vedi [Quanto costa l'audit](#quanto-costa-laudit---audit-jobs) |
+| `--hot-backup[=bool]` | `RUST_BACKUP_HOT_BACKUP` | falso | entrambi | backup **a caldo** di un database che resta in linea: niente audit di immutabilità, ogni collection copiata come la legge il suo cursore; la destinazione deve passarlo anch'essa. Vedi [Backup a caldo](#backup-a-caldo---hot-backup) |
 | `-P allow_skipped_namespaces=true` | — | falso | sorgente | accetta una copia parziale che omette i namespace non riproducibili (viste, collection time-series) |
 
 Valgono inoltre tutti i flag di trasporto di [02 — Trasporto](02-trasporto.md).
@@ -76,6 +77,55 @@ rust-backup mongodb source … -P allow_skipped_namespaces=true
 ```
 
 I namespace omessi vengono elencati nei log.
+
+## Backup a caldo (`--hot-backup`)
+
+Di norma la sorgente deve restare **ferma**: all'inizio e alla fine si calcola
+un'impronta di ogni collection (catalogo, numero di documenti, hash del
+contenuto) e, se differiscono, la copia fallisce con codice `6`. Con
+un'applicazione in linea le scritture non si fermano mai e la copia fallisce
+sempre.
+
+`--hot-backup`, su **entrambi** i lati, copia un database che resta in linea:
+
+```bash
+rust-backup mongodb source      … --database app --hot-backup
+rust-backup mongodb destination … --database app --yes --hot-backup
+```
+
+**Cosa fa.** L'audit di immutabilità non viene eseguito (né prima né dopo).
+Ogni collection è letta da **un solo cursore** in ordine di `_id`: ogni
+documento compare una volta sola, nello stato in cui il cursore lo trova.
+MongoDB non offre uno snapshot condiviso fra collection, quindi:
+
+- un documento scritto durante la copia **può esserci o no**;
+- le collection **non** sono coerenti fra loro (come `mongodump` senza
+  la cattura dell'oplog): un riferimento da una collection all'altra può puntare a un
+  documento non ancora (o non più) copiato;
+- catalogo e indici sono quelli letti all'analisi: una collection creata dopo
+  non è nella copia.
+
+Nessun elemento viene saltato. La verifica della destinazione resta **severa
+come a freddo**: rilegge ogni collection e la confronta con i byte e il digest
+BLAKE3 che la sorgente ha inviato. Le protezioni di sola lettura restano tutte
+attive. Una collection eliminata o rinominata mentre il suo cursore la legge
+interrompe la copia: ripetere.
+
+**Cosa stampa.** Al posto delle righe consuete:
+
+```text
+WARN hot backup: the source stays online and is not audited for immutability; the destination is verified against what the source read
+BACKUP VERIFIED (hot backup): destination read-back matches what the source read; the online source was not audited
+RESTORE VERIFIED (hot backup): persisted destination matches what the online source sent
+```
+
+Il piano mostra `mode=HotSnapshot`. Una destinazione avviata senza
+`--hot-backup` lo rifiuta in preflight (codice `3`) con `… pass --hot-backup to
+the destination to accept a copy of an online source`, prima di scrivere
+qualsiasi cosa; una build precedente alla 1.3.0 non riconosce il piano.
+
+Per una copia **1:1** fermare l'applicazione e lanciare la copia senza
+`--hot-backup`: solo allora l'audit prova che la sorgente non è cambiata.
 
 ## Quanto costa l'audit (`--audit-jobs`)
 
@@ -192,4 +242,5 @@ Modello pronto: [examples/mongodb-session.yml](../../examples/mongodb-session.ym
 | analisi rifiutata per viste/time-series | `-P allow_skipped_namespaces=true` se la copia parziale è accettabile |
 | autenticazione fallita | `--auth-db admin` mancante, oppure `authSource` assente nell'URI |
 | exit `5` | la rilettura non coincide: il ripristino non è valido |
-| exit `6` | la sorgente è stata modificata durante la copia |
+| exit `6` | la sorgente è stata modificata durante la copia: fermare le scritture e ripetere, oppure `--hot-backup` su entrambi i lati ([Backup a caldo](#backup-a-caldo---hot-backup)) |
+| exit `3`, `pass --hot-backup to the destination` | la sorgente ha fatto un backup a caldo: aggiungere `--hot-backup` anche alla destinazione |

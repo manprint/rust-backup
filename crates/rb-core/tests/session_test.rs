@@ -279,6 +279,7 @@ impl Destination for OrderedDest {
         loop {
             match src.next().await? {
                 ChunkEvent::ItemEnd { item_id, .. } => self.ends.lock().unwrap().push(item_id),
+                ChunkEvent::ItemSkipped { .. } => {}
                 ChunkEvent::End => return Ok(()),
                 ChunkEvent::Chunk { .. } => {}
             }
@@ -309,6 +310,7 @@ impl Destination for MockDest {
                     self.received.lock().unwrap().extend_from_slice(&data)
                 }
                 ChunkEvent::ItemEnd { .. } => {}
+                ChunkEvent::ItemSkipped { .. } => {}
                 ChunkEvent::End => break,
             }
         }
@@ -462,6 +464,7 @@ impl Destination for FailingLastItemDest {
                         "injected failure on final item",
                     ));
                 }
+                ChunkEvent::ItemSkipped { .. } => {}
                 ChunkEvent::End => return Ok(()),
                 ChunkEvent::Chunk { .. } => {}
             }
@@ -594,6 +597,7 @@ impl Destination for FailAfterFirstItemDest {
                         "injected abort after item 1",
                     ));
                 }
+                ChunkEvent::ItemSkipped { .. } => {}
                 ChunkEvent::End => panic!("expected item 1 before stream end"),
                 _ => {}
             }
@@ -1292,6 +1296,7 @@ impl Destination for OverwritingDest {
                     self.received.lock().unwrap().extend_from_slice(&data)
                 }
                 ChunkEvent::ItemEnd { .. } => {}
+                ChunkEvent::ItemSkipped { .. } => {}
                 ChunkEvent::End => return Ok(()),
             }
         }

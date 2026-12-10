@@ -342,14 +342,17 @@ async fn verify_destination(
             evidence.total_bytes,
         );
     }
-    tokio::time::timeout(destination_verify_timeout(), dest.verify(plan, evidence))
-        .await
-        .map_err(|_| {
-            BackupError::phase(
-                Phase::Verify,
-                "destination read-back verification timed out",
-            )
-        })?
+    let mut report =
+        tokio::time::timeout(destination_verify_timeout(), dest.verify(plan, evidence))
+            .await
+            .map_err(|_| {
+                BackupError::phase(
+                    Phase::Verify,
+                    "destination read-back verification timed out",
+                )
+            })??;
+    report.items_skipped = evidence.skipped.len() as u64;
+    Ok(report)
 }
 
 /// Outcome of a completed source run (returned for logging/tests).
@@ -403,19 +406,22 @@ async fn run_source_scoped(
     let hot = source.hot_backup();
     // A source that may be larger than one plan says how it cuts the run,
     // before anything else reads it. One segment is an ordinary single plan,
-    // which every destination understands.
-    if !hot {
-        progress.set_stage(Stage::Auditing);
-        if let Some(layout) = source.segment_layout().await? {
-            if layout.segments > 1 {
-                return run_segmented_source(source, channel, progress, max_rate, layout).await;
-            }
+    // which every destination understands. A hot backup is cut the same way:
+    // its layout is read once, only to cut it, and never compared again.
+    progress.set_stage(if hot {
+        Stage::Analyzing
+    } else {
+        Stage::Auditing
+    });
+    if let Some(layout) = source.segment_layout().await? {
+        if layout.segments > 1 {
+            return run_segmented_source(source, channel, progress, max_rate, layout).await;
         }
     }
     let fp_before = if hot {
         warn!(
             "hot backup: the source stays online and is not audited for immutability; \
-             the destination is verified against the snapshot the source was read from"
+             the destination is verified against what the source read"
         );
         None
     } else {
@@ -441,6 +447,7 @@ async fn run_source_scoped(
             audit,
             segment: None,
             control: None,
+            analyzed: None,
         },
     ))
     .catch_unwind()
@@ -454,14 +461,7 @@ async fn run_source_scoped(
         return match outcome {
             Ok(outcome) => {
                 progress.complete();
-                info!(
-                    items = outcome.verification.items_verified,
-                    bytes = outcome.verification.bytes_verified,
-                    blake3 = %outcome.verification.payload_blake3,
-                    detail = %outcome.verification.detail,
-                    "BACKUP VERIFIED (hot backup): destination read-back matches the source \
-                     snapshot; the online source was not audited"
-                );
+                log_hot_backup_verified(&outcome.verification, None);
                 Ok(outcome)
             }
             Err(run_error) => Err(run_error),
@@ -537,6 +537,13 @@ async fn run_segmented_source(
     .await
     .unwrap_or_else(|payload| Err(panicked(payload)));
     progress.set_segment(None);
+    if source.hot_backup() {
+        // Not audited, on success or failure alike: the source is online.
+        return outcome.inspect(|outcome| {
+            progress.complete();
+            log_hot_backup_verified(&outcome.verification, Some(layout.segments));
+        });
+    }
     match outcome {
         Ok(outcome) => {
             progress.complete();
@@ -603,6 +610,14 @@ async fn segmented_source_run(
     layout: &crate::module::SegmentLayout,
 ) -> Result<SourceOutcome> {
     let run_id = run_id(&layout.fingerprint);
+    let hot = source.hot_backup();
+    if hot {
+        warn!(
+            "hot backup: the source stays online and is not audited for immutability; every \
+             item is copied as it is when it is read, and one found changed or removed by then \
+             is skipped"
+        );
+    }
     let mut reports = Vec::with_capacity(layout.segments as usize);
     let mut bytes_sent = 0_u64;
     let mut last_plan = None;
@@ -639,14 +654,27 @@ async fn segmented_source_run(
                 PeerProgressForwarder::start(write, progress.clone(), true),
             )
         });
-        progress.set_stage(Stage::Auditing);
-        let prepared = source.segment_fingerprint(index).await;
+        // A hot backup has no baseline: the segment is read once, by its
+        // analysis, with the plan stream still kept alive.
+        let prepared = if hot {
+            progress.set_stage(Stage::Analyzing);
+            source
+                .analyze_segment(index)
+                .await
+                .map(|plan| Prepared::Plan(Box::new(plan)))
+        } else {
+            progress.set_stage(Stage::Auditing);
+            source
+                .segment_fingerprint(index)
+                .await
+                .map(Prepared::Baseline)
+        };
         let control = match keepalive.take() {
             Some((read, forwarder)) => Some(read.unsplit(forwarder.stop().await?)),
             None => None,
         };
-        let baseline = match prepared {
-            Ok(baseline) => baseline,
+        let prepared = match prepared {
+            Ok(prepared) => prepared,
             Err(error) => {
                 if let Some(mut control) = control {
                     let _ = channel::abort_plan(&mut control, &error.to_string()).await;
@@ -654,28 +682,47 @@ async fn segmented_source_run(
                 return Err(error);
             }
         };
+        let (baseline, analyzed) = match prepared {
+            Prepared::Baseline(baseline) => (Some(baseline), None),
+            Prepared::Plan(plan) => (None, Some(*plan)),
+        };
+        let audit = match baseline.as_deref() {
+            Some(baseline) => Audit::Segment {
+                index,
+                baseline,
+                run: segment.is_last().then_some(layout.fingerprint.as_str()),
+            },
+            None => Audit::None,
+        };
         let outcome = source_run(
             source,
             channel,
             progress,
             max_rate,
             RunPart {
-                audit: Audit::Segment {
-                    index,
-                    baseline: &baseline,
-                    run: segment.is_last().then_some(layout.fingerprint.as_str()),
-                },
+                audit,
                 segment: Some(&segment),
                 control,
+                analyzed,
             },
         )
         .await?;
-        info!(
-            items = outcome.verification.items_verified,
-            bytes = outcome.verification.bytes_verified,
-            "segment {} verified by the destination; segment source unchanged",
-            segment.position()
-        );
+        if hot {
+            info!(
+                items = outcome.verification.items_verified,
+                bytes = outcome.verification.bytes_verified,
+                skipped = outcome.verification.items_skipped,
+                "segment {} verified by the destination (hot backup)",
+                segment.position()
+            );
+        } else {
+            info!(
+                items = outcome.verification.items_verified,
+                bytes = outcome.verification.bytes_verified,
+                "segment {} verified by the destination; segment source unchanged",
+                segment.position()
+            );
+        }
         bytes_sent = bytes_sent.saturating_add(outcome.bytes_sent);
         reports.push(outcome.verification);
         last_plan = Some(outcome.plan);
@@ -709,6 +756,35 @@ fn older_destination_hint(error: BackupError, plan: &BackupPlan) -> BackupError 
     }
 }
 
+/// What a segment of a segmented run was prepared with before its plan
+/// stream is used: its audit baseline, or — a hot backup — its plan.
+enum Prepared {
+    Baseline(String),
+    Plan(Box<BackupPlan>),
+}
+
+/// The closing record of a hot backup on the source.
+fn log_hot_backup_verified(report: &VerificationReport, segments: Option<u32>) {
+    info!(
+        items = report.items_verified,
+        bytes = report.bytes_verified,
+        skipped = report.items_skipped,
+        blake3 = %report.payload_blake3,
+        detail = %report.detail,
+        segments,
+        "BACKUP VERIFIED (hot backup): destination read-back matches what the source read; \
+         the online source was not audited"
+    );
+    if report.items_skipped > 0 {
+        warn!(
+            skipped = report.items_skipped,
+            "{} item(s) changed or were removed on the online source before they could be read \
+             whole, and are not in the copy (named in the warnings above)",
+            report.items_skipped
+        );
+    }
+}
+
 /// Which part of a run [`source_run`] carries.
 struct RunPart<'a> {
     /// What to audit before acknowledging the destination's verdict.
@@ -718,6 +794,9 @@ struct RunPart<'a> {
     /// The plan stream, when the session already took it (every segment of a
     /// segmented run, kept alive while the segment is audited).
     control: Option<Box<dyn crate::channel::DuplexStream>>,
+    /// The segment's plan, when it was already analyzed (a hot backup's
+    /// segment, analyzed while its plan stream was kept alive).
+    analyzed: Option<BackupPlan>,
 }
 
 /// Turn a caught panic payload into a phase-free error that names it. The
@@ -748,16 +827,24 @@ async fn source_run(
         audit,
         segment,
         control,
+        analyzed,
     } = part;
     // 2. Analyze and build the self-contained plan (read-only).
     progress.set_stage(Stage::Analyzing);
-    let analyzed = match segment {
-        Some(segment) => source.analyze_segment(segment.index).await.map(|mut plan| {
-            plan.format_version = crate::plan::SEGMENTED_PLAN_FORMAT_VERSION;
-            plan.segment = Some(segment.clone());
-            plan
-        }),
-        None => source.analyze().await,
+    let analyzed = match (segment, analyzed) {
+        (Some(segment), analyzed) => {
+            let plan = match analyzed {
+                Some(plan) => Ok(plan),
+                None => source.analyze_segment(segment.index).await,
+            };
+            plan.map(|mut plan| {
+                plan.format_version = crate::plan::SEGMENTED_PLAN_FORMAT_VERSION;
+                plan.segment = Some(segment.clone());
+                plan
+            })
+        }
+        (None, Some(plan)) => Ok(plan),
+        (None, None) => source.analyze().await,
     };
     // The keepalive the destination of a later segment is waiting on has
     // stopped: a refusal must reach it as a reason, not as a closed stream.
@@ -882,7 +969,8 @@ async fn source_run(
     let bytes_before = progress.bytes();
     let mut stream_sink = StreamChunkSink::new_counted(stream, progress.clone());
     let (streamed, payload_digest) = {
-        let mut sink = PacedSink::new(&mut stream_sink, max_rate);
+        let mut sink =
+            PacedSink::new(&mut stream_sink, max_rate).hot(plan.mode == BackupMode::HotSnapshot);
         let result = match source.stream_out(&plan, &mut sink).await {
             Ok(()) => sink.finish().await,
             Err(e) => Err(e),
@@ -1025,7 +1113,9 @@ async fn source_stream_multi(
     let bytes_before = progress.bytes();
     let mut data_sink = MultiStreamChunkSink::new_counted(streams, progress.clone())?;
     let (streamed, payload_digest) = {
-        let mut sink = PacedSink::new(&mut data_sink, max_rate).with_abort_watch(&mut abort_rx);
+        let mut sink = PacedSink::new(&mut data_sink, max_rate)
+            .hot(plan.mode == BackupMode::HotSnapshot)
+            .with_abort_watch(&mut abort_rx);
         let result = match audit.source.stream_out(&plan, &mut sink).await {
             Ok(()) => sink.finish().await,
             Err(e) => Err(e),
@@ -1112,8 +1202,14 @@ struct PacedSink<'a> {
     started: Instant,
     sent: u64,
     completed_items: BTreeMap<u32, String>,
+    /// Whether the plan is a hot backup's, the only kind that may skip items.
+    hot: bool,
+    skipped_items: usize,
     abort_watch: Option<&'a mut watch::Receiver<Option<String>>>,
 }
+
+/// Skipped items named one by one in the source's log; the rest are counted.
+const SKIPS_NAMED: usize = 100;
 
 impl<'a> PacedSink<'a> {
     fn new(inner: &'a mut dyn ChunkSink, rate: Option<u64>) -> Self {
@@ -1123,8 +1219,15 @@ impl<'a> PacedSink<'a> {
             started: Instant::now(),
             sent: 0,
             completed_items: BTreeMap::new(),
+            hot: false,
+            skipped_items: 0,
             abort_watch: None,
         }
+    }
+    /// A hot backup's sink: the module may skip an item.
+    fn hot(mut self, hot: bool) -> Self {
+        self.hot = hot;
+        self
     }
     fn with_abort_watch(mut self, abort_watch: &'a mut watch::Receiver<Option<String>>) -> Self {
         self.abort_watch = Some(abort_watch);
@@ -1225,6 +1328,48 @@ impl ChunkSink for PacedSink<'_> {
             inner.finish_item(item_id, total, blake3).await?;
         }
         self.completed_items.insert(item_id, blake3.to_string());
+        Ok(())
+    }
+    async fn skip_item(&mut self, item_id: u32, reason: &str) -> Result<()> {
+        // Only a hot backup gives up an item; anywhere else the module's
+        // reason is a failure of the run, as it always was.
+        if !self.hot {
+            return Err(BackupError::phase(Phase::Transfer, reason.to_string()));
+        }
+        if self.completed_items.contains_key(&item_id) {
+            return Err(BackupError::phase(
+                Phase::Verify,
+                format!("source skipped item={item_id} after finishing it"),
+            ));
+        }
+        let inner = &mut self.inner;
+        if let Some(abort_watch) = self.abort_watch.as_deref_mut() {
+            if abort_watch.borrow().is_some() {
+                return Err(Self::abort_error(abort_watch));
+            }
+            let result = tokio::select! {
+                biased;
+                _ = abort_watch.changed() => Err(Self::abort_error(abort_watch)),
+                result = inner.skip_item(item_id, reason) => result,
+            };
+            if let Err(error) = result {
+                return Err(Self::prefer_destination_abort(error, abort_watch).await);
+            }
+        } else {
+            inner.skip_item(item_id, reason).await?;
+        }
+        self.skipped_items += 1;
+        if self.skipped_items <= SKIPS_NAMED {
+            warn!("hot backup: skipped, not in the copy: {reason}");
+        } else {
+            tracing::debug!("hot backup: skipped, not in the copy: {reason}");
+            if self.skipped_items == SKIPS_NAMED + 1 {
+                warn!(
+                    "hot backup: more than {SKIPS_NAMED} items skipped; the rest are counted, \
+                     and named at debug level"
+                );
+            }
+        }
         Ok(())
     }
     async fn finish(&mut self) -> Result<()> {
@@ -1745,11 +1890,14 @@ where
 
     // 4. Apply the streamed payload (no temp files).
     let bytes_before = progress.bytes();
-    let mut src = StreamChunkSource::new_counted(stream, progress.clone());
+    let mut src = StreamChunkSource::new_counted(stream, progress.clone())
+        .allowing_skips(plan.mode == BackupMode::HotSnapshot);
     let apply_result = apply_interruptibly(dest, &plan, &mut src, applied).await;
     let received_items = src.completed_item_ids();
     let received_item_digests = src.completed_item_digests();
     let received_digest = src.completion_digest();
+    let skipped = src.skipped_items();
+    let discarded_bytes = src.discarded_bytes();
     let mut stream = src.into_inner();
     if let Err(error) = apply_result {
         // Same substream is parsing data frames at this point; a data-plane
@@ -1765,26 +1913,7 @@ where
         return Err(error);
     }
 
-    let expected_items: BTreeSet<u32> = plan
-        .items
-        .iter()
-        .filter(|item| item.expects_data())
-        .map(|item| item.id)
-        .collect();
-    if received_items != expected_items {
-        let missing: Vec<_> = expected_items
-            .difference(&received_items)
-            .copied()
-            .collect();
-        let unexpected: Vec<_> = received_items
-            .difference(&expected_items)
-            .copied()
-            .collect();
-        return Err(BackupError::phase(
-            Phase::Verify,
-            format!("item completion mismatch; missing={missing:?} unexpected={unexpected:?}"),
-        ));
-    }
+    check_item_completion(&plan, &received_items, &skipped)?;
 
     // 5. Completion frame.
     match wire::recv_frame::<_, ControlFrame>(&mut stream).await? {
@@ -1806,9 +1935,10 @@ where
                 ));
             }
             let evidence = RestoreEvidence {
-                total_bytes,
+                total_bytes: total_bytes.saturating_sub(discarded_bytes),
                 payload_blake3: blake3,
                 item_blake3: received_item_digests,
+                skipped,
             };
             let report = match verify_destination(dest, &plan, &evidence).await {
                 Ok(report) => report,
@@ -1859,8 +1989,8 @@ fn hot_backup_consent(
             "hot backup",
             true,
             format!(
-                "hot backup accepted: the copy will match the source snapshot of {}, \
-                 not the online source",
+                "hot backup accepted: the copy will match what the online source held when \
+                 it was read (from {}), not the source as it is afterwards",
                 plan.created_at
             ),
         )
@@ -1869,7 +1999,7 @@ fn hot_backup_consent(
             "hot backup",
             false,
             "the source ran as a hot backup (online, not audited for immutability); \
-             pass --hot-backup to the destination to accept a copy of its snapshot",
+             pass --hot-backup to the destination to accept a copy of an online source",
         )
     }
 }
@@ -1877,7 +2007,7 @@ fn hot_backup_consent(
 /// The operator-facing `RESTORE VERIFIED` headline for `plan`.
 fn restore_verified_headline(plan: &BackupPlan) -> &'static str {
     if plan.mode == BackupMode::HotSnapshot {
-        "RESTORE VERIFIED (hot backup): persisted destination matches the source snapshot"
+        "RESTORE VERIFIED (hot backup): persisted destination matches what the online source sent"
     } else {
         "RESTORE VERIFIED: persisted destination matches source"
     }
@@ -1959,7 +2089,8 @@ async fn destination_stream_multi(
         .map(|item| item.id)
         .collect();
     let mut src =
-        MultiStreamChunkSource::new_ordered(streams, expected_item_ids, progress.clone())?;
+        MultiStreamChunkSource::new_ordered(streams, expected_item_ids, progress.clone())?
+            .allowing_skips(plan.mode == BackupMode::HotSnapshot);
     // From here to the verdict the source only waits; it is told what this
     // side is doing on the (payload-free) control stream. The forwarder owns
     // the write half and hands it back before any other frame is written.
@@ -2013,6 +2144,39 @@ async fn destination_stream_multi(
     };
     send_completion_ack(&mut control, report.clone()).await?;
     Ok((plan, report))
+}
+
+/// Every data-bearing item of `plan` arrived exactly once: delivered, or —
+/// a hot backup only, which the transport enforces — skipped by the source.
+fn check_item_completion(
+    plan: &BackupPlan,
+    received: &BTreeSet<u32>,
+    skipped: &BTreeMap<u32, String>,
+) -> Result<()> {
+    let expected_items: BTreeSet<u32> = plan
+        .items
+        .iter()
+        .filter(|item| item.expects_data())
+        .map(|item| item.id)
+        .collect();
+    let accounted: BTreeSet<u32> = received.iter().chain(skipped.keys()).copied().collect();
+    if accounted.len() != received.len() + skipped.len() || accounted != expected_items {
+        let missing: Vec<_> = expected_items.difference(&accounted).copied().collect();
+        let unexpected: Vec<_> = accounted.difference(&expected_items).copied().collect();
+        return Err(BackupError::phase(
+            Phase::Verify,
+            format!("item completion mismatch; missing={missing:?} unexpected={unexpected:?}"),
+        ));
+    }
+    if !skipped.is_empty() {
+        warn!(
+            skipped = skipped.len(),
+            "hot backup: {} item(s) were skipped by the source (changed or removed on the online \
+             source before they could be read whole) and are not in the copy",
+            skipped.len()
+        );
+    }
+    Ok(())
 }
 
 /// `name: detail` for every failed preflight check, `; `-separated.
@@ -2078,27 +2242,9 @@ async fn destination_multi_verdict(
     let received_items = src.completed_item_ids();
     let received_item_digests = src.completed_item_digests();
     let received_digest = src.completion_digest();
-
-    let expected_items: BTreeSet<u32> = plan
-        .items
-        .iter()
-        .filter(|item| item.expects_data())
-        .map(|item| item.id)
-        .collect();
-    if received_items != expected_items {
-        let missing: Vec<_> = expected_items
-            .difference(&received_items)
-            .copied()
-            .collect();
-        let unexpected: Vec<_> = received_items
-            .difference(&expected_items)
-            .copied()
-            .collect();
-        return Err(VerdictError::Verify(BackupError::phase(
-            Phase::Verify,
-            format!("item completion mismatch; missing={missing:?} unexpected={unexpected:?}"),
-        )));
-    }
+    let skipped = src.skipped_items();
+    let discarded_bytes = src.discarded_bytes();
+    check_item_completion(plan, &received_items, &skipped).map_err(VerdictError::Verify)?;
 
     let done = wire::recv_frame::<_, ControlFrame>(control_read)
         .await
@@ -2122,9 +2268,10 @@ async fn destination_multi_verdict(
                 )));
             }
             let evidence = RestoreEvidence {
-                total_bytes,
+                total_bytes: total_bytes.saturating_sub(discarded_bytes),
                 payload_blake3: blake3,
                 item_blake3: received_item_digests,
+                skipped,
             };
             verify_destination(dest, plan, &evidence)
                 .await

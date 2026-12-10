@@ -70,9 +70,18 @@ pub enum ChunkEvent {
         total: u64,
         blake3: String,
     },
+    /// Hot backup only: `item_id` will not be delivered — the online source
+    /// found it changed or removed when it came to read it. The module drops
+    /// whatever it received of the item and restores nothing in its place;
+    /// the item counts as skipped, not as missing. Never seen in a run that is
+    /// not a hot backup: the transport refuses it there.
+    ItemSkipped { item_id: u32, reason: String },
     /// No further data on this stream.
     End,
 }
+
+/// Longest skip reason kept from a peer: enough for a path or key and why.
+pub const MAX_SKIP_REASON_BYTES: usize = 8 * 1024;
 
 /// Producer side: modules push backend bytes into the channel chunk by chunk.
 #[async_trait]
@@ -81,6 +90,17 @@ pub trait ChunkSink: Send {
     async fn send_chunk(&mut self, item_id: u32, offset: u64, data: &[u8]) -> Result<()>;
     /// Mark `item_id` complete with its whole-item digest.
     async fn finish_item(&mut self, item_id: u32, total: u64, blake3: &str) -> Result<()>;
+    /// Hot backup only: give up `item_id`, which the online source changed or
+    /// removed before it could be read whole, instead of finishing it. Chunks
+    /// already sent for it are discarded by the destination. `reason` names the
+    /// item and what happened to it. A sink outside a hot backup refuses it,
+    /// which is also the default.
+    async fn skip_item(&mut self, item_id: u32, reason: &str) -> Result<()> {
+        Err(BackupError::phase(
+            Phase::Transfer,
+            format!("item={item_id} cannot be skipped here: {reason}"),
+        ))
+    }
     /// Close the stream (no more items).
     async fn finish(&mut self) -> Result<()>;
 }
@@ -155,9 +175,33 @@ impl<S: AsyncWrite + Unpin + Send> ChunkSink for StreamChunkSink<S> {
         Ok(())
     }
 
+    async fn skip_item(&mut self, item_id: u32, reason: &str) -> Result<()> {
+        let f = DataFrame::ItemSkipped {
+            item_id,
+            reason: bounded_reason(reason),
+        };
+        wire::send_frame(&mut self.stream, &f).await?;
+        if let Some(p) = &self.progress {
+            p.item_done();
+        }
+        Ok(())
+    }
+
     async fn finish(&mut self) -> Result<()> {
         wire::send_frame(&mut self.stream, &DataFrame::StreamEnd).await
     }
+}
+
+/// `reason`, cut to [`MAX_SKIP_REASON_BYTES`] at a character boundary.
+fn bounded_reason(reason: &str) -> String {
+    if reason.len() <= MAX_SKIP_REASON_BYTES {
+        return reason.to_string();
+    }
+    let mut end = MAX_SKIP_REASON_BYTES;
+    while !reason.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &reason[..end])
 }
 
 /// A [`ChunkSource`] backed by a single transport substream.
@@ -177,6 +221,12 @@ pub struct StreamChunkSource<S: DuplexStream> {
     item_totals: HashMap<u32, u64>,
     /// Finished data-bearing item ids and their verified whole-item digests.
     completed_items: BTreeMap<u32, String>,
+    /// Items the source skipped (hot backup), with its reason.
+    skipped_items: BTreeMap<u32, String>,
+    /// Bytes received for items that were then skipped, and discarded.
+    discarded_bytes: u64,
+    /// Whether the run is a hot backup, the only kind that may skip items.
+    allow_skips: bool,
     /// Shared only by a multi-carrier session; bounds all carrier hashers, not
     /// N independent per-stream limits.
     session_hashers: Option<Arc<AtomicUsize>>,
@@ -190,19 +240,31 @@ impl<S: DuplexStream> StreamChunkSource<S> {
             item_hashers: HashMap::new(),
             item_totals: HashMap::new(),
             completed_items: BTreeMap::new(),
+            skipped_items: BTreeMap::new(),
+            discarded_bytes: 0,
+            allow_skips: false,
             session_hashers: None,
         }
     }
     /// As [`Self::new`] but increments `progress` as chunks/items arrive.
     pub fn new_counted(stream: S, progress: Progress) -> Self {
         Self {
-            stream,
             progress: Some(progress),
-            item_hashers: HashMap::new(),
-            item_totals: HashMap::new(),
-            completed_items: BTreeMap::new(),
-            session_hashers: None,
+            ..Self::new(stream)
         }
+    }
+    /// Accept [`DataFrame::ItemSkipped`]: only for a hot backup's plan.
+    pub fn allowing_skips(mut self, allow: bool) -> Self {
+        self.allow_skips = allow;
+        self
+    }
+    /// Items the source skipped, with its reasons.
+    pub fn skipped_items(&self) -> BTreeMap<u32, String> {
+        self.skipped_items.clone()
+    }
+    /// Bytes received for skipped items and discarded.
+    pub fn discarded_bytes(&self) -> u64 {
+        self.discarded_bytes
     }
     /// Recover the underlying stream (e.g. to read a trailing control frame).
     pub fn into_inner(self) -> S {
@@ -267,6 +329,39 @@ impl<S: DuplexStream> ChunkSource for StreamChunkSource<S> {
                 Phase::Transfer,
                 format!("unexpected CarrierHello carrier={carrier} after data stream setup"),
             )),
+            Some(DataFrame::ItemSkipped { item_id, reason }) => {
+                let reason = crate::plan::printable(&bounded_reason(&reason)).into_owned();
+                if !self.allow_skips {
+                    return Err(BackupError::phase(
+                        Phase::Transfer,
+                        format!(
+                            "the source skipped item={item_id} in a run that is not a hot \
+                             backup: {reason}"
+                        ),
+                    ));
+                }
+                if self.completed_items.contains_key(&item_id)
+                    || self.skipped_items.contains_key(&item_id)
+                {
+                    return Err(BackupError::phase(
+                        Phase::Verify,
+                        format!("item={item_id}: skipped after it was already finished"),
+                    ));
+                }
+                // Whatever arrived of it is dropped, hasher and count alike.
+                if self.item_hashers.remove(&item_id).is_some() {
+                    if let Some(session_hashers) = &self.session_hashers {
+                        session_hashers.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+                let partial = self.item_totals.remove(&item_id).unwrap_or_default();
+                self.discarded_bytes = self.discarded_bytes.saturating_add(partial);
+                self.skipped_items.insert(item_id, reason.clone());
+                if let Some(p) = &self.progress {
+                    p.item_done();
+                }
+                Ok(ChunkEvent::ItemSkipped { item_id, reason })
+            }
             Some(DataFrame::Abort { reason }) => Err(BackupError::phase(
                 Phase::Transfer,
                 format!("source aborted mid-stream: {reason}"),
@@ -363,7 +458,9 @@ impl<S: DuplexStream> ChunkSource for StreamChunkSource<S> {
                         "item={item_id}: whole-item blake3 mismatch (declared {blake3}, computed {got})"
                     )));
                 }
-                if self.completed_items.insert(item_id, got).is_some() {
+                if self.skipped_items.contains_key(&item_id)
+                    || self.completed_items.insert(item_id, got).is_some()
+                {
                     return Err(BackupError::phase(
                         Phase::Verify,
                         format!("item={item_id}: duplicate ItemEnd"),
@@ -439,6 +536,11 @@ impl ChunkSink for MultiStreamChunkSink {
             .await
     }
 
+    async fn skip_item(&mut self, item_id: u32, reason: &str) -> Result<()> {
+        let carrier = self.carrier(item_id);
+        self.streams[carrier].skip_item(item_id, reason).await
+    }
+
     async fn finish(&mut self) -> Result<()> {
         for stream in &mut self.streams {
             stream.finish().await?;
@@ -460,6 +562,7 @@ pub struct MultiStreamChunkSource {
     item_cursor: usize,
     end_cursor: usize,
     completed_items: BTreeMap<u32, String>,
+    skipped_items: BTreeMap<u32, String>,
 }
 
 impl MultiStreamChunkSource {
@@ -487,7 +590,31 @@ impl MultiStreamChunkSource {
             item_cursor: 0,
             end_cursor: 0,
             completed_items: BTreeMap::new(),
+            skipped_items: BTreeMap::new(),
         })
+    }
+
+    /// Accept skipped items on every carrier: only for a hot backup's plan.
+    pub fn allowing_skips(mut self, allow: bool) -> Self {
+        self.streams = self
+            .streams
+            .into_iter()
+            .map(|stream| stream.allowing_skips(allow))
+            .collect();
+        self
+    }
+
+    /// Items the source skipped, with its reasons.
+    pub fn skipped_items(&self) -> BTreeMap<u32, String> {
+        self.skipped_items.clone()
+    }
+
+    /// Bytes received for skipped items and discarded, on every carrier.
+    pub fn discarded_bytes(&self) -> u64 {
+        self.streams
+            .iter()
+            .map(StreamChunkSource::discarded_bytes)
+            .fold(0, u64::saturating_add)
     }
 
     pub fn completed_item_ids(&self) -> BTreeSet<u32> {
@@ -566,13 +693,28 @@ impl ChunkSource for MultiStreamChunkSource {
                         blake3,
                     })
                 }
+                ChunkEvent::ItemSkipped { item_id, reason } => {
+                    if item_id != expected_item_id {
+                        return Err(BackupError::phase(
+                            Phase::Transfer,
+                            format!(
+                                "ItemSkipped item={item_id} arrived on carrier={carrier}; expected item={expected_item_id}"
+                            ),
+                        ));
+                    }
+                    self.skipped_items.insert(item_id, reason.clone());
+                    self.item_cursor += 1;
+                    Ok(ChunkEvent::ItemSkipped { item_id, reason })
+                }
             }
         } else {
             while self.end_cursor < self.streams.len() {
                 let carrier = self.end_cursor;
                 match self.streams[carrier].next().await? {
                     ChunkEvent::End => self.end_cursor += 1,
-                    ChunkEvent::Chunk { item_id, .. } | ChunkEvent::ItemEnd { item_id, .. } => {
+                    ChunkEvent::Chunk { item_id, .. }
+                    | ChunkEvent::ItemEnd { item_id, .. }
+                    | ChunkEvent::ItemSkipped { item_id, .. } => {
                         return Err(BackupError::phase(
                             Phase::Transfer,
                             format!("carrier={carrier} emitted unexpected item={item_id} after plan end"),
@@ -875,6 +1017,64 @@ pub async fn recv_ack<S: DuplexStream>(ctrl: &mut S) -> Result<AcceptedPlan> {
 mod tests {
     use super::*;
     use crate::plan::{BackupMode, BackupPlan, IntegritySpec, PlanItem, PLAN_FORMAT_VERSION};
+
+    /// A skip is taken only where the run allows it, drops whatever arrived
+    /// of the item — counted as discarded — and closes the item for good.
+    #[tokio::test]
+    async fn a_skipped_item_is_discarded_and_only_where_allowed() {
+        for allow in [false, true] {
+            let (tx, rx) = tokio::io::duplex(1 << 16);
+            let mut sink = StreamChunkSink::new(tx);
+            sink.send_chunk(1, 0, b"part").await.unwrap();
+            sink.skip_item(1, "item 1 changed").await.unwrap();
+            sink.send_chunk(2, 0, b"whole").await.unwrap();
+            sink.finish_item(2, 5, &wire::blake3_hex(b"whole"))
+                .await
+                .unwrap();
+            sink.skip_item(2, "late").await.unwrap();
+            let mut source = StreamChunkSource::new(rx).allowing_skips(allow);
+            assert!(matches!(
+                source.next().await.unwrap(),
+                ChunkEvent::Chunk { item_id: 1, .. }
+            ));
+            let skipped = source.next().await;
+            if !allow {
+                let error = skipped.expect_err("a cold run refuses a skip");
+                assert!(error.to_string().contains("not a hot backup"), "{error}");
+                continue;
+            }
+            assert!(matches!(
+                skipped.unwrap(),
+                ChunkEvent::ItemSkipped { item_id: 1, ref reason } if reason == "item 1 changed"
+            ));
+            assert_eq!(source.discarded_bytes(), 4);
+            assert!(source.completed_item_ids().is_empty());
+            source.next().await.unwrap();
+            assert!(matches!(
+                source.next().await.unwrap(),
+                ChunkEvent::ItemEnd { item_id: 2, .. }
+            ));
+            let late = source
+                .next()
+                .await
+                .expect_err("a finished item stays finished");
+            assert!(late.to_string().contains("already finished"), "{late}");
+            assert_eq!(
+                source.skipped_items(),
+                BTreeMap::from([(1, "item 1 changed".to_string())])
+            );
+        }
+    }
+
+    /// A peer's reason is cut to a bounded, printable line.
+    #[test]
+    fn a_skip_reason_is_bounded() {
+        let long = "é".repeat(MAX_SKIP_REASON_BYTES);
+        let cut = bounded_reason(&long);
+        assert!(cut.len() <= MAX_SKIP_REASON_BYTES + "…".len());
+        assert!(cut.ends_with('…'));
+        assert_eq!(bounded_reason("short"), "short");
+    }
 
     fn plan() -> BackupPlan {
         BackupPlan {

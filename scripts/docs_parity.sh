@@ -72,16 +72,17 @@ OWNERSHIP = {
     ],
     "04-mongodb.md": [
         "--host", "--port", "--user", "--password", "--database",
-        "--uri", "--auth-db", "--overwrite", "--audit-jobs",
+        "--uri", "--auth-db", "--overwrite", "--audit-jobs", "--hot-backup",
     ],
     "05-filesystem.md": [
         "--root", "--follow-symlinks", "--no-preserve-ownership",
         "--preserve-xattr", "--allow-atime-updates", "--overwrite",
-        "--audit-jobs",
+        "--audit-jobs", "--hot-backup",
     ],
     "06-s3.md": [
         "--bucket", "--endpoint", "--region", "--prefix",
         "--access-key", "--secret-key", "--path-style", "--overwrite",
+        "--hot-backup",
     ],
 }
 # `server` and `run` have their own clap structs, so their flag set comes from

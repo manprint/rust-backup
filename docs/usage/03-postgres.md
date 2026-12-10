@@ -240,21 +240,24 @@ anche mentre l'applicazione scrive. Ne segue che:
 **Cosa stampa.** Al posto delle righe consuete compaiono:
 
 ```text
-WARN hot backup: the source stays online and is not audited for immutability; the destination is verified against the snapshot the source was read from
-BACKUP VERIFIED (hot backup): destination read-back matches the source snapshot; the online source was not audited
-RESTORE VERIFIED (hot backup): persisted destination matches the source snapshot
+WARN hot backup: the source stays online and is not audited for immutability; the destination is verified against what the source read
+BACKUP VERIFIED (hot backup): destination read-back matches what the source read; the online source was not audited
+RESTORE VERIFIED (hot backup): persisted destination matches what the online source sent
 ```
 
 Il piano mostra `mode=HotSnapshot`. Una destinazione avviata senza
 `--hot-backup` lo rifiuta in preflight (codice `3`) con `the source ran as a hot
 backup (online, not audited for immutability); pass --hot-backup to the
-destination to accept a copy of its snapshot`, prima di scrivere qualsiasi
+destination to accept a copy of an online source`, prima di scrivere qualsiasi
 cosa. Una build precedente a questa funzione non riconosce il piano e lo
 rifiuta.
 
-`--hot-backup` esiste solo per PostgreSQL: sugli altri moduli è un errore di
-configurazione (codice `2`), perché nessuno di loro sa leggere uno snapshot
-coerente di una sorgente in linea.
+PostgreSQL è l'unico modulo con uno snapshot: con `--hot-backup` non salta mai
+un elemento. Gli altri moduli accettano lo stesso flag con garanzie diverse
+(copia elemento per elemento, gli elementi cambiati durante la lettura saltati):
+vedi [MongoDB](04-mongodb.md#backup-a-caldo---hot-backup),
+[filesystem](05-filesystem.md#backup-a-caldo---hot-backup) e
+[S3](06-s3.md#backup-a-caldo---hot-backup).
 
 ## Oggetti che fanno fallire l'analisi (di proposito)
 

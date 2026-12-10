@@ -45,7 +45,7 @@ pub(crate) fn fingerprint_tree(
     progress: Option<&Progress>,
 ) -> Result<(String, FilesystemPlan)> {
     let root = checked_root(params, Phase::Analyze)?;
-    let plan = crate::walk::collect(&root, crate::walk::Atime::of_source(params))?;
+    let plan = crate::walk::collect(&root, crate::walk::Atime::of_source(params), false)?;
     let digest = fingerprint_walked(params, &root, &plan, jobs, segment_bytes, progress)?;
     Ok((digest, plan))
 }
@@ -201,7 +201,12 @@ pub(crate) fn scan_tree(
     let (mut in_segment, mut cost, mut total_cost, mut entries) = (0_usize, 0_u64, 0_u64, 0_u64);
     let mut bounds = Vec::new();
     let mut pending: Option<String> = None;
-    let mut links = crate::walk::Links::default();
+    // A hot backup's layout is read once, to cut the run, and never compared:
+    // its walk takes the tree as it finds it.
+    let mut links = crate::walk::Links {
+        live: params.hot_backup,
+        ..Default::default()
+    };
     crate::walk::walk(
         &root,
         crate::walk::Atime::of_source(params),
@@ -269,10 +274,33 @@ pub(crate) fn fingerprint_segment(
         crate::walk::Atime::of_source(params),
         Some(range),
         Some(&layout.hardlinks),
+        false,
     )?;
     plan.context = context_of(&root, &plan)?;
     let digest = fingerprint_walked(params, &root, &plan, jobs, SEGMENT_BYTES, progress)?;
     Ok((digest, plan))
+}
+
+/// The walk of segment `range` of a hot backup's `layout`, with its context:
+/// what [`fingerprint_segment`] walks, taken as the tree is found and hashing
+/// nothing.
+pub(crate) fn walk_live_segment(
+    params: &FilesystemParams,
+    layout: &TreeLayout,
+    range: &crate::PathRange,
+) -> Result<FilesystemPlan> {
+    let root = checked_root(params, Phase::Analyze)?;
+    let mut plan = crate::walk::collect_range(
+        &root,
+        crate::walk::Atime::of_source(params),
+        Some(range),
+        Some(&layout.hardlinks),
+        true,
+    )?;
+    // A directory above the segment removed or replaced meanwhile takes the
+    // segment's context with it; the entries below it went too.
+    plan.context = context_of(&root, &plan).unwrap_or_default();
+    Ok(plan)
 }
 
 /// The directories above a segment's entries that lie outside it: the

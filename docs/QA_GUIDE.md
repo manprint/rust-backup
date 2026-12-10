@@ -241,14 +241,28 @@ whole transfer, slowed with `--max-rate` so writes land between one table's
 `COPY` and the next. The restore must carry both hot-backup headlines with one
 commitment, every child must have its parent and no sequence may be behind its
 table; the same writes under a cold backup must still end in exit `6`, a
-destination without the flag must refuse the plan (exit `3`), and a module that
-cannot take a snapshot must refuse the flag (exit `2`).
+and a destination without the flag must refuse the plan (exit `3`).
 
 ```bash
 bash e2e/postgres_hot_backup.sh 16
 ```
 
 In CI this is the job `postgres-hot-backup` (`timeout-minutes: 40`).
+
+The other modules have no snapshot: a hot backup copies each item as it is when
+it is read and skips one found changed or removed by then. `e2e/hot_backup_test.sh`
+runs a writer against a filesystem tree (appends, removals, new files), an S3
+bucket (rewrites, removals, new objects) and a MongoDB database (inserts,
+updates, deletes) for a whole run cut into segments. Both peers must exit `0`
+with one hot-backup commitment, the skipped items must be named and counted,
+every restored file or object must be a state the source really held, and the
+same writes under a cold backup must still end in exit `6`.
+
+```bash
+bash e2e/hot_backup_test.sh
+```
+
+In CI this is the job `hot-backup` (`timeout-minutes: 40`).
 
 Every published MongoDB 8 image refuses to start on Linux 6.19 and newer
 (SERVER-121912). On such a kernel `e2e/mongodb_matrix.sh` prints a `NOTE` and
