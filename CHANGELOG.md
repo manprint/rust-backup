@@ -1,6 +1,16 @@
 # Changelog
 
-## Unreleased
+## 1.3.0 — release (2026-12-10)
+
+Minor release for sources that stay online. `--hot-backup`, until now
+PostgreSQL only, works on every module: MongoDB, S3 and the filesystem
+can be backed up while their application keeps writing. The immutability
+audit is skipped, and an S3 object or a file replaced, resized or removed
+while it is copied is skipped — named, counted by both peers, not in the
+copy — instead of failing the run; everything copied is verified as
+strictly as in a cold run. A new data frame (`ItemSkipped`) carries the
+skip, so a hot run of these modules needs 1.3.0 on both peers; cold runs
+are unchanged and interoperate with 1.2.x. No exit code changes.
 
 ### Added
 
