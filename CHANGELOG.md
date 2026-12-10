@@ -15,6 +15,13 @@
   destination to connect to the channel and open the plan stream of segment
   1/7`, the plan counts as ready, and the log line says to start the
   destination and that `RUST_BACKUP_PLAN_TIMEOUT` (600 s) bounds the wait.
+  Checked on every module, cold and hot: PostgreSQL, MongoDB and runs that
+  fit one plan already waited as a handshake.
+
+### Changed
+
+- **deploy:** the kit and the container examples of the usage guide pin
+  `1.3.1`.
 
 ## 1.3.0 — release (2026-12-10)
 
