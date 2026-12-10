@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased
+## 1.3.3 — release (2026-12-10)
+
+Patch release for the end of a run. A destination that had verified its
+restore could fail and roll it back when the source's final close was lost on
+the network; it now keeps the certified restore, and the source waits for the
+destination before exiting so its close is delivered. No option, wire frame,
+plan format or exit code changes: peers interoperate with 1.3.x in both
+directions.
 
 ### Fixed
 
