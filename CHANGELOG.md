@@ -47,6 +47,8 @@
   An older destination refuses the first segment before anything is written,
   and the source names the reason. Every run that fits one plan is unchanged
   on the wire and interoperates with 1.1.x.
+- **deploy:** the kit and the container examples of the usage guide pin
+  `1.2.0`.
 
 ### Fixed
 
