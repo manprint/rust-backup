@@ -14,6 +14,8 @@
   RELEASE.2022-09-17 (single drive, 4 busy vCPUs, 21 ms) serving an Odoo
   filestore of 330 000 objects: full listing 190 s → 119 s, `plan` 807 s →
   532 s; that server is I/O-bound, so the gain is what it allows.
+- **deploy:** the kit and the container examples of the usage guide pin
+  `1.2.1`.
 
 ### Fixed
 
