@@ -739,6 +739,7 @@ enum OutgoingPlan<'a> {
         carriers: u32,
         separate_data_streams: bool,
         peer_progress: bool,
+        decision_progress: bool,
     },
 }
 
@@ -753,6 +754,7 @@ pub async fn send_plan<S: DuplexStream>(
         carriers: carriers.clamp(1, u32::MAX as usize) as u32,
         separate_data_streams: true,
         peer_progress: true,
+        decision_progress: true,
     };
     let body = wire::encode_frame(&frame, Phase::Connect)?;
     if body.len() > wire::PLAN_FRAME_LIMIT {
@@ -849,6 +851,7 @@ fn received_plan(frame: Option<ControlFrame>) -> Result<ReceivedPlan> {
             carriers,
             separate_data_streams,
             peer_progress,
+            decision_progress,
         }) => {
             validate_plan_format(&p)?;
             validate_plan_bounds(&p)?;
@@ -857,6 +860,7 @@ fn received_plan(frame: Option<ControlFrame>) -> Result<ReceivedPlan> {
                 carriers: carriers.max(1),
                 separate_data_streams,
                 peer_progress,
+                decision_progress,
             })
         }
         Some(ControlFrame::Abort { reason }) => Err(BackupError::PlanRejected(reason)),
@@ -917,6 +921,9 @@ pub struct ReceivedPlan {
     pub separate_data_streams: bool,
     /// The source renders `PeerProgress` frames.
     pub peer_progress: bool,
+    /// The source takes `PeerProgress` frames before the `PlanAck` too, so
+    /// the destination may keep the stream alive while its operator decides.
+    pub decision_progress: bool,
 }
 
 /// What the source learns from an accepting `PlanAck`.
@@ -992,7 +999,46 @@ pub async fn send_ack<S: DuplexStream>(
 
 /// Source: await the destination's decision.
 pub async fn recv_ack<S: DuplexStream>(ctrl: &mut S) -> Result<AcceptedPlan> {
-    match wire::recv_frame::<_, ControlFrame>(ctrl).await? {
+    accepted_plan(wire::recv_frame::<_, ControlFrame>(ctrl).await?)
+}
+
+/// Source: await the destination's decision, taking the progress lines a
+/// destination sends while its operator decides at a prompt.
+///
+/// Each line is handed to `on_progress` and restarts the `idle` budget, so a
+/// destination waits on its operator for as long as it takes while it stays
+/// alive; one that goes silent for `idle` — a destination before 1.3.2 at its
+/// prompt, a dead one — fails the wait.
+pub async fn recv_ack_waiting<S: DuplexStream>(
+    ctrl: &mut S,
+    idle: std::time::Duration,
+    on_progress: &mut (dyn FnMut(&str) + Send),
+) -> Result<AcceptedPlan> {
+    loop {
+        let frame = tokio::time::timeout(idle, wire::recv_frame::<_, ControlFrame>(ctrl))
+            .await
+            .map_err(|_| {
+                BackupError::phase(
+                    Phase::Connect,
+                    format!(
+                        "plan exchange timed out waiting for destination PlanAck: the \
+                         destination sent nothing for {} s (RUST_BACKUP_PLAN_TIMEOUT). A \
+                         destination before 1.3.2 waiting for its operator at a prompt sends \
+                         nothing: answer it in time, or start it with --yes and, for an \
+                         overwrite, --confirm-overwrite",
+                        idle.as_secs()
+                    ),
+                )
+            })??;
+        match frame {
+            Some(ControlFrame::PeerProgress { line, .. }) => on_progress(&line),
+            other => return accepted_plan(other),
+        }
+    }
+}
+
+fn accepted_plan(frame: Option<ControlFrame>) -> Result<AcceptedPlan> {
+    match frame {
         Some(ControlFrame::PlanAck {
             accepted: true,
             carriers,
@@ -1109,6 +1155,7 @@ mod tests {
                 carriers: 4,
                 separate_data_streams: true,
                 peer_progress: true,
+                decision_progress: true,
             },
             Phase::Connect,
         )
@@ -1119,6 +1166,7 @@ mod tests {
                 carriers: 4,
                 separate_data_streams: true,
                 peer_progress: true,
+                decision_progress: true,
             },
             Phase::Connect,
         )

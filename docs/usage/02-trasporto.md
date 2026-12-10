@@ -133,9 +133,24 @@ Proceed with restore? [yes/no]
 
 In esecuzioni non interattive serve `--yes` (o `auto_accept: true` nello YAML).
 Senza, cron, systemd e `docker run` senza `-i` hanno lo stdin chiuso, quindi il
-piano viene rifiutato (exit code `4`). Uno stdin aperto a cui nessuno risponde
-tiene invece la destinazione in attesa, e la sorgente rinuncia dopo
-`RUST_BACKUP_PLAN_TIMEOUT`.
+piano viene rifiutato (exit code `4`).
+
+Mentre il prompt è aperto (questo e quello dell'overwrite, più sotto) la
+destinazione è nella fase `confirm:` e **non stampa righe di avanzamento**, così
+la domanda resta l'ultima cosa sullo schermo. L'operatore ha tutto il tempo che
+serve: dalla 1.3.2, con **entrambi i lati 1.3.2 o successivi**, la destinazione
+tiene viva l'attesa della sorgente, che lo mostra:
+
+```text
+handshake: plan sent; waiting for the destination's decision; destination: confirm: waiting for the operator to type the destination's name at the prompt (--confirm-overwrite confirms it ahead of time), 2m10s in this stage
+```
+
+Se uno dei due lati è più vecchio, la sorgente aspetta la decisione al massimo
+`RUST_BACKUP_PLAN_TIMEOUT` (600 s) e poi rinuncia (exit code `7`); una
+destinazione 1.3.2 se ne accorge, chiude il prompt e lo dice (`the source stopped
+waiting while the plan awaited the operator's decision …`, exit code `7`), senza
+aver toccato nulla. Per non dipendere da nessuno davanti al terminale: `--yes`
+e, per un overwrite, `--confirm-overwrite`.
 
 ## Conferma dell'overwrite (`--overwrite`)
 
@@ -252,7 +267,7 @@ Un `-P` vince sul flag tipizzato corrispondente e sullo YAML.
 
 | Variabile | Default | Significato |
 |-----------|---------|-------------|
-| `RUST_BACKUP_PLAN_TIMEOUT` | `600` s | attesa dello scambio del piano con il peer, su entrambi i lati: la sorgente attende al massimo questo tempo che la destinazione apra il flusso del piano, poi la sua decisione. Se la controparte non si presenta entro questo tempo, il comando fallisce con il motivo |
+| `RUST_BACKUP_PLAN_TIMEOUT` | `600` s | attesa dello scambio del piano con il peer, su entrambi i lati: la sorgente attende al massimo questo tempo che la destinazione apra il flusso del piano, poi la sua decisione. Se la controparte non si presenta entro questo tempo, il comando fallisce con il motivo. Con entrambi i lati 1.3.2 o successivi, una destinazione ferma al prompt di conferma tiene viva l'attesa: l'operatore non ha limite di tempo |
 | `RUST_BACKUP_VERIFY_TIMEOUT` | `86400` s | attesa, lato sorgente, della verifica per rilettura fatta dalla destinazione. È separato dal tempo di trasferimento perché la rilettura è una seconda lettura completa del backend |
 
 Su dataset molto grandi il valore da alzare è quasi sempre il secondo.

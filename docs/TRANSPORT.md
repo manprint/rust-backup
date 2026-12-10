@@ -166,6 +166,21 @@ verdict never interleaves with a progress frame; the reads stay on the other
 half (one direction, one task). A peer missing the field never receives one:
 an older source would read the unknown frame as a protocol error.
 
+The same frames keep the wait for the `PlanAck` alive while the destination's
+operator decides at a prompt. The source offers `decision_progress=true` in
+`Plan` (1.3.2+); a destination that sees it sends `PeerProgress` every 2 seconds
+from the moment it asks its operator (stage `confirm`) until it writes the
+`PlanAck`, and each frame restarts the source's `RUST_BACKUP_PLAN_TIMEOUT` budget
+— an operator takes as long as they take, a dead destination still times out.
+Without the field (an older source) the destination sends nothing before the
+`PlanAck`. Either way the destination reads the control stream while it waits
+on the operator: the source sends nothing before the `PlanAck`, so its `Abort`
+or the stream closing ends the prompt with the reason (`the source stopped
+waiting while the plan awaited the operator's decision`) instead of leaving it
+open on a run that is already over. The read half and the write half (the
+progress task) live in two tasks, one direction each, and are joined back for
+the `PlanAck`.
+
 For a negotiated transfer, `item_id % carriers` selects exactly one carrier.
 Every data carrier identifies itself with a setup frame because relay accept
 order is not identity. The destination pulls items only in plan order from their

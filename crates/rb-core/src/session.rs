@@ -942,9 +942,16 @@ async fn source_run(
     progress.set_detail("plan sent; waiting for the destination's preflight checks and decision");
     info!("plan sent; waiting for the destination's preflight checks and decision");
     // recv_ack errors out (PlanRejected) without ever touching the source.
-    let accepted = exchange_timeout("destination PlanAck", channel::recv_ack(&mut stream))
-        .await
-        .map_err(|error| older_destination_hint(error, &plan))?;
+    // A destination whose operator decides at a prompt keeps the wait alive
+    // with its progress lines, for as long as the operator takes.
+    let view = progress.clone();
+    let accepted = channel::recv_ack_waiting(&mut stream, plan_exchange_timeout(), &mut |line| {
+        view.set_detail(&format!(
+            "plan sent; waiting for the destination's decision; destination: {line}"
+        ));
+    })
+    .await
+    .map_err(|error| older_destination_hint(error, &plan))?;
     let (peer_carriers, separate_data_streams) =
         (accepted.carriers, accepted.separate_data_streams);
     progress.set_stage(Stage::Transferring);
@@ -1777,6 +1784,7 @@ where
         carriers: source_requested_carriers,
         separate_data_streams,
         peer_progress,
+        decision_progress,
     } = received;
     // The control stream carries progress only when it carries no payload.
     let peer_progress = peer_progress && separate_data_streams;
@@ -1825,17 +1833,33 @@ where
     // 3. Decide: preflight must pass AND the review must approve — the
     // overwrite included, when the destination was opened with one.
     let overwrite = dest.overwrite_target();
-    // A later segment of a run the operator approved — overwrite included —
-    // is part of that decision: it is checked by its own preflight, not asked
-    // about again.
-    let approved = preflight.ok
-        && (previous.is_some()
-            || review(&PlanReview {
-                plan: &plan,
-                preflight: &preflight,
-                overwrite: overwrite.as_ref(),
-            })
-            .await);
+    let approved = if preflight.ok && previous.is_none() {
+        progress.begin_work(
+            Stage::Confirming,
+            if overwrite.is_some() {
+                "waiting for the operator to type the destination's name at the prompt \
+                 (--confirm-overwrite confirms it ahead of time)"
+            } else {
+                "waiting for the operator's yes/no at the prompt (--yes accepts ahead of time)"
+            },
+            0,
+            0,
+        );
+        let decision = review(&PlanReview {
+            plan: &plan,
+            preflight: &preflight,
+            overwrite: overwrite.as_ref(),
+        });
+        let (decided, returned) =
+            decide_while_the_source_waits(stream, decision, progress, decision_progress).await;
+        stream = returned;
+        decided?
+    } else {
+        // A later segment of a run the operator approved — overwrite included —
+        // is part of that decision: it is checked by its own preflight, not
+        // asked about again.
+        preflight.ok
+    };
     // The failed checks themselves, on both peers: the WARN lines above are on
     // the destination only, and the source learns the reason from this ack.
     let failed_checks = failed_check_summary(&preflight);
@@ -2313,6 +2337,70 @@ async fn destination_multi_verdict(
 /// returns it between two frames — a frame is never cut in half, since the next
 /// writer (the verdict) shares the stream. Without the negotiated capability it
 /// only holds the half and sends nothing.
+/// Wait for the operator's `decision` on the plan with the source watched.
+///
+/// An operator at a prompt takes as long as they take, and the source waits
+/// for the `PlanAck` meanwhile. With `keepalive` (the source takes progress
+/// lines before its `PlanAck`), this destination's progress lines keep that
+/// wait alive. Either way the control stream is read: the source sends
+/// nothing before the `PlanAck`, so anything that arrives — its `Abort`, the
+/// stream closing because it gave up or died — ends the decision with the
+/// reason instead of leaving the prompt open on a run that is already over.
+/// The stream is handed back whole for the `PlanAck`.
+async fn decide_while_the_source_waits<Fut>(
+    stream: Box<dyn crate::channel::DuplexStream>,
+    decision: Fut,
+    progress: &Progress,
+    keepalive: bool,
+) -> (Result<bool>, Box<dyn crate::channel::DuplexStream>)
+where
+    Fut: std::future::Future<Output = bool> + Send,
+{
+    let (mut read, write) = tokio::io::split(stream);
+    let forwarder = PeerProgressForwarder::start(write, progress.clone(), keepalive);
+    // One task per direction: this one reads, the forwarder writes. The read
+    // is dropped mid-frame only if the decision lands while a frame the
+    // source should never send is arriving; the run then fails on the next
+    // read of that stream anyway.
+    let decided = tokio::select! {
+        biased;
+        decided = decision => Ok(decided),
+        frame = wire::recv_frame::<_, ControlFrame>(&mut read) => Err(source_left_the_decision(frame)),
+    };
+    let write = match forwarder.stop().await {
+        Ok(write) => write,
+        Err(error) => {
+            // The write half is lost with the task: the stream cannot carry
+            // the PlanAck, so the run ends here with why.
+            let (empty, _) = tokio::io::duplex(1);
+            let empty: Box<dyn crate::channel::DuplexStream> = Box::new(empty);
+            return (Err(error), empty);
+        }
+    };
+    (decided, read.unsplit(write))
+}
+
+/// Why the source stopped waiting for the decision, from what it sent.
+fn source_left_the_decision(frame: Result<Option<ControlFrame>>) -> BackupError {
+    let why = match frame {
+        Ok(Some(ControlFrame::Abort { reason })) => format!("it aborted: {reason}"),
+        Ok(None) => "it closed the plan stream (a source waits at most \
+                     RUST_BACKUP_PLAN_TIMEOUT, 600 s by default, for the decision unless both \
+                     peers are 1.3.2 or later)"
+            .to_string(),
+        Ok(Some(other)) => format!("it sent {other:?} before the decision"),
+        Err(error) => format!("the plan stream failed: {error}"),
+    };
+    BackupError::phase(
+        Phase::Connect,
+        format!(
+            "the source stopped waiting while the plan awaited the operator's decision: {why}; \
+             nothing was applied. Answer the prompt sooner, or confirm ahead of time with --yes \
+             (and --confirm-overwrite for an overwrite)"
+        ),
+    )
+}
+
 struct PeerProgressForwarder {
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<tokio::io::WriteHalf<Box<dyn crate::channel::DuplexStream>>>,

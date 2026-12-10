@@ -113,6 +113,12 @@ pub enum ControlFrame {
         /// unknown frame as a protocol error.
         #[serde(default)]
         peer_progress: bool,
+        /// The source takes `PeerProgress` frames while it waits for the
+        /// `PlanAck`, each restarting its wait: the destination then keeps the
+        /// stream alive while its operator decides at a prompt. False on
+        /// peers before 1.3.2, which read such a frame as a protocol error.
+        #[serde(default)]
+        decision_progress: bool,
     },
     /// Destination → Source: accept/reject decision (async-accept mode).
     PlanAck {
@@ -403,6 +409,7 @@ mod tests {
                 carriers,
                 separate_data_streams,
                 peer_progress,
+                decision_progress,
                 ..
             } => {
                 assert_eq!(carriers, 1);
@@ -410,6 +417,10 @@ mod tests {
                 assert!(
                     !peer_progress,
                     "a legacy source must never get PeerProgress"
+                );
+                assert!(
+                    !decision_progress,
+                    "a legacy source must never get PeerProgress before its PlanAck"
                 );
             }
             other => panic!("expected Plan, got {other:?}"),

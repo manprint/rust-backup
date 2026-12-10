@@ -182,6 +182,14 @@ impl SessionBoard {
         }
     }
 
+    /// Whether a destination of this session is waiting at a prompt for its
+    /// operator's decision.
+    fn prompting(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.progress.stage() == Stage::Confirming)
+    }
+
     /// Log the settled-plans line once and the status block every
     /// [`STATUS_INTERVAL`] until the returned task is aborted.
     pub fn spawn_monitor(&self) -> tokio::task::JoinHandle<()> {
@@ -204,7 +212,12 @@ impl SessionBoard {
                             }
                         }
                     }
-                    _ = status.tick() => tracing::info!("{}", board.status()),
+                    // Not over an open prompt: the block would scroll it away.
+                    _ = status.tick() => {
+                        if !board.prompting() {
+                            tracing::info!("{}", board.status());
+                        }
+                    }
                 }
             }
         })

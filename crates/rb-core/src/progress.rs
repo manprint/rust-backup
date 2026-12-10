@@ -32,7 +32,7 @@ pub enum Stage {
     Auditing = 1,
     /// Reading the source catalog and building the plan.
     Analyzing = 2,
-    /// Destination preflight checks and the operator's decision.
+    /// Destination preflight checks.
     Preflight = 3,
     /// Payload bytes are moving.
     Transferring = 4,
@@ -46,6 +46,10 @@ pub enum Stage {
     /// The source's plan is ready; it waits for the destination to connect,
     /// run its preflight checks and accept or refuse the plan.
     Handshake = 8,
+    /// The destination's operator decides on the plan at a prompt (the plan,
+    /// or the overwrite confirmation). A terminal reporter stays quiet here,
+    /// so the prompt is not scrolled away.
+    Confirming = 9,
 }
 
 impl Stage {
@@ -59,6 +63,7 @@ impl Stage {
             6 => Stage::Verifying,
             7 => Stage::AwaitingPeer,
             8 => Stage::Handshake,
+            9 => Stage::Confirming,
             _ => Stage::Connecting,
         }
     }
@@ -75,6 +80,7 @@ impl Stage {
             Stage::Verifying => "verify",
             Stage::AwaitingPeer => "waiting",
             Stage::Handshake => "handshake",
+            Stage::Confirming => "confirm",
         }
     }
 }
@@ -200,6 +206,14 @@ impl Snapshot {
             }
             Stage::Preflight => {
                 format!("preflight: checking the plan against the destination, {since}")
+            }
+            Stage::Confirming => {
+                let what = if self.detail.is_empty() {
+                    "waiting for the operator's answer at the prompt"
+                } else {
+                    self.detail.as_str()
+                };
+                format!("confirm: {what}, {since}")
             }
             Stage::Transferring => {
                 // The plan's byte total is an estimate (PostgreSQL plans from

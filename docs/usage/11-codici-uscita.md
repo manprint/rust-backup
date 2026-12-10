@@ -85,6 +85,8 @@ di righe che non torna lo fa diventare `5`. Il dettaglio delle righe è in
 | `the source ran as a hot backup (online, not audited for immutability); pass --hot-backup to the destination …` | `3` | la sorgente ha fatto un backup a caldo e la destinazione non l'ha accettato: aggiungere `--hot-backup` alla destinazione |
 | `--hot-backup is not supported by the … module` | `2` | `--hot-backup` passato a un modulo che non lo supporta (tutti e quattro i moduli inclusi lo supportano) |
 | `hot backup: the connection holding the snapshot of database '…' was lost; restart the backup` | `7` | durante un backup a caldo è caduta la connessione che teneva lo snapshot: ripetere |
+| `plan exchange timed out waiting for destination PlanAck: the destination sent nothing for … s` | `7` | sorgente: la destinazione non ha deciso entro `RUST_BACKUP_PLAN_TIMEOUT`, di solito perché è una versione precedente alla 1.3.2 ferma al prompt di conferma. Rispondere in tempo, oppure `--yes` (e `--confirm-overwrite`) sulla destinazione |
+| `the source stopped waiting while the plan awaited the operator's decision …` | `7` | destinazione: la sorgente ha rinunciato (o è caduta) mentre il prompt di conferma era aperto; nulla è stato applicato. Con entrambi i lati 1.3.2 la sorgente aspetta l'operatore senza limite |
 | `interrupted by SIGINT/SIGTERM` | `1` | esecuzione interrotta: nulla è certificato. Il file attivo (filesystem) e i database/collection creati dal ripristino (postgres, mongodb) vengono rimossi prima dell'uscita (attesa max 30 s; un secondo segnale esce subito e può lasciare un ripristino parziale) |
 
 ## Diagnostica passo per passo

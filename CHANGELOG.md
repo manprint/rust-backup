@@ -1,5 +1,35 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A destination waiting for its operator lost the run after ten minutes,
+  and then hung.** At the confirmation prompt (`Proceed with restore?`, or the
+  destination's name to type for `--overwrite`) the destination had no
+  deadline, but the source waited for the decision only
+  `RUST_BACKUP_PLAN_TIMEOUT` (600 s) and then failed with `plan exchange timed
+  out waiting for destination PlanAck`. The destination never noticed and kept
+  its prompt open until interrupted. Its progress line printed every 5 s
+  scrolled the prompt away, and it said `preflight: checking the plan against
+  the destination` while nothing was being checked. Reported on a hot S3 run
+  whose destination ran `--overwrite` without `--confirm-overwrite`.
+  - New stage `confirm:` while the prompt is open. The terminal reporter, and
+    a session's status block, print nothing over it.
+  - The source offers `decision_progress` in its `Plan` (an optional field,
+    ignored by older peers). A destination that sees it sends its progress
+    line every 2 s until it decides, and each line restarts the source's wait.
+    The operator takes as long as they take, the source shows
+    `destination: confirm: waiting for the operator …`, and a dead destination
+    still times out.
+  - The destination reads the control stream while it waits on its operator.
+    A source that gives up or dies ends the prompt at once with `the source
+    stopped waiting while the plan awaited the operator's decision …` (exit 7),
+    with nothing applied.
+  - A source whose wait still runs out (a destination before 1.3.2) says why:
+    `the destination sent nothing for … s`, and to answer in time or use
+    `--yes` / `--confirm-overwrite`.
+
 ## 1.3.1 — release (2026-12-10)
 
 Patch release. A source larger than one plan (S3, filesystem) that waits

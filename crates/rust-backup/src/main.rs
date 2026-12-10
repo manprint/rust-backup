@@ -1047,7 +1047,13 @@ impl ProgressReporter {
                 poll.tick().await;
                 let now = std::time::Instant::now();
                 let snapshot = task_progress.snapshot();
-                if now < next_line {
+                // A prompt is open: a line every few seconds would scroll it
+                // away, and the operator would not see what is asked.
+                let prompting = snapshot.stage == rb_core::progress::Stage::Confirming;
+                if now < next_line || prompting {
+                    if prompting {
+                        next_line = now + PROGRESS_INTERVAL;
+                    }
                     state.observe(&snapshot, now);
                     continue;
                 }
