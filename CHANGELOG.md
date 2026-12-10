@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased
+## 1.3.1 — release (2026-12-10)
+
+Patch release. A source larger than one plan (S3, filesystem) that waits
+for its destination now says so — `handshake: run laid out (N segments);
+waiting for the destination …` — instead of showing the analysis or audit
+stage for up to ten minutes, and a session's board announces its plan as
+ready. No option, plan format, wire format or exit code changes;
+compatible with 1.3.0 peers.
 
 ### Fixed
 
