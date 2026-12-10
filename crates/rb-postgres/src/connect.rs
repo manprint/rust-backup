@@ -26,6 +26,18 @@ use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
 use crate::PostgresParams;
 
+/// The TLS crypto provider of every connection this crate makes: *ring*.
+///
+/// rustls 0.23.48 deprecated `ring::default_provider` because *ring* offers no
+/// post-quantum key exchange; it is otherwise unchanged and still supported.
+/// Moving to a provider with post-quantum key exchange (aws-lc-rs) adds a C
+/// toolchain to every build, the musl cross builds included, and is a
+/// separate decision; until then the provider is built here, in one place.
+#[allow(deprecated)]
+pub(crate) fn crypto_provider() -> tokio_rustls::rustls::crypto::CryptoProvider {
+    tokio_rustls::rustls::crypto::ring::default_provider()
+}
+
 /// Minimum supported PostgreSQL major version (logical backup relies on v10+
 /// catalog shape: `pg_sequence`, single-number majors, etc.).
 pub const MIN_PG_MAJOR: u32 = 10;
@@ -1058,20 +1070,18 @@ fn opportunistic_tls() -> Result<MakeRustlsConnect> {
         }
 
         fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-            tokio_rustls::rustls::crypto::ring::default_provider()
+            crypto_provider()
                 .signature_verification_algorithms
                 .supported_schemes()
         }
     }
 
-    let cfg = ClientConfig::builder_with_provider(std::sync::Arc::new(
-        tokio_rustls::rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|e| BackupError::phase_src(Phase::Connect, "configure PostgreSQL TLS", e))?
-    .dangerous()
-    .with_custom_certificate_verifier(std::sync::Arc::new(Unauthenticated))
-    .with_no_client_auth();
+    let cfg = ClientConfig::builder_with_provider(std::sync::Arc::new(crypto_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| BackupError::phase_src(Phase::Connect, "configure PostgreSQL TLS", e))?
+        .dangerous()
+        .with_custom_certificate_verifier(std::sync::Arc::new(Unauthenticated))
+        .with_no_client_auth();
     Ok(MakeRustlsConnect::new(cfg))
 }
 
@@ -1095,13 +1105,11 @@ fn postgres_tls(params: &PostgresParams) -> Result<MakeRustlsConnect> {
         }
         roots.add_parsable_certificates(certs);
     }
-    let cfg = ClientConfig::builder_with_provider(std::sync::Arc::new(
-        tokio_rustls::rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|e| BackupError::phase_src(Phase::Connect, "configure PostgreSQL TLS", e))?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let cfg = ClientConfig::builder_with_provider(std::sync::Arc::new(crypto_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| BackupError::phase_src(Phase::Connect, "configure PostgreSQL TLS", e))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     Ok(MakeRustlsConnect::new(cfg))
 }
 

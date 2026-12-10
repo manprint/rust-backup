@@ -23,6 +23,18 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::shared::tune_tcp;
 
+/// The TLS crypto provider of every connection this crate makes: *ring*.
+///
+/// rustls 0.23.48 deprecated `ring::default_provider` because *ring* offers no
+/// post-quantum key exchange; it is otherwise unchanged and still supported.
+/// Moving to a provider with post-quantum key exchange (aws-lc-rs) adds a C
+/// toolchain to every build, the musl cross builds included, and is a
+/// separate decision; until then the provider is built here, in one place.
+#[allow(deprecated)]
+pub fn crypto_provider() -> tokio_rustls::rustls::crypto::CryptoProvider {
+    tokio_rustls::rustls::crypto::ring::default_provider()
+}
+
 pub const CONTROL_PORT: u16 = 7835;
 const NETWORK_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -49,14 +61,13 @@ pub fn server_tls_from_pem(cert_pem: &[u8], key_pem: &[u8]) -> Result<TlsAccepto
     );
     let key =
         PrivateKeyDer::from_pem_slice(key_pem).context("failed to parse TLS private-key PEM")?;
-    let config = tokio_rustls::rustls::ServerConfig::builder_with_provider(Arc::new(
-        tokio_rustls::rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .context("failed to configure TLS protocol versions")?
-    .with_no_client_auth()
-    .with_single_cert(certs, key)
-    .context("invalid TLS certificate/key pair")?;
+    let config =
+        tokio_rustls::rustls::ServerConfig::builder_with_provider(Arc::new(crypto_provider()))
+            .with_safe_default_protocol_versions()
+            .context("failed to configure TLS protocol versions")?
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .context("invalid TLS certificate/key pair")?;
     Ok(TlsAcceptor::from(Arc::new(config)))
 }
 
@@ -207,13 +218,13 @@ pub async fn connect_with_timeout(host: &str, port: u16) -> Result<TcpStream> {
 fn default_client_config() -> Result<ClientConfig> {
     let mut root_store = RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    Ok(ClientConfig::builder_with_provider(Arc::new(
-        tokio_rustls::rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .context("failed to configure TLS protocol versions")?
-    .with_root_certificates(root_store)
-    .with_no_client_auth())
+    Ok(
+        ClientConfig::builder_with_provider(Arc::new(crypto_provider()))
+            .with_safe_default_protocol_versions()
+            .context("failed to configure TLS protocol versions")?
+            .with_root_certificates(root_store)
+            .with_no_client_auth(),
+    )
 }
 
 fn insecure_client_config() -> Result<ClientConfig> {
@@ -251,20 +262,20 @@ fn insecure_client_config() -> Result<ClientConfig> {
         }
 
         fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-            tokio_rustls::rustls::crypto::ring::default_provider()
+            crypto_provider()
                 .signature_verification_algorithms
                 .supported_schemes()
         }
     }
 
-    Ok(ClientConfig::builder_with_provider(Arc::new(
-        tokio_rustls::rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .context("failed to configure TLS protocol versions")?
-    .dangerous()
-    .with_custom_certificate_verifier(Arc::new(InsecureVerifier))
-    .with_no_client_auth())
+    Ok(
+        ClientConfig::builder_with_provider(Arc::new(crypto_provider()))
+            .with_safe_default_protocol_versions()
+            .context("failed to configure TLS protocol versions")?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(InsecureVerifier))
+            .with_no_client_auth(),
+    )
 }
 
 #[cfg(test)]

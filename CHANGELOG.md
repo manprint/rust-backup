@@ -6,8 +6,8 @@ Patch release. A source larger than one plan (S3, filesystem) that waits
 for its destination now says so — `handshake: run laid out (N segments);
 waiting for the destination …` — instead of showing the analysis or audit
 stage for up to ten minutes, and a session's board announces its plan as
-ready. No option, plan format, wire format or exit code changes;
-compatible with 1.3.0 peers.
+ready. The MongoDB driver moves to 3.11.0. No option, plan format, wire
+format or exit code changes; compatible with 1.3.0 peers.
 
 ### Fixed
 
@@ -29,6 +29,12 @@ compatible with 1.3.0 peers.
 
 - **deploy:** the kit and the container examples of the usage guide pin
   `1.3.1`.
+- **deps:** `mongodb` 3.10.2 → 3.11.0, which needs `rustls` 0.23.48. That
+  release deprecates the *ring* crypto provider (it has no post-quantum key
+  exchange); TLS keeps using it, unchanged, built in one place per crate
+  (`rb_transport::transport::crypto_provider`, `rb-postgres`). A provider with
+  post-quantum key exchange (aws-lc-rs) needs a C toolchain in every build and
+  is left as a separate decision.
 
 ## 1.3.0 — release (2026-12-10)
 
