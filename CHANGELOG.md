@@ -47,6 +47,8 @@
 - **Compatibility:** a hot plan of MongoDB, S3 or the filesystem needs this
   release on both peers; an older destination refuses it before writing
   anything. Cold runs are unchanged and interoperate with 1.2.x.
+- **deploy:** the kit and the container examples of the usage guide pin
+  `1.3.0`.
 - **e2e:** T-PG-HOT drops HOT-04 (`--hot-backup` on the filesystem module was a
   configuration error; it is now supported).
 
