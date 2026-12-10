@@ -12,7 +12,7 @@ use nix::fcntl::{open, OFlag};
 use nix::sys::stat::Mode;
 use rb_core::error::{BackupError, Phase, Result};
 
-use crate::{FilesystemEntry, FilesystemParams, FilesystemPlan};
+use crate::{FilesystemEntry, FilesystemParams, FilesystemPlan, PathRange};
 
 /// How the walk treats the access times of the directories it lists. Listing
 /// a directory reads it, and the kernel moves the access time of a directory
@@ -105,9 +105,33 @@ pub(crate) fn at_root(root: &Path, path: &str, phase: Phase) -> Result<PathBuf> 
 }
 
 pub(crate) fn collect(root: &Path, atime: Atime) -> Result<FilesystemPlan> {
+    collect_range(root, atime, None, None)
+}
+
+/// Hard-linked files seen so far, by `(device, inode)`: the path the walk met
+/// first, which every other path of the inode becomes a `hardlink` entry to.
+pub(crate) type Hardlinks = HashMap<(u64, u64), String>;
+
+/// The entries of `range` (the whole tree when `None`), as [`collect`] lists
+/// them. `seed` names the first path of known hard-linked inodes: a
+/// multi-link file whose inode it names under another path becomes a
+/// `hardlink` entry to that path, even when the path lies outside the range —
+/// a segment's hard links to a file of an earlier segment.
+pub(crate) fn collect_range(
+    root: &Path,
+    atime: Atime,
+    range: Option<&PathRange>,
+    seed: Option<&Hardlinks>,
+) -> Result<FilesystemPlan> {
     let mut entries = Vec::new();
-    let mut hardlinks = HashMap::new();
-    visit(root, Path::new(""), 0, atime, &mut entries, &mut hardlinks)?;
+    let mut links = Links {
+        seed,
+        seen: Hardlinks::new(),
+    };
+    walk(root, atime, range, &mut links, &mut |entry, _| {
+        entries.push(entry);
+        Ok(())
+    })?;
     entries.sort_by(|a, b| a.path.cmp(&b.path));
     let total_bytes = entries
         .iter()
@@ -119,7 +143,46 @@ pub(crate) fn collect(root: &Path, atime: Atime) -> Result<FilesystemPlan> {
         entries,
         total_bytes,
         ownership_note: "uid/gid are restored only when destination has root or CAP_CHOWN".into(),
+        range: range.cloned(),
+        context: Vec::new(),
     })
+}
+
+/// What the walk hands each entry to: the entry and the `lstat` it came from.
+pub(crate) type Visitor<'a> = dyn FnMut(FilesystemEntry, &fs::Metadata) -> Result<()> + 'a;
+
+/// Walk the tree under `root` — limited to `range` when given — and hand every
+/// entry to `out`, in walk order: a directory, then everything below it, then
+/// its next sibling, siblings in byte order of their names. That is `Path`'s
+/// own order, so the entries arrive sorted by it, and a range is a contiguous
+/// run of them. A subtree that cannot reach the range is not listed at all, and
+/// a name outside it is not even `lstat`ed unless it may be a directory that
+/// leads into the range.
+pub(crate) fn walk(
+    root: &Path,
+    atime: Atime,
+    range: Option<&PathRange>,
+    links: &mut Links<'_>,
+    out: &mut Visitor<'_>,
+) -> Result<()> {
+    visit(root, Path::new(""), 0, atime, range, links, out)
+}
+
+/// The hard-link bookkeeping of one walk: the inodes it met itself, and the
+/// first paths it was told of beforehand, which win.
+#[derive(Default)]
+pub(crate) struct Links<'a> {
+    pub(crate) seed: Option<&'a Hardlinks>,
+    pub(crate) seen: Hardlinks,
+}
+
+impl Links<'_> {
+    /// The first path of inode `key`, if one is known.
+    fn first(&self, key: &(u64, u64)) -> Option<&String> {
+        self.seed
+            .and_then(|seed| seed.get(key))
+            .or_else(|| self.seen.get(key))
+    }
 }
 
 fn visit(
@@ -127,8 +190,9 @@ fn visit(
     rel: &Path,
     depth: usize,
     atime: Atime,
-    entries: &mut Vec<FilesystemEntry>,
-    hardlinks: &mut HashMap<(u64, u64), String>,
+    range: Option<&PathRange>,
+    hardlinks: &mut Links<'_>,
+    out: &mut Visitor<'_>,
 ) -> Result<()> {
     // `root.join("")` would add a trailing slash to every message about the root.
     let dir = if rel.as_os_str().is_empty() {
@@ -171,14 +235,30 @@ fn visit(
         // mangled — so it passed. The plan carries names as UTF-8, so a name
         // that is not UTF-8 is refused here instead.
         let child_rel = require_utf8(&child_rel, &path, "name")?;
+        let (in_range, below) = match (range, child_rel.to_str()) {
+            (Some(range), Some(name)) => (range.contains(name), range.reaches_below(name)),
+            _ => (true, true),
+        };
+        if !in_range && !below {
+            continue;
+        }
         let meta = fs::symlink_metadata(&path).map_err(|e| io_error(Phase::Analyze, &path, e))?;
         let file_type = meta.file_type();
         let mut entry = entry_from_meta(&child_rel, &meta);
         if file_type.is_dir() {
             entry.kind = "dir".into();
-            entries.push(entry);
-            visit(root, &child_rel, depth + 1, atime, entries, hardlinks)?;
-        } else if file_type.is_symlink() {
+            if in_range {
+                out(entry, &meta)?;
+            }
+            if below {
+                visit(root, &child_rel, depth + 1, atime, range, hardlinks, out)?;
+            }
+            continue;
+        }
+        if !in_range {
+            continue;
+        }
+        if file_type.is_symlink() {
             entry.kind = "symlink".into();
             // readlink(2) touches the link's own access time and has no
             // `O_NOATIME`: recording a link target moves it (subject to the
@@ -190,26 +270,32 @@ fn visit(
                     .to_string_lossy()
                     .into_owned(),
             );
-            entries.push(entry);
+            out(entry, &meta)?;
         } else if file_type.is_file() {
             let key = (meta.dev(), meta.ino());
             if meta.nlink() > 1 {
-                if let Some(first) = hardlinks.get(&key) {
-                    entry.kind = "hardlink".into();
-                    entry.size = 0;
-                    entry.hardlink_to = Some(first.clone());
-                } else {
-                    hardlinks.insert(key, entry.path.clone());
+                match hardlinks.first(&key) {
+                    // A seeded walk knows this inode's first path already; the
+                    // entry at that path itself stays a file.
+                    Some(first) if *first != entry.path => {
+                        entry.kind = "hardlink".into();
+                        entry.size = 0;
+                        entry.hardlink_to = Some(first.clone());
+                    }
+                    Some(_) => {}
+                    None => {
+                        hardlinks.seen.insert(key, entry.path.clone());
+                    }
                 }
             }
-            entries.push(entry);
+            out(entry, &meta)?;
         } else if file_type.is_fifo() {
             // A FIFO carries no data: what has to survive is the node itself
             // plus its metadata. Whatever is queued inside it belongs to the
             // processes at either end, not to the filesystem.
             entry.kind = "fifo".into();
             entry.size = 0;
-            entries.push(entry);
+            out(entry, &meta)?;
         } else if file_type.is_char_device() || file_type.is_block_device() {
             entry.kind = if file_type.is_char_device() {
                 "chardev".into()
@@ -218,7 +304,7 @@ fn visit(
             };
             entry.size = 0;
             entry.rdev = Some(meta.rdev());
-            entries.push(entry);
+            out(entry, &meta)?;
         } else if file_type.is_socket() {
             // A unix socket exists only while a process holds it bound: the
             // inode can be recreated, but it would be a dead node that no
@@ -328,7 +414,7 @@ fn require_utf8(path: &Path, on_disk: &Path, what: &str) -> Result<PathBuf> {
     ))
 }
 
-fn entry_from_meta(rel: &Path, meta: &fs::Metadata) -> FilesystemEntry {
+pub(crate) fn entry_from_meta(rel: &Path, meta: &fs::Metadata) -> FilesystemEntry {
     FilesystemEntry {
         path: rel.to_string_lossy().into_owned(),
         kind: "file".into(),

@@ -156,6 +156,29 @@ Two properties matter as much as the content:
   (T-IMMUT-PANIC: `panic_in_stream_out_still_runs_the_after_audit`,
   `panic_with_mutated_fingerprint_reports_source_mutated`).
 
+### Segmented runs (filesystem, S3)
+
+A source larger than one plan (more than 100 000 entries or objects) runs as
+one run cut into segments (`rb_core::session::run_segmented_source`). The audit
+is then split in two levels, so that a run of millions of items is still
+measured as a whole without reading it all three more times:
+
+| Level | Filesystem | S3 | When |
+|-------|------------|----|------|
+| run fingerprint | metadata-only walk of the whole tree: per entry path, kind, size, mode, uid, gid, mtime, link targets, device number, **inode, link count and ctime**; prefix `rust-backup/fs-run-fingerprint/v1` | listing-only pass: per object key, size, ETag and last-modified time, plus the bucket policy; prefix `rust-backup/s3-run-fingerprint/v1` | before the first segment (the layout) and after the last — and on every failure path |
+| segment fingerprint | the single-run fingerprint of the segment's range, contents included, plus the metadata of the directories above it | the single-run fingerprint of the segment's key range (HEAD per object) | before and after each segment's transfer |
+
+The run fingerprint sees every write the single-run fingerprint sees, through
+a value the writer cannot choose: a file's ctime is moved by the kernel on
+every content or metadata change and no system call sets it back, and an S3
+write always yields a new ETag or last-modified time. A segment changed while
+it streams fails at its own audit; a change anywhere else — including a segment
+verified long before — fails at the run audit. Both are `SourceMutated`, exit
+`6`, and the destination certifies nothing (T-SEG*: `segment_test.rs`,
+`the_run_fingerprint_sees_a_rewrite_that_hides_its_mtime`; e2e: a byte flipped
+in an already-verified segment with its mtime put back, and an S3 object
+rewritten in an already-verified segment, both exit `6`).
+
 ## Least-privilege deployment
 
 The guards above are properties of this code. These recipes make the *server*

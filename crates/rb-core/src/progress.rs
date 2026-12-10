@@ -104,6 +104,9 @@ struct Inner {
     /// [`Stage::Handshake`]); never cleared, so a watcher that polls less often
     /// than the run moves on still sees that the plan was ready.
     plan_ready: AtomicBool,
+    /// The segment of a segmented run in progress, as `(index + 1, count)`;
+    /// `(0, 0)` outside one.
+    segment: Mutex<(u32, u32)>,
 }
 
 /// A consistent-enough copy of every counter, for rendering. The counters are
@@ -122,6 +125,8 @@ pub struct Snapshot {
     pub work_bytes_total: u64,
     pub detail: String,
     pub peer: Option<String>,
+    /// `(k, N)`: the run is in segment `k` of `N` of a segmented run.
+    pub segment: Option<(u32, u32)>,
 }
 
 impl Snapshot {
@@ -140,6 +145,16 @@ impl Snapshot {
     /// One progress line. `rate` is bytes per second over whatever window the
     /// caller measured; `stage_secs` is how long the current stage has run.
     pub fn render(&self, rate: u64, stage_secs: f64) -> String {
+        match self.segment {
+            Some((index, count)) => format!(
+                "[segment {index}/{count}] {}",
+                self.render_stage(rate, stage_secs)
+            ),
+            None => self.render_stage(rate, stage_secs),
+        }
+    }
+
+    fn render_stage(&self, rate: u64, stage_secs: f64) -> String {
         let since = format!("{} in this stage", human_duration(stage_secs));
         match self.stage {
             Stage::Connecting => {
@@ -399,6 +414,20 @@ impl Progress {
                 .map(|detail| detail.clone())
                 .unwrap_or_default(),
             peer: inner.peer.lock().ok().and_then(|peer| peer.clone()),
+            segment: inner
+                .segment
+                .lock()
+                .ok()
+                .map(|segment| *segment)
+                .filter(|(_, count)| *count > 0),
+        }
+    }
+
+    /// Enter segment `index` (0-based) of `count`, or leave segmented mode
+    /// with `None`. Every rendered line then names the segment.
+    pub fn set_segment(&self, segment: Option<(u32, u32)>) {
+        if let Ok(mut current) = self.inner.segment.lock() {
+            *current = segment.map_or((0, 0), |(index, count)| (index.saturating_add(1), count));
         }
     }
 

@@ -203,6 +203,34 @@ else
   done
 fi
 
+# --- (S) the same tree as a segmented run ------------------------------------
+# M-FS-SEG: segments of seven entries cut the fixture into many ranges — through
+# directories, hard-link groups, special files — and the result must be the
+# single run's, row for row, with every atime untouched on the source.
+seg_dst="$work/segmented-destination"
+rb_atime_prepare "$root_src" "$work/seg-atime-paths"
+seg_before_atime=$(rb_atime_manifest "$work/seg-atime-paths")
+port=$(rb_free_port)
+if start_server "$port" "$work/seg-server.log" &&
+    RUST_BACKUP_TEST_SEGMENT_ITEMS=7 transfer "$root_src" "$seg_dst" "$port" fs-matrix-seg &&
+    grep -Eq 'the run is cut into [0-9]+ segments' "$work/fs-matrix-seg-source.log"; then
+  if [[ "$seg_before_atime" == "$(rb_atime_manifest "$work/seg-atime-paths")" ]]; then
+    pass_row 'M-FS-SEG/atime'
+  else
+    fail_row 'M-FS-SEG/atime' 'the segmented run moved a file or directory atime on the source'
+  fi
+  rb_tree_manifest "$root_src" >"$work/seg-source.manifest"
+  rb_tree_manifest "$seg_dst" >"$work/seg-destination.manifest"
+  if cmp -s "$work/seg-source.manifest" "$work/seg-destination.manifest"; then
+    pass_row 'M-FS-SEG/tree'
+  else
+    fail_row 'M-FS-SEG/tree' 'the segmented restore differs from the source'
+    diff "$work/seg-source.manifest" "$work/seg-destination.manifest" >&2 || true
+  fi
+else
+  fail_row 'M-FS-SEG' 'the segmented transfer failed or was not segmented'
+fi
+
 # --- (E) --overwrite onto the non-empty root destination ---------------------
 if [[ -d $root_dst ]]; then
   outside="$work/overwrite-outside"

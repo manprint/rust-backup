@@ -264,13 +264,10 @@ tree again. On a single spinning disk, concurrent reads can be slower than one;
 - Extended attributes and POSIX ACLs are **not captured at all**, so a restore
   cannot reproduce them; asking for them with `--preserve-xattr` is refused
   while connecting rather than silently dropped.
-- **A tree of more than 200 000 entries is refused.** One plan item per regular
-  file, and the plan's item ceiling (`MAX_PLAN_ITEMS`) is what bounds the
-  destination's allocation from a peer-supplied plan. An ordinary system root
-  still exceeds it, so this module is for a data tree, not for `/`. The source
-  raises the refusal itself, naming the ceiling, as soon as the plan is built —
-  it is no longer a rejection that arrives from the peer after the whole tree
-  has been read and sent.
+- **A tree larger than one plan is copied as a segmented run** (1.2.0). A plan
+  is still bounded by the item ceiling (`MAX_PLAN_ITEMS`), but a tree of more
+  than 100 000 entries is cut into segments, each run through the whole cycle
+  in turn (see "Segmented runs" below). At most 10 000 segments per run.
 - **The source tree is read three times per run**: the fingerprint before, the
   transfer, and the fingerprint after. The fingerprint hashes every file's
   contents, which is what lets it catch a change that preserved size and mtime,
@@ -306,3 +303,45 @@ tree again. On a single spinning disk, concurrent reads can be slower than one;
 - The privileged matrix verifies exact ownership/modes, default non-root
   preflight refusal, the explicit ownership opt-out, interrupted-file cleanup,
   source immutability, and formal persisted read-back evidence.
+
+## Segmented runs
+
+A tree of more than 100 000 entries is copied as one run cut into segments
+(`Source::segment_layout`, `rb_core::session`):
+
+- **Walk order.** The walk lists a directory, then everything below it, then
+  its next sibling, siblings in byte order of their names: `Path`'s own
+  component order. In that order every directory's subtree is one contiguous
+  run of paths, so a segment is a range `after < path <= upto`
+  (`FilesystemPlan::range`) and a walk of the range never lists a subtree that
+  cannot reach it (`PathRange::reaches_below`). The first range has no lower
+  bound, the last no upper one, so the ranges cover every possible path once.
+- **Layout and run fingerprint.** One metadata-only walk — no file is opened —
+  hashes every entry's path, kind, size, mode, owner, mtime, link target,
+  device number, inode, link count and **ctime**, and cuts the tree into
+  ranges of at most 50 000 entries (fewer when paths are long: a 64 MiB plan
+  budget). The same walk again after the last segment must give the same
+  digest. The ctime is what makes a metadata walk enough: the kernel moves it on
+  every write to a file's content or metadata and no system call sets it back,
+  so a file rewritten in place with its size and mtime restored — in a segment
+  already verified — still fails the run (`SourceMutated`).
+- **Segment fingerprint.** Each segment's entries and the full content of its
+  files are hashed before and after its transfer, as a single run hashes the
+  whole tree: file contents are still read three times per run.
+- **Hard links.** The layout records the first path of every multi-link inode
+  in walk order and seeds each segment's walk with it, so a hard link always
+  names a file in its own segment or an earlier one, already restored. The
+  destination accepts a link target outside the plan only if it precedes the
+  range, and links it only if it is a regular file.
+- **Directories spanning segments.** A segment carries the directories above
+  its first entry (`FilesystemPlan::context`, the only directories above any of
+  its entries that lie outside it) with their metadata. The destination makes
+  them owner-writable before writing (an earlier segment may have given them a
+  read-only mode) and applies their mode, owner and mtime again afterwards, so
+  the final tree equals a single run's. The destination refuses a context entry
+  that is not a directory above the range's lower bound.
+- **Destination scope.** The first segment finds the root empty or empties it
+  (`--overwrite`); later segments never delete anything and refuse to start if
+  anything already sits in their range. Preflight and read-back walk the range
+  only.
+

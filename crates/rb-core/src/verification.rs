@@ -108,6 +108,58 @@ impl VerificationReport {
     }
 }
 
+/// The report of a whole segmented run, from the reports of its segments in
+/// order: counts are summed, deviations kept once each, and the payload digest
+/// is the BLAKE3 of the segments' own digests in order — so both peers, which
+/// see the same reports, print the same one.
+pub fn run_report(segments: &[VerificationReport]) -> VerificationReport {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"rust-backup/segmented-run/v1\n");
+    let mut report = VerificationReport {
+        items_verified: 0,
+        bytes_verified: 0,
+        payload_blake3: String::new(),
+        detail: String::new(),
+        table_rows_verified: 0,
+        derived_rows_verified: 0,
+        constraints_verified: 0,
+        constraints_not_valid: 0,
+        deviations: Vec::new(),
+    };
+    for (index, segment) in segments.iter().enumerate() {
+        hasher.update(format!("{index}\t{}\n", segment.payload_blake3).as_bytes());
+        report.items_verified = report.items_verified.saturating_add(segment.items_verified);
+        report.bytes_verified = report.bytes_verified.saturating_add(segment.bytes_verified);
+        report.table_rows_verified = report
+            .table_rows_verified
+            .saturating_add(segment.table_rows_verified);
+        report.derived_rows_verified = report
+            .derived_rows_verified
+            .saturating_add(segment.derived_rows_verified);
+        report.constraints_verified = report
+            .constraints_verified
+            .saturating_add(segment.constraints_verified);
+        report.constraints_not_valid = report
+            .constraints_not_valid
+            .saturating_add(segment.constraints_not_valid);
+        for deviation in &segment.deviations {
+            if !report.deviations.contains(deviation) {
+                report.deviations.push(deviation.clone());
+            }
+        }
+    }
+    report.payload_blake3 = hasher.finalize().to_hex().to_string();
+    report.detail = match segments.last() {
+        Some(last) => format!(
+            "{} segments, each verified: {}",
+            segments.len(),
+            last.detail
+        ),
+        None => "no segments".to_string(),
+    };
+    report
+}
+
 impl RestoreEvidence {
     /// Used by in-memory/test destinations whose persistence is their captured
     /// byte buffer. Production modules perform backend-specific read-back.

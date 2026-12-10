@@ -1651,6 +1651,7 @@ pub fn build_plan(payload: &PgPlanPayload, created_at: String) -> BackupPlan {
         estimated_bytes: total,
         integrity: IntegritySpec::default(),
         payload: serde_json::to_value(payload).unwrap_or(serde_json::Value::Null),
+        segment: None,
     }
 }
 

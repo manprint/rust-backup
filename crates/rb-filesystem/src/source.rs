@@ -91,6 +91,7 @@ fn build_plan(root: &Path, payload: FilesystemPlan) -> Result<BackupPlan> {
         integrity: IntegritySpec::default(),
         payload: serde_json::to_value(payload)
             .map_err(|e| BackupError::phase(Phase::Analyze, format!("filesystem payload: {e}")))?,
+        segment: None,
     })
 }
 

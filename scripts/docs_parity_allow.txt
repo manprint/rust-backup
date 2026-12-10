@@ -32,6 +32,10 @@ RUST_BACKUP_FAULT_BACKENDS
 RUST_BACKUP_PG_LARGE_ROWS
 RUST_BACKUP_RSS_LIMIT_KIB
 
+# Test-only: shrinks the segment of a segmented run (default 100 000 items)
+# so the tests cut a small source into several segments.
+RUST_BACKUP_TEST_SEGMENT_ITEMS
+
 # Deployment variables consumed by compose.yml and the Dockerfile, not by the
 # program: the image tag, the published UDP port and the two build arguments.
 RUST_BACKUP_IMAGE

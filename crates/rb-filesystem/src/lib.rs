@@ -95,6 +95,70 @@ pub struct FilesystemPlan {
     pub entries: Vec<FilesystemEntry>,
     pub total_bytes: u64,
     pub ownership_note: String,
+    /// The part of the tree this plan covers when it is one segment of a
+    /// segmented run; `None` for the whole tree. The destination scopes its
+    /// preflight and read-back to the same part.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<PathRange>,
+    /// A segment's directories that lie outside its range but hold some of
+    /// its entries (the ancestors of its first entry), with their metadata:
+    /// writing the segment's entries into them changes their modification
+    /// time, so the destination applies their metadata again afterwards.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context: Vec<FilesystemEntry>,
+}
+
+/// A contiguous part of a tree in walk order: the paths `after < path <=
+/// upto`, either bound absent for "unbounded", compared component by
+/// component (`Path`'s order), which is the order the walk visits a tree in:
+/// a directory, then everything below it, then its next sibling. Every
+/// directory's subtree is therefore one contiguous run of paths, which is what
+/// lets a walk of a range skip every subtree outside it. The segments of a run
+/// are cut so that their ranges cover every possible path exactly once — the
+/// first has no lower bound, the last no upper one, and each upper bound is the
+/// next one's lower bound.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathRange {
+    #[serde(default)]
+    pub after: Option<String>,
+    #[serde(default)]
+    pub upto: Option<String>,
+}
+
+impl PathRange {
+    /// Whether relative path `path` lies in the range.
+    pub fn contains(&self, path: &str) -> bool {
+        let path = std::path::Path::new(path);
+        self.after
+            .as_deref()
+            .is_none_or(|after| path > std::path::Path::new(after))
+            && self
+                .upto
+                .as_deref()
+                .is_none_or(|upto| path <= std::path::Path::new(upto))
+    }
+
+    /// Whether some path strictly below directory `dir` may lie in the range.
+    /// The descendants of `dir` are exactly the paths that follow it up to its
+    /// next sibling; they can reach the range only if the upper bound comes
+    /// after `dir` and the lower bound does not come after the whole subtree.
+    pub fn reaches_below(&self, dir: &str) -> bool {
+        let dir = std::path::Path::new(dir);
+        self.upto
+            .as_deref()
+            .is_none_or(|upto| std::path::Path::new(upto) > dir)
+            && self.after.as_deref().is_none_or(|after| {
+                let after = std::path::Path::new(after);
+                after < dir || after.starts_with(dir)
+            })
+    }
+
+    /// Whether `path` comes before the range: at or before its lower bound.
+    pub fn precedes(&self, path: &str) -> bool {
+        self.after
+            .as_deref()
+            .is_some_and(|after| std::path::Path::new(path) <= std::path::Path::new(after))
+    }
 }
 
 /// One entry in a filesystem plan.  `path` is always a validated relative path.
@@ -156,6 +220,8 @@ impl BackupModule for Module {
             params,
             audit_jobs,
             baseline: std::sync::Mutex::new(None),
+            layout: std::sync::Mutex::new(None),
+            segment_baseline: std::sync::Mutex::new(None),
         }))
     }
 
@@ -176,6 +242,76 @@ struct FilesystemSource {
     /// baseline committed to, and the tree is walked once instead of twice.
     /// Every fingerprint still walks and reads the tree afresh.
     baseline: std::sync::Mutex<Option<FilesystemPlan>>,
+    /// How the last layout cut the tree, for a segmented run.
+    layout: std::sync::Mutex<Option<Arc<immutability::TreeLayout>>>,
+    /// The segment whose tree its pre-transfer fingerprint walked, handed to
+    /// its analysis — the per-segment twin of `baseline`.
+    segment_baseline: std::sync::Mutex<Option<(u32, FilesystemPlan)>>,
+}
+
+impl FilesystemSource {
+    fn current_layout(&self) -> Result<Arc<immutability::TreeLayout>> {
+        self.layout
+            .lock()
+            .map_err(|_| BackupError::phase(Phase::Analyze, "filesystem layout lock poisoned"))?
+            .clone()
+            .ok_or_else(|| {
+                BackupError::phase(Phase::Analyze, "filesystem run was not cut into segments")
+            })
+    }
+
+    /// Cut the tree into segments of at most `per_segment` entries, unless it
+    /// has at most `single_plan` and runs as one plan.
+    async fn layout_with(
+        &self,
+        per_segment: usize,
+        single_plan: usize,
+    ) -> Result<Option<rb_core::module::SegmentLayout>> {
+        let params = self.params.clone();
+        let layout = blocking(Phase::Analyze, move || {
+            immutability::scan_tree(&params, Some((per_segment, single_plan)))
+        })
+        .await?;
+        let segments = u32::try_from(layout.bounds.len() + 1)
+            .ok()
+            .filter(|segments| *segments <= rb_core::plan::MAX_RUN_SEGMENTS)
+            .ok_or_else(|| {
+                BackupError::phase(
+                    Phase::Analyze,
+                    format!(
+                        "filesystem tree {} needs {} segments of at most {per_segment} entries, \
+                         more than the {} one run may have; back up its subdirectories as \
+                         separate targets",
+                        self.params.root,
+                        layout.bounds.len() + 1,
+                        rb_core::plan::MAX_RUN_SEGMENTS
+                    ),
+                )
+            })?;
+        let summary = rb_core::module::SegmentLayout {
+            fingerprint: layout.fingerprint.clone(),
+            segments,
+            items: layout.files,
+            bytes: layout.bytes,
+        };
+        if let Ok(mut current) = self.layout.lock() {
+            *current = Some(Arc::new(layout));
+        }
+        Ok(Some(summary))
+    }
+
+    /// Walk and hash segment `index`.
+    async fn walk_segment(&self, index: u32) -> Result<(String, FilesystemPlan)> {
+        let layout = self.current_layout()?;
+        let range = layout.range(index)?;
+        let (params, jobs) = (self.params.clone(), self.audit_jobs);
+        let progress = rb_core::progress::current()
+            .filter(|progress| progress.stage() == rb_core::progress::Stage::Auditing);
+        blocking(Phase::Analyze, move || {
+            immutability::fingerprint_segment(&params, &layout, &range, jobs, progress.as_ref())
+        })
+        .await
+    }
 }
 
 #[async_trait]
@@ -203,6 +339,44 @@ impl Source for FilesystemSource {
         }
         Ok(digest)
     }
+
+    async fn segment_layout(&self) -> Result<Option<rb_core::module::SegmentLayout>> {
+        self.layout_with(
+            rb_core::module::segment_items(),
+            rb_core::module::single_plan_items(),
+        )
+        .await
+    }
+
+    async fn run_fingerprint(&self) -> Result<String> {
+        let params = self.params.clone();
+        Ok(blocking(Phase::Analyze, move || {
+            immutability::scan_tree(&params, None)
+        })
+        .await?
+        .fingerprint)
+    }
+
+    async fn segment_fingerprint(&self, index: u32) -> Result<String> {
+        let (digest, walked) = self.walk_segment(index).await?;
+        if let Ok(mut cached) = self.segment_baseline.lock() {
+            *cached = Some((index, walked));
+        }
+        Ok(digest)
+    }
+
+    async fn analyze_segment(&self, index: u32) -> Result<BackupPlan> {
+        let cached = self
+            .segment_baseline
+            .lock()
+            .ok()
+            .and_then(|mut cached| cached.take());
+        let walked = match cached {
+            Some((cached, walked)) if cached == index => walked,
+            _ => self.walk_segment(index).await?.1,
+        };
+        source::analyze_walked(&self.params, walked).await
+    }
 }
 
 struct FilesystemDestination {
@@ -213,6 +387,13 @@ struct FilesystemDestination {
 impl Destination for FilesystemDestination {
     fn max_carriers(&self) -> usize {
         32
+    }
+
+    fn accepts_segments(&self) -> bool {
+        // A segment's preflight, restore and read-back are scoped to its range
+        // (`FilesystemPlan::range`); the root is emptied (`--overwrite`) for the
+        // first segment only.
+        true
     }
 
     async fn validate(&self, plan: &BackupPlan) -> Result<Preflight> {
@@ -428,6 +609,8 @@ mod tests {
             params: params(&root),
             audit_jobs: 1,
             baseline: std::sync::Mutex::new(None),
+            layout: std::sync::Mutex::new(None),
+            segment_baseline: std::sync::Mutex::new(None),
         };
         let plan = source.analyze().await.unwrap();
         for pass in ["fingerprint", "analyze", "stream_out"] {
@@ -730,6 +913,8 @@ mod tests {
             params: params(&root),
             audit_jobs: 1,
             baseline: std::sync::Mutex::new(None),
+            layout: std::sync::Mutex::new(None),
+            segment_baseline: std::sync::Mutex::new(None),
         };
         let plan = source.analyze().await.unwrap();
         let payload: FilesystemPlan = serde_json::from_value(plan.payload.clone()).unwrap();
@@ -766,6 +951,8 @@ mod tests {
             params: params(root),
             audit_jobs: 1,
             baseline: std::sync::Mutex::new(None),
+            layout: std::sync::Mutex::new(None),
+            segment_baseline: std::sync::Mutex::new(None),
         };
         let plan = source.analyze().await.unwrap();
         (source, plan)
@@ -990,6 +1177,8 @@ mod tests {
             ],
             total_bytes: 0,
             ownership_note: String::new(),
+            range: None,
+            context: Vec::new(),
         };
         let error = crate::dest::create_directories(&destination_root, &payload)
             .expect_err("a symlink in place of a planned directory must be refused");
@@ -1065,6 +1254,8 @@ mod tests {
             params: params(&source_root),
             audit_jobs: 1,
             baseline: std::sync::Mutex::new(None),
+            layout: std::sync::Mutex::new(None),
+            segment_baseline: std::sync::Mutex::new(None),
         };
         let plan = source.analyze().await.unwrap();
         let payload = crate::source::payload(&plan, Phase::Analyze).unwrap();
@@ -1115,6 +1306,8 @@ mod tests {
             params: params(&root),
             audit_jobs: 1,
             baseline: std::sync::Mutex::new(None),
+            layout: std::sync::Mutex::new(None),
+            segment_baseline: std::sync::Mutex::new(None),
         };
         let error = source
             .analyze()
@@ -1249,6 +1442,8 @@ mod tests {
             entries,
             total_bytes: 0,
             ownership_note: String::new(),
+            range: None,
+            context: Vec::new(),
         };
         BackupPlan {
             format_version: rb_core::plan::PLAN_FORMAT_VERSION,
@@ -1260,6 +1455,7 @@ mod tests {
             estimated_bytes: 0,
             integrity: rb_core::plan::IntegritySpec::default(),
             payload: serde_json::to_value(payload).unwrap(),
+            segment: None,
         }
     }
 
@@ -1702,6 +1898,267 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// The chunk events a destination reads for what `sink` recorded.
+    fn events_of(sink: &RecordingSink) -> VecDeque<ChunkEvent> {
+        let mut events = VecDeque::new();
+        let mut ended = std::collections::HashSet::new();
+        for (id, offset, data) in &sink.chunks {
+            events.push_back(ChunkEvent::Chunk {
+                item_id: *id,
+                offset: *offset,
+                data: data.clone(),
+            });
+            if let Some((_, total, digest)) = sink.completed.iter().find(|(done, _, _)| done == id)
+            {
+                if offset + data.len() as u64 == *total {
+                    ended.insert(*id);
+                    events.push_back(ChunkEvent::ItemEnd {
+                        item_id: *id,
+                        total: *total,
+                        blake3: digest.clone(),
+                    });
+                }
+            }
+        }
+        for (id, total, digest) in &sink.completed {
+            if !ended.contains(id) {
+                events.push_back(ChunkEvent::ItemEnd {
+                    item_id: *id,
+                    total: *total,
+                    blake3: digest.clone(),
+                });
+            }
+        }
+        events.push_back(ChunkEvent::End);
+        events
+    }
+
+    fn source_of(root: &Path) -> FilesystemSource {
+        FilesystemSource {
+            params: params(root),
+            audit_jobs: 2,
+            baseline: std::sync::Mutex::new(None),
+            layout: std::sync::Mutex::new(None),
+            segment_baseline: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// A tree whose segments of three entries cut through a read-only
+    /// directory, put a hard link in a later segment than its file, and order
+    /// `a-b` between `a` and `a/...` by byte but after `a/...` by walk.
+    fn segmented_fixture(root: &Path) {
+        fs::create_dir_all(root.join("a/sub")).unwrap();
+        for name in ["f1", "f2", "f3", "f4"] {
+            fs::write(root.join("a").join(name), name.repeat(100)).unwrap();
+        }
+        fs::write(root.join("a/sub/g1"), b"g1").unwrap();
+        fs::write(root.join("a-b"), b"dash").unwrap();
+        fs::create_dir(root.join("b")).unwrap();
+        fs::hard_link(root.join("a/f1"), root.join("b/link")).unwrap();
+        std::os::unix::fs::symlink("a/f2", root.join("c")).unwrap();
+        fs::write(root.join("z"), vec![7_u8; 3 * 1024 * 1024 + 5]).unwrap();
+        fs::set_permissions(root.join("a/sub"), fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(root.join("a"), fs::Permissions::from_mode(0o555)).unwrap();
+    }
+
+    fn writable_again(root: &Path) {
+        for dir in ["a", "a/sub"] {
+            let _ = fs::set_permissions(root.join(dir), fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    /// Restore every segment of `source`'s layout into `destination`, as the
+    /// session does: fingerprint, plan, preflight, stream, read back,
+    /// fingerprint again. Returns the number of segments.
+    async fn restore_segmented(
+        source: &FilesystemSource,
+        destination: &FilesystemDestination,
+        per_segment: usize,
+    ) -> Result<u32> {
+        let layout = source.layout_with(per_segment, per_segment).await?.unwrap();
+        for index in 0..layout.segments {
+            let before = source.segment_fingerprint(index).await?;
+            let mut plan = source.analyze_segment(index).await?;
+            plan.format_version = rb_core::plan::SEGMENTED_PLAN_FORMAT_VERSION;
+            plan.segment = Some(rb_core::plan::PlanSegment {
+                run_id: "run".into(),
+                index,
+                count: layout.segments,
+                run_items: layout.items,
+                run_bytes: layout.bytes,
+            });
+            let preflight = destination.validate(&plan).await?;
+            assert!(preflight.ok, "segment {index}: {preflight:?}");
+            let mut sink = RecordingSink::default();
+            source.stream_out(&plan, &mut sink).await?;
+            let evidence = sink.evidence();
+            destination
+                .stream_in(&plan, &mut EventSource(events_of(&sink)))
+                .await?;
+            destination.verify(&plan, &evidence).await?;
+            assert_eq!(source.segment_fingerprint(index).await?, before);
+        }
+        assert_eq!(source.run_fingerprint().await?, layout.fingerprint);
+        Ok(layout.segments)
+    }
+
+    /// A tree restored segment by segment is the tree restored at once: every
+    /// entry, mode, modification time — of directories filled by several
+    /// segments too — and hard link.
+    #[tokio::test]
+    async fn a_tree_restored_in_segments_is_the_whole_tree() {
+        let source_root = tempdir("segmented-source");
+        let destination_root = tempdir("segmented-destination");
+        segmented_fixture(&source_root);
+        let source = source_of(&source_root);
+        let destination = FilesystemDestination {
+            params: params(&destination_root),
+        };
+        let segments = restore_segmented(&source, &destination, 3).await.unwrap();
+        assert_eq!(segments, 4, "12 entries in segments of 3");
+
+        // The whole destination against the whole source, by the single-run
+        // read-back.
+        let whole = source.analyze().await.unwrap();
+        dest::verify_metadata(&destination.params, &whole).unwrap();
+        assert_eq!(
+            fs::metadata(destination_root.join("a/f1")).unwrap().ino(),
+            fs::metadata(destination_root.join("b/link")).unwrap().ino()
+        );
+        assert_eq!(
+            fs::metadata(destination_root.join("a")).unwrap().mode() & 0o7777,
+            0o555
+        );
+        writable_again(&source_root);
+        writable_again(&destination_root);
+        fs::remove_dir_all(source_root).unwrap();
+        fs::remove_dir_all(destination_root).unwrap();
+    }
+
+    /// The run-level fingerprint sees a change to a segment that was already
+    /// restored and verified — content rewritten with its old size and
+    /// modification time put back — through the change time.
+    #[tokio::test]
+    async fn the_run_fingerprint_sees_a_rewrite_that_hides_its_mtime() {
+        let root = tempdir("segmented-run-fingerprint");
+        fs::create_dir(root.join("d")).unwrap();
+        fs::write(root.join("d/one"), b"original").unwrap();
+        fs::write(root.join("d/two"), b"second").unwrap();
+        let source = source_of(&root);
+        let layout = source.layout_with(2, 2).await.unwrap().unwrap();
+        assert_eq!(layout.segments, 2);
+        assert_eq!(source.run_fingerprint().await.unwrap(), layout.fingerprint);
+        let mtime = fs::metadata(root.join("d/one"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        // Same size, then the old mtime back: only the change time remembers.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(root.join("d/one"), b"tampered").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(root.join("d/one"))
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        assert_ne!(source.run_fingerprint().await.unwrap(), layout.fingerprint);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A tree that fits one plan is not cut, whatever the segment size: it
+    /// runs as an ordinary plan, which a peer that predates segmented runs
+    /// still restores.
+    #[tokio::test]
+    async fn a_tree_that_fits_one_plan_is_not_segmented() {
+        let root = tempdir("segmented-single");
+        for name in ["a", "b", "c", "d", "e"] {
+            fs::write(root.join(name), name).unwrap();
+        }
+        let source = source_of(&root);
+        assert_eq!(source.layout_with(2, 5).await.unwrap().unwrap().segments, 1);
+        assert_eq!(source.layout_with(2, 4).await.unwrap().unwrap().segments, 3);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A later segment refuses a destination where something already sits in
+    /// its range, and never empties the root, even with `--overwrite`.
+    #[tokio::test]
+    async fn a_later_segment_refuses_an_occupied_range_and_never_empties_the_root() {
+        let source_root = tempdir("segmented-occupied-source");
+        let destination_root = tempdir("segmented-occupied-destination");
+        for name in ["a", "b", "c", "d"] {
+            fs::write(source_root.join(name), name).unwrap();
+        }
+        let source = source_of(&source_root);
+        let mut overwrite = params(&destination_root);
+        overwrite.overwrite = true;
+        let destination = FilesystemDestination { params: overwrite };
+        let layout = source.layout_with(2, 2).await.unwrap().unwrap();
+        fs::write(destination_root.join("a"), b"earlier segment").unwrap();
+        fs::write(destination_root.join("c"), b"intruder").unwrap();
+        let mut plan = source.analyze_segment(1).await.unwrap();
+        plan.format_version = rb_core::plan::SEGMENTED_PLAN_FORMAT_VERSION;
+        plan.segment = Some(rb_core::plan::PlanSegment {
+            run_id: "run".into(),
+            index: 1,
+            count: layout.segments,
+            run_items: layout.items,
+            run_bytes: layout.bytes,
+        });
+        let preflight = destination.validate(&plan).await.unwrap();
+        assert!(!preflight.ok);
+        assert!(
+            format!("{preflight:?}").contains("already exist"),
+            "{preflight:?}"
+        );
+        let error = destination
+            .stream_in(&plan, &mut EventSource(VecDeque::from([ChunkEvent::End])))
+            .await
+            .expect_err("an occupied range is refused");
+        assert!(error.to_string().contains("already exist"), "{error}");
+        assert_eq!(
+            fs::read(destination_root.join("a")).unwrap(),
+            b"earlier segment"
+        );
+        fs::remove_dir_all(source_root).unwrap();
+        fs::remove_dir_all(destination_root).unwrap();
+    }
+
+    /// A segment plan may name nothing outside its range: no entry, no context
+    /// directory that is not above it.
+    #[test]
+    fn a_segment_plan_stays_inside_its_range() {
+        let range = PathRange {
+            after: Some("m/x".into()),
+            upto: Some("q".into()),
+        };
+        let mut plan = FilesystemPlan {
+            root: "/r".into(),
+            entries: vec![entry("n", "file", 0o644)],
+            total_bytes: 0,
+            ownership_note: String::new(),
+            range: Some(range.clone()),
+            context: vec![entry("m", "dir", 0o755)],
+        };
+        dest::validate_segment_scope(&plan).unwrap();
+        plan.entries.push(entry("r", "file", 0o644));
+        assert!(dest::validate_segment_scope(&plan).is_err());
+        plan.entries.pop();
+        plan.context = vec![entry("etc", "dir", 0o755)];
+        assert!(dest::validate_segment_scope(&plan).is_err());
+        plan.context = vec![entry("m", "file", 0o755)];
+        assert!(dest::validate_segment_scope(&plan).is_err());
+        // `a-b` sorts after everything below `a` in walk order.
+        let walk = PathRange {
+            after: Some("a/z".into()),
+            upto: None,
+        };
+        assert!(walk.contains("a-b"));
+        assert!(!walk.contains("a/b"));
+        assert!(walk.reaches_below("a"));
+        assert!(!walk.reaches_below("a/b"));
+    }
+
     #[tokio::test]
     async fn roundtrip_restores_contents_links_and_mode() {
         let source_root = tempdir("roundtrip-source");
@@ -1711,6 +2168,8 @@ mod tests {
             params: params(&source_root),
             audit_jobs: 1,
             baseline: std::sync::Mutex::new(None),
+            layout: std::sync::Mutex::new(None),
+            segment_baseline: std::sync::Mutex::new(None),
         };
         let plan = source.analyze().await.unwrap();
         let mut sink = RecordingSink::default();
@@ -1912,6 +2371,8 @@ mod tests {
             params: params(&source_root),
             audit_jobs: 1,
             baseline: std::sync::Mutex::new(None),
+            layout: std::sync::Mutex::new(None),
+            segment_baseline: std::sync::Mutex::new(None),
         };
         let plan = source.analyze().await.unwrap();
         let item = plan
@@ -1951,6 +2412,8 @@ mod tests {
             params: params(&root),
             audit_jobs: 1,
             baseline: std::sync::Mutex::new(None),
+            layout: std::sync::Mutex::new(None),
+            segment_baseline: std::sync::Mutex::new(None),
         };
         let before = source.fingerprint().await.unwrap();
         assert_eq!(before, source.fingerprint().await.unwrap());

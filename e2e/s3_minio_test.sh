@@ -209,4 +209,31 @@ after_lp=$(mc ls --recursive --json src/source | sort)
 [[ "$before" == "$after_lp" ]]
 printf 'PASS T-IMMUT-S3-LP\n'
 
-printf 'S3 MinIO e2e passed (metadata/policy/key-set read-back, SSE-S3 preserved, overwrite cleanup, multipart abort cleanup, source immutability, least-privilege run with server-side trace)\n'
+# T-S3-SEG: a source larger than one plan runs as one segmented run. The test
+# shrinks the segment to two objects, so the seed is cut into several key
+# ranges; stale destination objects before, between and after the ranges must
+# all go with --overwrite, and the run is still read by the read-only identity.
+for stale in seg/0-first.txt seg/nested/zz-between.txt seg/zzz-last.txt; do
+  mc cp /seed/stale.txt "dst/destination/$stale" >/dev/null
+done
+source_pid='' dst_pid=''
+(
+  export RUST_BACKUP_ACCESS_KEY=rb-ro RUST_BACKUP_SECRET_KEY="$RB_RO_SECRET"
+  export RUST_BACKUP_TEST_SEGMENT_ITEMS=2
+  exec "$RB_E2E_BIN" s3 source --to 127.0.0.1:7840 --channel minio-seg --no-udp --bucket source --prefix in/ --endpoint http://127.0.0.1:19000 --path-style >"$work/seg-source.log" 2>&1
+) &
+source_pid=$!
+sleep 1
+"$RB_E2E_BIN" s3 destination --to 127.0.0.1:7840 --channel minio-seg --no-udp --yes --overwrite --confirm-overwrite destination --bucket destination --prefix seg/ --endpoint http://127.0.0.1:19001 --access-key minioadmin --secret-key minioadmin --path-style >"$work/seg-destination.log" 2>&1 &
+dst_pid=$!
+wait "$source_pid"
+wait "$dst_pid"
+rb_assert_formal_verification "$work/seg-source.log" "$work/seg-destination.log"
+grep -Eq 'the run is cut into [0-9]+ segments' "$work/seg-source.log"
+grep -q 'segments, each verified' "$work/seg-destination.log"
+mc diff --quiet src/source/in/ dst/destination/seg/
+after_seg=$(mc ls --recursive --json src/source | sort)
+[[ "$before" == "$after_seg" ]]
+printf 'PASS T-S3-SEG\n'
+
+printf 'S3 MinIO e2e passed (metadata/policy/key-set read-back, SSE-S3 preserved, overwrite cleanup, multipart abort cleanup, source immutability, least-privilege run with server-side trace, segmented run)\n'

@@ -46,8 +46,21 @@ pub(crate) fn fingerprint_tree(
 ) -> Result<(String, FilesystemPlan)> {
     let root = checked_root(params, Phase::Analyze)?;
     let plan = crate::walk::collect(&root, crate::walk::Atime::of_source(params))?;
+    let digest = fingerprint_walked(params, &root, &plan, jobs, segment_bytes, progress)?;
+    Ok((digest, plan))
+}
 
-    let segments = segments(&plan, segment_bytes);
+/// The tree hash of an already walked `plan`: its entries, their metadata and
+/// the contents of its files, read by up to `jobs` threads.
+fn fingerprint_walked(
+    params: &FilesystemParams,
+    root: &Path,
+    plan: &FilesystemPlan,
+    jobs: usize,
+    segment_bytes: u64,
+    progress: Option<&Progress>,
+) -> Result<String> {
+    let segments = segments(plan, segment_bytes);
     if let Some(progress) = progress {
         let files = plan.entries.iter().filter(|e| e.kind == "file").count();
         progress.begin_work(
@@ -58,9 +71,9 @@ pub(crate) fn fingerprint_tree(
         );
     }
     let digests = hash_segments(
-        &root,
+        root,
         params.allow_atime_updates,
-        &plan,
+        plan,
         &segments,
         jobs,
         progress,
@@ -70,6 +83,28 @@ pub(crate) fn fingerprint_tree(
     hasher.update(b"rust-backup/fs-fingerprint/v2\n");
     let mut next = 0;
     for (index, entry) in plan.entries.iter().enumerate() {
+        hash_entry(&mut hasher, entry);
+        // The content, as the digests of its segments in file order. Segments
+        // are listed per file in order, so they are consumed in order here.
+        while next < segments.len() && segments[next].entry == index {
+            hasher.update(&digests[next]);
+            next += 1;
+        }
+    }
+    // A segment of a segmented run also carries the directories above it,
+    // whose metadata its restore applies again.
+    if !plan.context.is_empty() {
+        hasher.update(b"\ncontext\n");
+        for entry in &plan.context {
+            hash_entry(&mut hasher, entry);
+        }
+    }
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+/// An entry's path, kind and restorable metadata, into `hasher`.
+fn hash_entry(hasher: &mut blake3::Hasher, entry: &crate::FilesystemEntry) {
+    {
         hasher.update(entry.path.as_bytes());
         hasher.update(entry.kind.as_bytes());
         hasher.update(&entry.size.to_le_bytes());
@@ -89,14 +124,193 @@ pub(crate) fn fingerprint_tree(
         if let Some(rdev) = entry.rdev {
             hasher.update(&rdev.to_le_bytes());
         }
-        // The content, as the digests of its segments in file order. Segments
-        // are listed per file in order, so they are consumed in order here.
-        while next < segments.len() && segments[next].entry == index {
-            hasher.update(&digests[next]);
-            next += 1;
+    }
+}
+
+/// Plan bytes a segment may fill with entries before it is cut, whatever its
+/// entry count: each entry costs its path twice (the entry and, for a file, the
+/// stream item), its link target and a fixed share for the metadata. Far below
+/// the plan frame limit, so a tree of long paths still cuts into plans that
+/// travel.
+const SEGMENT_PLAN_BUDGET: u64 = 64 << 20;
+const ENTRY_PLAN_COST: u64 = 320;
+
+/// How a tree is cut into the segments of one run.
+pub(crate) struct TreeLayout {
+    /// The path that closes each segment but the last, in walk order: segment
+    /// `i` holds the paths `bounds[i - 1] < path <= bounds[i]`.
+    pub(crate) bounds: Vec<String>,
+    /// The first path of every hard-linked inode, in walk order. A segment's
+    /// walk is seeded with it, so a hard link always points at the inode's
+    /// first path — which lies in its own segment or an earlier one, never a
+    /// later one — exactly as in a walk of the whole tree.
+    pub(crate) hardlinks: crate::walk::Hardlinks,
+    /// Digest of the whole tree's metadata (see [`scan_tree`]).
+    pub(crate) fingerprint: String,
+    /// Regular files and their bytes.
+    pub(crate) files: u64,
+    pub(crate) bytes: u64,
+}
+
+impl TreeLayout {
+    /// The range of segment `index`.
+    pub(crate) fn range(&self, index: u32) -> Result<crate::PathRange> {
+        let index = index as usize;
+        if index > self.bounds.len() {
+            return Err(BackupError::phase(
+                Phase::Analyze,
+                format!(
+                    "filesystem segment {} does not exist: the run has {}",
+                    index + 1,
+                    self.bounds.len() + 1
+                ),
+            ));
+        }
+        Ok(crate::PathRange {
+            after: index
+                .checked_sub(1)
+                .and_then(|before| self.bounds.get(before).cloned()),
+            upto: self.bounds.get(index).cloned(),
+        })
+    }
+}
+
+/// One metadata-only walk of the whole tree — no file is opened — hashing
+/// every entry's path, kind, size, mode, owner, modification time, link
+/// target, device number, inode, link count and **change time** as it goes;
+/// with `cut = (per_segment, single_plan)`, it also cuts the tree into
+/// segments of at most `per_segment` entries (fewer when their paths are
+/// long) — unless the whole tree has at most `single_plan` entries and fits
+/// the plan budget, which then runs as one ordinary plan.
+///
+/// This digest brackets a segmented run. The change time is what makes a
+/// metadata walk enough to see a write anywhere in the tree — in a segment
+/// verified long ago as much as in one still to come: the kernel moves it on
+/// every write to a file's content or metadata, and no system call sets it
+/// back. Each segment's contents are hashed in full before and after it is
+/// transferred, as a single run hashes the whole tree.
+pub(crate) fn scan_tree(
+    params: &FilesystemParams,
+    cut: Option<(usize, usize)>,
+) -> Result<TreeLayout> {
+    use std::os::unix::fs::MetadataExt;
+    let root = checked_root(params, Phase::Analyze)?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"rust-backup/fs-run-fingerprint/v1\n");
+    let (mut files, mut bytes) = (0_u64, 0_u64);
+    let (mut in_segment, mut cost, mut total_cost, mut entries) = (0_usize, 0_u64, 0_u64, 0_u64);
+    let mut bounds = Vec::new();
+    let mut pending: Option<String> = None;
+    let mut links = crate::walk::Links::default();
+    crate::walk::walk(
+        &root,
+        crate::walk::Atime::of_source(params),
+        None,
+        &mut links,
+        &mut |entry, meta| {
+            hash_entry(&mut hasher, &entry);
+            hasher.update(&meta.ino().to_le_bytes());
+            hasher.update(&meta.nlink().to_le_bytes());
+            hasher.update(&meta.ctime().to_le_bytes());
+            hasher.update(&meta.ctime_nsec().to_le_bytes());
+            if entry.kind == "file" {
+                files += 1;
+                bytes = bytes.saturating_add(entry.size);
+            }
+            if let Some((per_segment, _)) = cut {
+                if let Some(bound) = pending.take() {
+                    bounds.push(bound);
+                }
+                in_segment += 1;
+                entries += 1;
+                let entry_cost = 2 * entry.path.len() as u64
+                    + entry
+                        .target
+                        .as_ref()
+                        .map_or(0, |target| target.len() as u64)
+                    + ENTRY_PLAN_COST;
+                cost += entry_cost;
+                total_cost = total_cost.saturating_add(entry_cost);
+                if in_segment >= per_segment || cost >= SEGMENT_PLAN_BUDGET {
+                    pending = Some(entry.path.clone());
+                    (in_segment, cost) = (0, 0);
+                }
+            }
+            Ok(())
+        },
+    )?;
+    if let Some((_, single_plan)) = cut {
+        if entries <= single_plan as u64 && total_cost < SEGMENT_PLAN_BUDGET {
+            bounds.clear();
         }
     }
-    Ok((hasher.finalize().to_hex().to_string(), plan))
+    Ok(TreeLayout {
+        bounds,
+        hardlinks: links.seen,
+        fingerprint: hasher.finalize().to_hex().to_string(),
+        files,
+        bytes,
+    })
+}
+
+/// The tree hash of segment `range` of `layout` — its entries, their metadata,
+/// the contents of its files and the directories above it — and its walk,
+/// with those directories as the plan's `context`.
+pub(crate) fn fingerprint_segment(
+    params: &FilesystemParams,
+    layout: &TreeLayout,
+    range: &crate::PathRange,
+    jobs: usize,
+    progress: Option<&Progress>,
+) -> Result<(String, FilesystemPlan)> {
+    let root = checked_root(params, Phase::Analyze)?;
+    let mut plan = crate::walk::collect_range(
+        &root,
+        crate::walk::Atime::of_source(params),
+        Some(range),
+        Some(&layout.hardlinks),
+    )?;
+    plan.context = context_of(&root, &plan)?;
+    let digest = fingerprint_walked(params, &root, &plan, jobs, SEGMENT_BYTES, progress)?;
+    Ok((digest, plan))
+}
+
+/// The directories above a segment's entries that lie outside it: the
+/// ancestors of its first entry in walk order. Every other entry's ancestors
+/// outside the range are among them, since a directory's subtree is one
+/// contiguous run of paths.
+fn context_of(root: &Path, plan: &FilesystemPlan) -> Result<Vec<crate::FilesystemEntry>> {
+    let first = plan
+        .entries
+        .iter()
+        .map(|entry| Path::new(&entry.path))
+        .min();
+    let Some(first) = first else {
+        return Ok(Vec::new());
+    };
+    let mut context = Vec::new();
+    for ancestor in first.ancestors().skip(1) {
+        if ancestor.as_os_str().is_empty() {
+            break;
+        }
+        let on_disk = root.join(ancestor);
+        let meta = std::fs::symlink_metadata(&on_disk)
+            .map_err(|e| crate::walk::io_error(Phase::Analyze, &on_disk, e))?;
+        if !meta.is_dir() {
+            return Err(BackupError::phase(
+                Phase::Analyze,
+                format!(
+                    "{} is no longer a directory (it changed type during the run)",
+                    on_disk.display()
+                ),
+            ));
+        }
+        let mut entry = crate::walk::entry_from_meta(ancestor, &meta);
+        entry.kind = "dir".into();
+        context.push(entry);
+    }
+    context.reverse();
+    Ok(context)
 }
 
 /// Every regular file's content as segments, in entry order: one per file up
@@ -280,6 +494,8 @@ mod tests {
             ],
             total_bytes: 2 * SEGMENT_BYTES + 11,
             ownership_note: String::new(),
+            range: None,
+            context: Vec::new(),
         };
         assert_eq!(
             segments(&plan, SEGMENT_BYTES),

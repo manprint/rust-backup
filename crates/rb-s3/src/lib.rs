@@ -175,6 +175,42 @@ pub struct S3Plan {
     /// Captured only when source credentials allow it.
     #[serde(default)]
     pub policy: Option<String>,
+    /// The part of the prefix this plan covers when it is one segment of a
+    /// segmented run; `None` for the whole prefix. The destination scopes its
+    /// preflight, `--overwrite` and read-back to the same part.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<KeyRange>,
+}
+
+/// A contiguous part of a prefix, as keys relative to the prefix:
+/// `after < key <= upto`, either bound absent for "unbounded". The segments of
+/// a run are cut so that their ranges cover every possible key exactly once —
+/// the first has no lower bound, the last no upper one, and each upper bound is
+/// the next one's lower bound — so an object that appears between two
+/// listings still lands in exactly one segment.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyRange {
+    #[serde(default)]
+    pub after: Option<String>,
+    #[serde(default)]
+    pub upto: Option<String>,
+}
+
+impl KeyRange {
+    /// Whether relative key `key` lies in the range.
+    pub fn contains(&self, key: &str) -> bool {
+        self.after.as_deref().is_none_or(|after| key > after)
+            && self.upto.as_deref().is_none_or(|upto| key <= upto)
+    }
+
+    /// The range as full keys under `prefix`.
+    pub(crate) fn under(&self, prefix: Option<&str>) -> KeyRange {
+        let prefix = prefix.unwrap_or("");
+        KeyRange {
+            after: self.after.as_ref().map(|after| format!("{prefix}{after}")),
+            upto: self.upto.as_ref().map(|upto| format!("{prefix}{upto}")),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -458,25 +494,36 @@ pub(crate) async fn client(params: &S3Params) -> Client {
     Client::from_conf(config.build())
 }
 
+/// The destination keys under `prefix`, limited to `range` (full keys) when
+/// the plan is one segment of a segmented run: listing starts after the
+/// range's lower bound and stops past its upper one, so a segment costs the
+/// listing of its own part, not of the whole prefix.
 async fn list_keys(
     client: &Client,
     bucket: &str,
     prefix: Option<&str>,
+    range: Option<&KeyRange>,
     phase: Phase,
 ) -> Result<BTreeSet<String>> {
     let mut token = None;
     let mut keys = BTreeSet::new();
-    loop {
+    let start_after = range.and_then(|range| range.after.clone());
+    let upto = range.and_then(|range| range.upto.as_deref());
+    'pages: loop {
         let page = client
             .list_objects_v2()
             .bucket(bucket)
             .set_prefix(prefix.map(str::to_owned))
+            .set_start_after(start_after.clone())
             .set_continuation_token(token)
             .send()
             .await
             .map_err(|error| sdk_error(phase, "list destination S3 scope", error))?;
         for object in page.contents() {
             if let Some(key) = object.key() {
+                if upto.is_some_and(|upto| key > upto) {
+                    break 'pages;
+                }
                 keys.insert(key.to_string());
             }
         }
@@ -486,6 +533,15 @@ async fn list_keys(
         }
     }
     Ok(keys)
+}
+
+/// The destination part of the plan's scope, as full keys, when the plan is a
+/// segment.
+fn destination_range(payload: &S3Plan, params: &S3Params) -> Option<KeyRange> {
+    payload
+        .range
+        .as_ref()
+        .map(|range| range.under(params.prefix.as_deref()))
 }
 
 pub(crate) fn now_rfc3339() -> String {
@@ -727,6 +783,13 @@ impl Destination for S3Destination {
         overwrite_target(&self.params)
     }
 
+    fn accepts_segments(&self) -> bool {
+        // Preflight, `--overwrite` and the read-back are all scoped to the
+        // plan's key range (`S3Plan::range`), and the ranges of a run's
+        // segments partition the prefix.
+        true
+    }
+
     fn max_carriers(&self) -> usize {
         // One ordered multipart loop: `restore_object` consumes exactly one
         // item's events inline. Stated here because this is the value the
@@ -777,6 +840,24 @@ impl Destination for S3Destination {
                     object.key, item.id, item.estimated_bytes, object.size
                 )),
                 None => plan_faults.push(format!("plan item {} has no S3 object", item.id)),
+            }
+        }
+        // A segment's objects must all lie in its key range: the destination
+        // scopes the collision check, `--overwrite` and the read-back to the
+        // range, so an object outside it would land in another segment's part
+        // of the prefix unchecked.
+        if let Some(range) = &payload.range {
+            for object in &payload.objects {
+                let relative = match payload.source_prefix.as_deref() {
+                    Some(prefix) => object.key.strip_prefix(prefix),
+                    None => Some(object.key.as_str()),
+                };
+                if !relative.is_some_and(|relative| range.contains(relative)) {
+                    plan_faults.push(format!(
+                        "{}: outside the key range of its segment",
+                        object.key
+                    ));
+                }
             }
         }
         let mut result = result.check(
@@ -875,6 +956,7 @@ impl Destination for S3Destination {
                 &client,
                 &self.params.bucket,
                 self.params.prefix.as_deref(),
+                destination_range(&payload, &self.params).as_ref(),
                 Phase::Validate,
             )
             .await?;
@@ -942,6 +1024,7 @@ impl Destination for S3Destination {
                 &client,
                 &self.params.bucket,
                 self.params.prefix.as_deref(),
+                destination_range(&payload, &self.params).as_ref(),
                 Phase::Apply,
             )
             .await?;
@@ -1074,6 +1157,7 @@ async fn verify_restored_objects(
         &client,
         &params.bucket,
         params.prefix.as_deref(),
+        destination_range(&payload, params).as_ref(),
         Phase::Verify,
     )
     .await?;
@@ -2146,6 +2230,7 @@ mod tests {
             source_prefix: Some("in/".into()),
             objects: vec![],
             policy: None,
+            range: None,
         };
         assert_eq!(
             target_key(&plan, Some("out/"), "in/a.txt").unwrap(),
@@ -2161,6 +2246,7 @@ mod tests {
             source_prefix: Some("in/".into()),
             objects: vec![object("in/", 0), object("in/a.txt", 1)],
             policy: None,
+            range: None,
         };
         let keys = |plan: &S3Plan, prefix: Option<&str>| -> Vec<String> {
             plan.objects

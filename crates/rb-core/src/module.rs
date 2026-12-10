@@ -44,6 +44,57 @@ pub fn audit_jobs(requested: Option<u32>) -> Result<usize> {
     }
 }
 
+/// Plan items one segment of a segmented run carries at most
+/// ([`Source::segment_layout`]). A peer's memory peaks with the plan it holds,
+/// at several KiB per item while a plan is decoded and applied, and each
+/// segment boundary drains and refills the request pipelines. Measured on 1.05
+/// million S3 objects: segments of ~95 000 took 768 s at 0.97 GB peak, of
+/// 50 000 786 s at 0.68 GB, of 20 000 891 s at 0.31 GB. Far below the plan
+/// ceiling ([`crate::channel::MAX_PLAN_ITEMS`]), so a segment that grew while
+/// the run went on still fits one plan.
+pub const SEGMENT_ITEMS: usize = 50_000;
+
+/// The largest source a module still sends as one ordinary plan instead of
+/// cutting it into segments: a run that fits stays byte for byte what it was
+/// before segmented runs existed, and works with a peer that predates them.
+pub const SINGLE_PLAN_ITEMS: usize = 100_000;
+
+/// The segment size a module cuts its runs at: [`SEGMENT_ITEMS`], or, for the
+/// test suites only, `RUST_BACKUP_TEST_SEGMENT_ITEMS`
+/// (1..=[`SINGLE_PLAN_ITEMS`]), so a segmented run can be exercised on a tree
+/// or bucket of a few objects.
+pub fn segment_items() -> usize {
+    test_segment_items().unwrap_or(SEGMENT_ITEMS)
+}
+
+/// The largest source a module sends as one plan: [`SINGLE_PLAN_ITEMS`], or
+/// under `RUST_BACKUP_TEST_SEGMENT_ITEMS` the test segment size, so that any
+/// source larger than one test segment is segmented.
+pub fn single_plan_items() -> usize {
+    test_segment_items().unwrap_or(SINGLE_PLAN_ITEMS)
+}
+
+fn test_segment_items() -> Option<usize> {
+    std::env::var("RUST_BACKUP_TEST_SEGMENT_ITEMS")
+        .ok()
+        .and_then(|items| items.parse::<usize>().ok())
+        .filter(|items| (1..=SINGLE_PLAN_ITEMS).contains(items))
+}
+
+/// How a source cut its run into segments ([`Source::segment_layout`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SegmentLayout {
+    /// The run-level fingerprint, measured by the same read that cut the
+    /// segments; [`Source::run_fingerprint`] measures it again.
+    pub fingerprint: String,
+    /// How many segments the run has (at least one).
+    pub segments: u32,
+    /// Plan items of the whole run (progress only).
+    pub items: u64,
+    /// Payload bytes of the whole run (progress only).
+    pub bytes: u64,
+}
+
 /// Opaque per-target parameter bag (merged from CLI/env/yaml). Each module
 /// deserializes it into its own typed params struct.
 #[derive(Clone, Debug, Default)]
@@ -100,6 +151,60 @@ pub trait Source: Send + Sync {
     fn hot_backup(&self) -> bool {
         false
     }
+
+    /// Cut the run into segments, when the source can be larger than one plan.
+    ///
+    /// The session calls this first, before anything else touches the
+    /// source. `Ok(None)` — the default — means the source is never
+    /// segmented, and the run is the single plan of [`Source::analyze`]. A
+    /// layout of one segment means it fits one plan this time: the session then
+    /// runs the single-plan path, which any destination understands. With two
+    /// or more, the session runs segment by segment — for each one
+    /// [`Source::segment_fingerprint`], [`Source::analyze_segment`],
+    /// [`Source::stream_out`] and [`Source::segment_fingerprint`] again — and
+    /// compares [`Source::run_fingerprint`] with [`SegmentLayout::fingerprint`]
+    /// after the last one and on every failure path.
+    ///
+    /// The segments must partition the source: every item belongs to exactly
+    /// one of them, whatever the source holds when the segment is read, so that
+    /// the union of the segments is the whole source and an item added at a
+    /// boundary is not lost between two of them. MUST NOT mutate the source.
+    async fn segment_layout(&self) -> Result<Option<SegmentLayout>> {
+        Ok(None)
+    }
+
+    /// The run-level fingerprint of a segmented run, the same measurement as
+    /// [`SegmentLayout::fingerprint`]. It may be cheaper than a full
+    /// [`Source::fingerprint`] — each segment's content is audited by
+    /// [`Source::segment_fingerprint`] — but must change with any write to the
+    /// source. Read-only.
+    async fn run_fingerprint(&self) -> Result<String> {
+        Err(BackupError::phase(
+            crate::error::Phase::Analyze,
+            "this source is not segmented",
+        ))
+    }
+
+    /// The full fingerprint of segment `index` of the layout: what
+    /// [`Source::fingerprint`] is to a single plan. Read-only.
+    async fn segment_fingerprint(&self, index: u32) -> Result<String> {
+        let _ = index;
+        Err(BackupError::phase(
+            crate::error::Phase::Analyze,
+            "this source is not segmented",
+        ))
+    }
+
+    /// The plan of segment `index` of the layout. The session stamps the
+    /// segment's position ([`crate::plan::BackupPlan::segment`]) on it. MUST NOT
+    /// mutate the source.
+    async fn analyze_segment(&self, index: u32) -> Result<BackupPlan> {
+        let _ = index;
+        Err(BackupError::phase(
+            crate::error::Phase::Analyze,
+            "this source is not segmented",
+        ))
+    }
 }
 
 /// The destination side of a target: validate and apply the streamed payload.
@@ -120,6 +225,16 @@ pub trait Destination: Send + Sync {
     /// of a source that kept changing, and consent to that belongs to both
     /// sides.
     fn accepts_hot_backup(&self) -> bool {
+        false
+    }
+
+    /// Whether this destination restores a segmented run
+    /// ([`crate::plan::BackupPlan::segment`]): each segment's plan describes one
+    /// contiguous part of the source, and the restored parts must add up to the
+    /// whole — preflight and `--overwrite` scoped to the segment, the read-back
+    /// to the segment. The session refuses a segmented plan for a destination
+    /// that does not say so (the default).
+    fn accepts_segments(&self) -> bool {
         false
     }
 
@@ -233,6 +348,15 @@ impl OverwriteTarget {
             crate::plan::human_bytes(plan.estimated_bytes),
             printable(&plan.created_at)
         ));
+        if let Some(segment) = &plan.segment {
+            out.push_str(&format!(
+                "    segment {} of one run: {} item(s), about {} in the whole run; this \
+                 confirmation covers every segment\n",
+                segment.position(),
+                segment.run_items,
+                crate::plan::human_bytes(segment.run_bytes)
+            ));
+        }
         out.push_str("\n  FOUND ON THE DESTINATION  (preflight)\n");
         for check in preflight.checks.iter().take(CONFIRMATION_CHECKS) {
             out.push_str(&format!(
@@ -318,6 +442,7 @@ mod overwrite_tests {
             estimated_bytes: 3 * 1024 * 1024,
             integrity: IntegritySpec::default(),
             payload: serde_json::json!({}),
+            segment: None,
         }
     }
 

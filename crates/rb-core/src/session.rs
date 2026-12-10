@@ -24,7 +24,7 @@ use crate::channel::{
 use crate::error::{BackupError, Phase, Result};
 use crate::interrupt;
 use crate::module::{Destination, OverwriteTarget, Source};
-use crate::plan::{BackupMode, BackupPlan, Preflight};
+use crate::plan::{BackupMode, BackupPlan, PlanSegment, Preflight};
 use crate::progress::{self, Progress, Stage};
 use crate::verification::{RestoreEvidence, VerificationReport};
 use crate::wire::{self, ControlFrame};
@@ -236,42 +236,81 @@ where
     }
 }
 
-/// `baseline` is `None` for a hot backup, which is not audited: its source was
-/// read through one snapshot while it kept changing.
+/// What the source audits before it acknowledges the destination's verdict.
+#[derive(Clone, Copy)]
+enum Audit<'a> {
+    /// A hot backup, which is not audited: its source was read through one
+    /// snapshot while it kept changing.
+    None,
+    /// A single plan: the whole source against its baseline.
+    Whole(&'a str),
+    /// A segment of a segmented run: the segment against its own baseline
+    /// and, after the last segment, the whole run against the run's.
+    Segment {
+        index: u32,
+        baseline: &'a str,
+        run: Option<&'a str>,
+    },
+}
+
+impl Audit<'_> {
+    fn audits(&self) -> bool {
+        !matches!(self, Audit::None)
+    }
+}
+
+/// Measure the source again and compare it with `audit`'s baseline(s).
+async fn audit_now(source: &dyn Source, audit: Audit<'_>) -> Result<()> {
+    match audit {
+        Audit::None => Ok(()),
+        Audit::Whole(baseline) => same_fingerprint(baseline, source.fingerprint().await, None),
+        Audit::Segment {
+            index,
+            baseline,
+            run,
+        } => {
+            same_fingerprint(
+                baseline,
+                source.segment_fingerprint(index).await,
+                Some(index),
+            )?;
+            match run {
+                Some(run) => same_fingerprint(run, source.run_fingerprint().await, None),
+                None => Ok(()),
+            }
+        }
+    }
+}
+
+fn same_fingerprint(baseline: &str, current: Result<String>, segment: Option<u32>) -> Result<()> {
+    let current = current.map_err(|error| {
+        BackupError::phase_src(
+            Phase::Verify,
+            "post-run source fingerprint audit failed",
+            error,
+        )
+    })?;
+    if current == baseline {
+        return Ok(());
+    }
+    Err(BackupError::SourceMutated(match segment {
+        Some(index) => format!(
+            "source fingerprint of segment {} changed during backup ({baseline} -> {current})",
+            u64::from(index) + 1
+        ),
+        None => format!("source fingerprint changed during backup ({baseline} -> {current})"),
+    }))
+}
+
 async fn audit_source_before_ack<S>(
     source: &dyn Source,
-    baseline: Option<&str>,
+    audit: Audit<'_>,
     stream: &mut S,
 ) -> Result<()>
 where
     S: AsyncWrite + Unpin,
 {
-    let Some(baseline) = baseline else {
-        return Ok(());
-    };
-    let current = match source.fingerprint().await {
-        Ok(current) => current,
-        Err(error) => {
-            let error = BackupError::phase_src(
-                Phase::Verify,
-                "post-run source fingerprint audit failed",
-                error,
-            );
-            let _ = wire::send_frame(
-                stream,
-                &ControlFrame::Abort {
-                    reason: error.to_string(),
-                },
-            )
-            .await;
-            let _ = stream.shutdown().await;
-            return Err(error);
-        }
-    };
-    if current != baseline {
-        let error = BackupError::SourceMutated(format!(
-            "source fingerprint changed during backup ({baseline} -> {current})"
-        ));
+    if let Err(error) = audit_now(source, audit).await {
         let _ = wire::send_frame(
             stream,
             &ControlFrame::Abort {
@@ -362,6 +401,17 @@ async fn run_source_scoped(
     // is online and changes while it is read, so an audit would fail every
     // run. Consistency comes from the module's single snapshot instead.
     let hot = source.hot_backup();
+    // A source that may be larger than one plan says how it cuts the run,
+    // before anything else reads it. One segment is an ordinary single plan,
+    // which every destination understands.
+    if !hot {
+        progress.set_stage(Stage::Auditing);
+        if let Some(layout) = source.segment_layout().await? {
+            if layout.segments > 1 {
+                return run_segmented_source(source, channel, progress, max_rate, layout).await;
+            }
+        }
+    }
     let fp_before = if hot {
         warn!(
             "hot backup: the source stays online and is not audited for immutability; \
@@ -378,12 +428,20 @@ async fn run_source_scoped(
     // reading the source is exactly the one whose source state is least
     // certain. `catch_unwind` turns the unwind into an ordinary error, which
     // then goes through the same failure-path fingerprint check as any other.
+    let audit = match fp_before.as_deref() {
+        Some(baseline) => Audit::Whole(baseline),
+        None => Audit::None,
+    };
     let outcome = AssertUnwindSafe(source_run(
         source,
         channel,
         progress,
         max_rate,
-        fp_before.as_deref(),
+        RunPart {
+            audit,
+            segment: None,
+            control: None,
+        },
     ))
     .catch_unwind()
     .await
@@ -452,6 +510,216 @@ async fn run_source_scoped(
     }
 }
 
+/// The source side of a segmented run: each segment is audited, planned,
+/// streamed, verified by the destination and audited again, one after the
+/// other over the same channel; the whole run is measured again after the last
+/// segment, and on every failure path, against the layout's run fingerprint.
+async fn run_segmented_source(
+    source: &dyn Source,
+    channel: &dyn DataChannel,
+    progress: &Progress,
+    max_rate: Option<u64>,
+    layout: crate::module::SegmentLayout,
+) -> Result<SourceOutcome> {
+    info!(
+        segments = layout.segments,
+        items = layout.items,
+        bytes = layout.bytes,
+        "the source is larger than one plan: the run is cut into {} segments of at most {} items, \
+         each planned, transferred and verified in turn",
+        layout.segments,
+        crate::module::segment_items()
+    );
+    let outcome = AssertUnwindSafe(segmented_source_run(
+        source, channel, progress, max_rate, &layout,
+    ))
+    .catch_unwind()
+    .await
+    .unwrap_or_else(|payload| Err(panicked(payload)));
+    progress.set_segment(None);
+    match outcome {
+        Ok(outcome) => {
+            progress.complete();
+            info!(
+                items = outcome.verification.items_verified,
+                bytes = outcome.verification.bytes_verified,
+                blake3 = %outcome.verification.payload_blake3,
+                detail = %outcome.verification.detail,
+                segments = layout.segments,
+                "BACKUP VERIFIED: source unchanged; destination read-back matches"
+            );
+            Ok(outcome)
+        }
+        Err(run_error) => {
+            let failed_stage = progress.stage();
+            progress.set_stage(Stage::Auditing);
+            let audited = source.run_fingerprint().await;
+            progress.set_stage(failed_stage);
+            match audited {
+                Ok(fp_after) if fp_after != layout.fingerprint => {
+                    Err(BackupError::SourceMutated(format!(
+                        "source fingerprint changed during backup ({} -> {fp_after})",
+                        layout.fingerprint
+                    )))
+                }
+                Ok(_) => {
+                    info!("source run failed; source verified unchanged");
+                    Err(run_error)
+                }
+                Err(audit_error) => {
+                    warn!(
+                        error = %audit_error,
+                        "source run failed and the failure-path immutability audit could not \
+                         run; the source is NOT verified unchanged"
+                    );
+                    Err(run_error)
+                }
+            }
+        }
+    }
+}
+
+/// An id that ties the segments of one run together: unique enough that a
+/// destination never mistakes a segment of another run for the next of its
+/// own. Derived from the run's fingerprint, the process and the time, through
+/// BLAKE3, so the core needs no random source of its own.
+fn run_id(fingerprint: &str) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(fingerprint.as_bytes());
+    hasher.update(&std::process::id().to_le_bytes());
+    hasher.update(&nanos.to_le_bytes());
+    hasher.finalize().to_hex()[..32].to_string()
+}
+
+async fn segmented_source_run(
+    source: &dyn Source,
+    channel: &dyn DataChannel,
+    progress: &Progress,
+    max_rate: Option<u64>,
+    layout: &crate::module::SegmentLayout,
+) -> Result<SourceOutcome> {
+    let run_id = run_id(&layout.fingerprint);
+    let mut reports = Vec::with_capacity(layout.segments as usize);
+    let mut bytes_sent = 0_u64;
+    let mut last_plan = None;
+    for index in 0..layout.segments {
+        let segment = PlanSegment {
+            run_id: run_id.clone(),
+            index,
+            count: layout.segments,
+            run_items: layout.items,
+            run_bytes: layout.bytes,
+        };
+        progress.set_segment(Some((index, layout.segments)));
+        // The destination is already waiting for the plan: its stream is
+        // taken at once and kept alive with progress lines while the segment
+        // is audited and analyzed, which can take far longer than a plan
+        // exchange may stall. Only a destination that restores segmented runs
+        // reads such lines; an older one refuses the run on the first.
+        if index == 0 {
+            info!("waiting for the destination to open the plan stream");
+        }
+        let control = exchange_timeout(
+            &format!(
+                "the destination to open the plan stream of segment {} (is the destination \
+                 running, on the same channel and coordinator?)",
+                segment.position()
+            ),
+            channel.accept_stream(),
+        )
+        .await?;
+        let mut keepalive = Some({
+            let (read, write) = tokio::io::split(control);
+            (
+                read,
+                PeerProgressForwarder::start(write, progress.clone(), true),
+            )
+        });
+        progress.set_stage(Stage::Auditing);
+        let prepared = source.segment_fingerprint(index).await;
+        let control = match keepalive.take() {
+            Some((read, forwarder)) => Some(read.unsplit(forwarder.stop().await?)),
+            None => None,
+        };
+        let baseline = match prepared {
+            Ok(baseline) => baseline,
+            Err(error) => {
+                if let Some(mut control) = control {
+                    let _ = channel::abort_plan(&mut control, &error.to_string()).await;
+                }
+                return Err(error);
+            }
+        };
+        let outcome = source_run(
+            source,
+            channel,
+            progress,
+            max_rate,
+            RunPart {
+                audit: Audit::Segment {
+                    index,
+                    baseline: &baseline,
+                    run: segment.is_last().then_some(layout.fingerprint.as_str()),
+                },
+                segment: Some(&segment),
+                control,
+            },
+        )
+        .await?;
+        info!(
+            items = outcome.verification.items_verified,
+            bytes = outcome.verification.bytes_verified,
+            "segment {} verified by the destination; segment source unchanged",
+            segment.position()
+        );
+        bytes_sent = bytes_sent.saturating_add(outcome.bytes_sent);
+        reports.push(outcome.verification);
+        last_plan = Some(outcome.plan);
+    }
+    let plan = last_plan
+        .ok_or_else(|| BackupError::phase(Phase::Analyze, "segmented run with no segment"))?;
+    Ok(SourceOutcome {
+        plan,
+        bytes_sent,
+        verification: crate::verification::run_report(&reports),
+    })
+}
+
+/// A destination that predates segmented runs refuses the first segment —
+/// 1.1 answers `unsupported plan format_version 2`, and a build that does not
+/// skip progress frames on the plan stream `expected Plan frame` — with a
+/// reason that does not say why; this says it.
+fn older_destination_hint(error: BackupError, plan: &BackupPlan) -> BackupError {
+    match error {
+        BackupError::PlanRejected(reason)
+            if plan.segment.is_some()
+                && (reason.contains("expected Plan frame")
+                    || reason.contains("unsupported plan format_version")) =>
+        {
+            BackupError::PlanRejected(format!(
+                "{reason} — the destination predates segmented runs: a source larger than one \
+                 plan needs rust-backup 1.2.0 or later on both peers"
+            ))
+        }
+        other => other,
+    }
+}
+
+/// Which part of a run [`source_run`] carries.
+struct RunPart<'a> {
+    /// What to audit before acknowledging the destination's verdict.
+    audit: Audit<'a>,
+    /// The segment, when the run is segmented.
+    segment: Option<&'a PlanSegment>,
+    /// The plan stream, when the session already took it (every segment of a
+    /// segmented run, kept alive while the segment is audited).
+    control: Option<Box<dyn crate::channel::DuplexStream>>,
+}
+
 /// Turn a caught panic payload into a phase-free error that names it. The
 /// payload is a `&str` for `panic!("literal")` and a `String` for a formatted
 /// panic; anything else (a custom payload type) is reported as such rather than
@@ -474,11 +742,35 @@ async fn source_run(
     channel: &dyn DataChannel,
     progress: &Progress,
     max_rate: Option<u64>,
-    source_baseline: Option<&str>,
+    part: RunPart<'_>,
 ) -> Result<SourceOutcome> {
+    let RunPart {
+        audit,
+        segment,
+        control,
+    } = part;
     // 2. Analyze and build the self-contained plan (read-only).
     progress.set_stage(Stage::Analyzing);
-    let plan = source.analyze().await?;
+    let analyzed = match segment {
+        Some(segment) => source.analyze_segment(segment.index).await.map(|mut plan| {
+            plan.format_version = crate::plan::SEGMENTED_PLAN_FORMAT_VERSION;
+            plan.segment = Some(segment.clone());
+            plan
+        }),
+        None => source.analyze().await,
+    };
+    // The keepalive the destination of a later segment is waiting on has
+    // stopped: a refusal must reach it as a reason, not as a closed stream.
+    let mut control = control;
+    let plan = match analyzed {
+        Ok(plan) => plan,
+        Err(error) => {
+            if let Some(control) = control.as_mut() {
+                let _ = channel::abort_plan(control, &error.to_string()).await;
+            }
+            return Err(error);
+        }
+    };
     // From here until the PlanAck the source only waits: for the destination
     // to connect, run its preflight checks and decide.
     progress.set_stage(Stage::Handshake);
@@ -503,8 +795,19 @@ async fn source_run(
     // refusal the source raises itself, naming the ceiling, before a byte of
     // payload leaves. A tree or bucket above `MAX_PLAN_ITEMS` is not a
     // transport fault and must not be reported as one.
-    channel::validate_plan_bounds(&plan)?;
-    progress.set_totals(plan.items.len(), plan.estimated_bytes);
+    if let Err(error) = channel::validate_plan_bounds(&plan) {
+        if let Some(control) = control.as_mut() {
+            let _ = channel::abort_plan(control, &error.to_string()).await;
+        }
+        return Err(error);
+    }
+    match &plan.segment {
+        Some(segment) => progress.set_totals(
+            usize::try_from(segment.run_items).unwrap_or(usize::MAX),
+            segment.run_bytes,
+        ),
+        None => progress.set_totals(plan.items.len(), plan.estimated_bytes),
+    }
     info!(module = %plan.module, items = plan.items.len(), "source plan ready");
     info!("\n{}", plan.render_summary());
 
@@ -516,20 +819,26 @@ async fn source_run(
         "plan ready; waiting for the destination to connect to the channel and open the plan \
          stream",
     );
-    info!("waiting for the destination to open the plan stream");
-    let stream = exchange_timeout(
-        "the destination to open the plan stream (is the destination running, on the same \
-         channel and coordinator?)",
-        channel.accept_stream(),
-    )
-    .await?;
-    let mut stream = stream;
+    let mut stream = match control {
+        Some(stream) => stream,
+        None => {
+            info!("waiting for the destination to open the plan stream");
+            exchange_timeout(
+                "the destination to open the plan stream (is the destination running, on the \
+                 same channel and coordinator?)",
+                channel.accept_stream(),
+            )
+            .await?
+        }
+    };
     info!("destination connected; sending the plan");
     channel::send_plan(&mut stream, &plan, channel.carriers()).await?;
     progress.set_detail("plan sent; waiting for the destination's preflight checks and decision");
     info!("plan sent; waiting for the destination's preflight checks and decision");
     // recv_ack errors out (PlanRejected) without ever touching the source.
-    let accepted = exchange_timeout("destination PlanAck", channel::recv_ack(&mut stream)).await?;
+    let accepted = exchange_timeout("destination PlanAck", channel::recv_ack(&mut stream))
+        .await
+        .map_err(|error| older_destination_hint(error, &plan))?;
     let (peer_carriers, separate_data_streams) =
         (accepted.carriers, accepted.separate_data_streams);
     progress.set_stage(Stage::Transferring);
@@ -553,10 +862,7 @@ async fn source_run(
 
     if separate_data_streams || agreed_carriers > 1 {
         return source_stream_multi(
-            SourceAudit {
-                source,
-                baseline: source_baseline,
-            },
+            SourceAudit { source, audit },
             channel,
             progress,
             max_rate,
@@ -573,6 +879,7 @@ async fn source_run(
     // Legacy peer layout: plan/control and payload share one substream. New
     // peers negotiate a separate data stream above so their control reader can
     // observe aborts concurrently without splitting a yamux payload stream.
+    let bytes_before = progress.bytes();
     let mut stream_sink = StreamChunkSink::new_counted(stream, progress.clone());
     let (streamed, payload_digest) = {
         let mut sink = PacedSink::new(&mut stream_sink, max_rate);
@@ -600,7 +907,7 @@ async fn source_run(
     }
 
     // 5. Completion frame.
-    let bytes_sent = progress.bytes();
+    let bytes_sent = progress.bytes().saturating_sub(bytes_before);
     wire::send_frame(
         &mut stream,
         &ControlFrame::Done {
@@ -622,10 +929,10 @@ async fn source_run(
         )
     })??;
     let verification = validate_completion_ack(completion)?;
-    if source_baseline.is_some() {
+    if audit.audits() {
         progress.set_stage(Stage::Auditing);
     }
-    audit_source_before_ack(source, source_baseline, &mut stream).await?;
+    audit_source_before_ack(source, audit, &mut stream).await?;
     send_completion_ack_ack(&mut stream).await?;
 
     Ok(SourceOutcome {
@@ -637,7 +944,7 @@ async fn source_run(
 
 struct SourceAudit<'a> {
     source: &'a dyn Source,
-    baseline: Option<&'a str>,
+    audit: Audit<'a>,
 }
 
 /// The control stream of a separate-data run and what was agreed on it.
@@ -715,6 +1022,7 @@ async fn source_stream_multi(
         }
         (received, control_read)
     });
+    let bytes_before = progress.bytes();
     let mut data_sink = MultiStreamChunkSink::new_counted(streams, progress.clone())?;
     let (streamed, payload_digest) = {
         let mut sink = PacedSink::new(&mut data_sink, max_rate).with_abort_watch(&mut abort_rx);
@@ -746,7 +1054,7 @@ async fn source_stream_multi(
         }
         return Err(error);
     }
-    let bytes_sent = progress.bytes();
+    let bytes_sent = progress.bytes().saturating_sub(bytes_before);
     let done_result = wire::send_frame(
         &mut control_write,
         &ControlFrame::Done {
@@ -786,10 +1094,10 @@ async fn source_stream_multi(
     })?;
     let completion = completion?;
     let verification = validate_completion_ack(completion)?;
-    if audit.baseline.is_some() {
+    if audit.audit.audits() {
         progress.set_stage(Stage::Auditing);
     }
-    audit_source_before_ack(audit.source, audit.baseline, &mut control_write).await?;
+    audit_source_before_ack(audit.source, audit.audit, &mut control_write).await?;
     send_completion_ack_ack_split(&mut control_read, &mut control_write).await?;
     Ok(SourceOutcome {
         plan,
@@ -1055,15 +1363,20 @@ where
 /// Where a destination run stands relative to its payload.
 #[derive(Default)]
 struct ApplyState {
+    /// Some payload was applied: a segment of a segmented run, or the plan.
     applied: AtomicBool,
+    /// A `stream_in` started and has not yet returned successfully.
+    running: AtomicBool,
     in_flight: std::sync::OnceLock<interrupt::RestoreInFlight>,
 }
 
 impl ApplyState {
     fn begin(&self) {
         let _ = self.in_flight.set(interrupt::RestoreInFlight::begin());
+        self.running.store(true, Ordering::Relaxed);
     }
     fn mark_applied(&self) {
+        self.running.store(false, Ordering::Relaxed);
         self.applied.store(true, Ordering::Relaxed);
     }
     fn applied(&self) -> bool {
@@ -1071,7 +1384,7 @@ impl ApplyState {
     }
     /// `stream_in` is running: started, not yet returned successfully.
     fn applying(&self) -> bool {
-        self.in_flight.get().is_some() && !self.applied()
+        self.running.load(Ordering::Relaxed)
     }
 }
 
@@ -1117,24 +1430,184 @@ where
     F: FnMut(&PlanReview<'_>) -> Fut + Send,
     Fut: std::future::Future<Output = bool> + Send,
 {
+    let mut previous: Option<Continuation> = None;
+    let mut reports: Vec<VerificationReport> = Vec::new();
+    loop {
+        let (plan, report) =
+            destination_plan(dest, channel, progress, review, applied, previous.as_ref()).await?;
+        let Some(segment) = plan.segment.clone() else {
+            progress.complete();
+            info!(
+                items = report.items_verified,
+                bytes = report.bytes_verified,
+                blake3 = %report.payload_blake3,
+                detail = %report.detail,
+                carriers = channel.carriers(),
+                "{}",
+                restore_verified_headline(&plan)
+            );
+            log_verification_extras(&report);
+            return Ok(plan);
+        };
+        reports.push(report);
+        if segment.is_last() {
+            progress.set_segment(None);
+            progress.complete();
+            let run = crate::verification::run_report(&reports);
+            info!(
+                items = run.items_verified,
+                bytes = run.bytes_verified,
+                blake3 = %run.payload_blake3,
+                detail = %run.detail,
+                carriers = channel.carriers(),
+                segments = segment.count,
+                "{}",
+                restore_verified_headline(&plan)
+            );
+            log_verification_extras(&run);
+            return Ok(plan);
+        }
+        let report = reports.last();
+        info!(
+            items = report.map_or(0, |report| report.items_verified),
+            bytes = report.map_or(0, |report| report.bytes_verified),
+            "segment {} restored and verified; waiting for the next one",
+            segment.position()
+        );
+        previous = Some(Continuation {
+            segment,
+            module: plan.module.clone(),
+            mode: plan.mode.clone(),
+        });
+    }
+}
+
+/// What the next plan of a segmented run must continue.
+struct Continuation {
+    segment: PlanSegment,
+    module: String,
+    mode: BackupMode,
+}
+
+/// Why `plan` cannot be the next plan this destination restores, if it
+/// cannot: a segment must follow the one before it, of the same run, and only
+/// a destination that restores segmented runs takes one.
+fn segment_refusal(
+    previous: Option<&Continuation>,
+    plan: &BackupPlan,
+    dest: &dyn Destination,
+) -> Option<String> {
+    match (previous, &plan.segment) {
+        (None, None) => None,
+        (None, Some(segment)) if segment.index != 0 => Some(format!(
+            "segment {} arrived without the segments before it",
+            segment.position()
+        )),
+        (None, Some(_)) if !dest.accepts_segments() => Some(format!(
+            "the source cut its run into segments, which the {} destination does not restore",
+            crate::plan::printable(&plan.module)
+        )),
+        (None, Some(_)) => None,
+        (Some(previous), Some(segment))
+            if previous.segment.is_followed_by(segment)
+                && previous.module == plan.module
+                && previous.mode == plan.mode =>
+        {
+            None
+        }
+        (Some(previous), _) => Some(format!(
+            "expected segment {}/{} of run {} after segment {}, got {}",
+            u64::from(previous.segment.index) + 2,
+            previous.segment.count,
+            previous.segment.run_id,
+            previous.segment.position(),
+            match &plan.segment {
+                Some(segment) => format!(
+                    "segment {} of run {}",
+                    segment.position(),
+                    crate::plan::printable(&segment.run_id)
+                ),
+                None => "a plan that is not a segment".to_string(),
+            }
+        )),
+    }
+}
+
+/// Receive, check, apply and verify one plan — the run's only plan, or one
+/// segment of a segmented run — and return its verification report.
+async fn destination_plan<F, Fut>(
+    dest: &dyn Destination,
+    channel: &dyn DataChannel,
+    progress: &Progress,
+    review: &mut F,
+    applied: &ApplyState,
+    previous: Option<&Continuation>,
+) -> Result<(BackupPlan, VerificationReport)>
+where
+    F: FnMut(&PlanReview<'_>) -> Fut + Send,
+    Fut: std::future::Future<Output = bool> + Send,
+{
     // 1. Consumer opens the substream and receives the plan.
     progress.set_detail("opening the plan stream to the source");
     let stream = channel.open_stream().await?;
     let mut stream = stream;
-    progress.set_detail(
-        "plan stream open; waiting for the source's plan (the source sends it after its audit \
-         and analysis)",
-    );
-    info!("plan stream open; waiting for the source's plan");
+    let received = match previous {
+        None => {
+            progress.set_detail(
+                "plan stream open; waiting for the source's plan (the source sends it after its \
+                 audit and analysis)",
+            );
+            info!("plan stream open; waiting for the source's plan");
+            // A source cutting its run into segments keeps this wait alive
+            // with progress lines; any other sends the plan first.
+            let view = progress.clone();
+            channel::recv_segment_plan(&mut stream, plan_exchange_timeout(), &mut |line| {
+                view.set_detail(&format!(
+                    "plan stream open; waiting for the source's plan; source: {line}"
+                ));
+            })
+            .await
+        }
+        Some(previous) => {
+            let next = format!(
+                "{}/{}",
+                u64::from(previous.segment.index) + 2,
+                previous.segment.count
+            );
+            progress.set_segment(Some((previous.segment.index + 1, previous.segment.count)));
+            progress.begin_work(
+                Stage::Handshake,
+                &format!("waiting for segment {next}: the source audits and analyzes it"),
+                0,
+                0,
+            );
+            info!("plan stream open; waiting for segment {next}");
+            let view = progress.clone();
+            channel::recv_segment_plan(&mut stream, plan_exchange_timeout(), &mut |line| {
+                view.set_detail(&format!("waiting for segment {next}; source: {line}"));
+            })
+            .await
+        }
+    };
     // An unreadable/unsupported plan is refused on the wire too, so the source
     // fails fast with the reason instead of blocking on a PlanAck that never comes.
-    let received = match exchange_timeout("source plan", channel::recv_plan(&mut stream)).await {
+    let received = match received {
         Ok(received) => received,
         Err(e) => {
             let _ = channel::send_ack(&mut stream, false, &e.to_string(), 1, false, false).await;
             return Err(e);
         }
     };
+    if let Some(reason) = segment_refusal(previous, &received.plan, dest) {
+        let _ = channel::send_ack(&mut stream, false, &reason, 1, false, false).await;
+        let _ = tokio::time::timeout(
+            ABORT_ACK_TIMEOUT,
+            wire::recv_frame::<_, ControlFrame>(&mut stream),
+        )
+        .await;
+        let _ = stream.shutdown().await;
+        return Err(BackupError::PlanRejected(reason));
+    }
     let channel::ReceivedPlan {
         plan,
         carriers: source_requested_carriers,
@@ -1143,7 +1616,16 @@ where
     } = received;
     // The control stream carries progress only when it carries no payload.
     let peer_progress = peer_progress && separate_data_streams;
-    progress.set_totals(plan.items.len(), plan.estimated_bytes);
+    match &plan.segment {
+        Some(segment) => {
+            progress.set_segment(Some((segment.index, segment.count)));
+            progress.set_totals(
+                usize::try_from(segment.run_items).unwrap_or(usize::MAX),
+                segment.run_bytes,
+            );
+        }
+        None => progress.set_totals(plan.items.len(), plan.estimated_bytes),
+    }
     info!(module = %plan.module, "destination received plan");
     info!("\n{}", plan.render_summary());
 
@@ -1179,13 +1661,17 @@ where
     // 3. Decide: preflight must pass AND the review must approve — the
     // overwrite included, when the destination was opened with one.
     let overwrite = dest.overwrite_target();
+    // A later segment of a run the operator approved — overwrite included —
+    // is part of that decision: it is checked by its own preflight, not asked
+    // about again.
     let approved = preflight.ok
-        && review(&PlanReview {
-            plan: &plan,
-            preflight: &preflight,
-            overwrite: overwrite.as_ref(),
-        })
-        .await;
+        && (previous.is_some()
+            || review(&PlanReview {
+                plan: &plan,
+                preflight: &preflight,
+                overwrite: overwrite.as_ref(),
+            })
+            .await);
     // The failed checks themselves, on both peers: the WARN lines above are on
     // the destination only, and the source learns the reason from this ack.
     let failed_checks = failed_check_summary(&preflight);
@@ -1258,6 +1744,7 @@ where
     }
 
     // 4. Apply the streamed payload (no temp files).
+    let bytes_before = progress.bytes();
     let mut src = StreamChunkSource::new_counted(stream, progress.clone());
     let apply_result = apply_interruptibly(dest, &plan, &mut src, applied).await;
     let received_items = src.completed_item_ids();
@@ -1305,13 +1792,11 @@ where
             total_bytes,
             blake3,
         }) => {
-            if total_bytes != progress.bytes() {
+            let received_bytes = progress.bytes().saturating_sub(bytes_before);
+            if total_bytes != received_bytes {
                 return Err(BackupError::phase(
                     Phase::Verify,
-                    format!(
-                        "Done.total_bytes={total_bytes} but received={}",
-                        progress.bytes()
-                    ),
+                    format!("Done.total_bytes={total_bytes} but received={received_bytes}"),
                 ));
             }
             if blake3 != received_digest {
@@ -1340,31 +1825,17 @@ where
                 }
             };
             send_completion_ack(&mut stream, report.clone()).await?;
-            progress.complete();
-            info!(
-                items = report.items_verified,
-                bytes = report.bytes_verified,
-                blake3 = %report.payload_blake3,
-                detail = %report.detail,
-                "{}",
-                restore_verified_headline(&plan)
-            );
-            log_verification_extras(&report);
+            Ok((plan, report))
         }
-        Some(ControlFrame::Abort { reason }) => {
-            return Err(BackupError::phase(
-                Phase::Apply,
-                format!("source aborted: {reason}"),
-            ));
-        }
-        other => {
-            return Err(BackupError::phase(
-                Phase::Verify,
-                format!("expected Done, got {other:?}"),
-            ));
-        }
+        Some(ControlFrame::Abort { reason }) => Err(BackupError::phase(
+            Phase::Apply,
+            format!("source aborted: {reason}"),
+        )),
+        other => Err(BackupError::phase(
+            Phase::Verify,
+            format!("expected Done, got {other:?}"),
+        )),
     }
-    Ok(plan)
 }
 
 /// Fold the destination's consent to a hot-backup plan into its preflight.
@@ -1431,7 +1902,7 @@ async fn destination_stream_multi(
     plan: BackupPlan,
     negotiated: Negotiated,
     applied: &ApplyState,
-) -> Result<BackupPlan> {
+) -> Result<(BackupPlan, VerificationReport)> {
     let Negotiated {
         control,
         carriers,
@@ -1541,18 +2012,7 @@ async fn destination_stream_multi(
         Err(VerdictError::Plain(error)) => return Err(error),
     };
     send_completion_ack(&mut control, report.clone()).await?;
-    progress.complete();
-    info!(
-        items = report.items_verified,
-        bytes = report.bytes_verified,
-        blake3 = %report.payload_blake3,
-        detail = %report.detail,
-        carriers = channel.carriers(),
-        "{}",
-        restore_verified_headline(&plan)
-    );
-    log_verification_extras(&report);
-    Ok(plan)
+    Ok((plan, report))
 }
 
 /// `name: detail` for every failed preflight check, `; `-separated.
@@ -1612,6 +2072,7 @@ async fn destination_multi_verdict(
     progress: &Progress,
     applied: &ApplyState,
 ) -> std::result::Result<VerificationReport, VerdictError> {
+    let bytes_before = progress.bytes();
     let apply_result = apply_interruptibly(dest, plan, src, applied).await;
     apply_result.map_err(VerdictError::Apply)?;
     let received_items = src.completed_item_ids();
@@ -1647,13 +2108,11 @@ async fn destination_multi_verdict(
             total_bytes,
             blake3,
         }) => {
-            if total_bytes != progress.bytes() {
+            let received_bytes = progress.bytes().saturating_sub(bytes_before);
+            if total_bytes != received_bytes {
                 return Err(VerdictError::Verify(BackupError::phase(
                     Phase::Verify,
-                    format!(
-                        "Done.total_bytes={total_bytes} but received={}",
-                        progress.bytes()
-                    ),
+                    format!("Done.total_bytes={total_bytes} but received={received_bytes}"),
                 )));
             }
             if blake3 != received_digest {
@@ -1934,5 +2393,56 @@ mod pacing_tests {
             .contains("destination aborted: injected ENOSPC"));
         assert!(!error.to_string().contains("injected data EOF"));
         notify.await.expect("abort notifier");
+    }
+}
+
+#[cfg(test)]
+mod segment_hint_tests {
+    use super::older_destination_hint;
+    use crate::error::BackupError;
+    use crate::plan::{BackupMode, BackupPlan, IntegritySpec, PlanSegment};
+
+    fn plan(segment: Option<PlanSegment>) -> BackupPlan {
+        BackupPlan {
+            format_version: 2,
+            module: "s3".into(),
+            mode: BackupMode::Copy1to1,
+            created_at: String::new(),
+            source_summary: String::new(),
+            items: Vec::new(),
+            estimated_bytes: 0,
+            integrity: IntegritySpec::default(),
+            payload: serde_json::Value::Null,
+            segment,
+        }
+    }
+
+    /// The refusal a 1.1 destination sends for the first segment — measured
+    /// against the released 1.1.0 binary — gains the reason; any other
+    /// refusal, and a refusal of a single plan, stay as they are.
+    #[test]
+    fn an_older_destinations_refusal_names_the_version_it_needs() {
+        let segment = PlanSegment {
+            run_id: "run".into(),
+            index: 0,
+            count: 3,
+            run_items: 3,
+            run_bytes: 3,
+        };
+        let old = || {
+            BackupError::PlanRejected(
+                "plan rejected: unsupported plan format_version 2 (this build understands 1)"
+                    .into(),
+            )
+        };
+        let hinted = older_destination_hint(old(), &plan(Some(segment)));
+        assert!(hinted.to_string().contains("1.2.0 or later on both peers"));
+        let single = older_destination_hint(old(), &plan(None));
+        assert!(!single.to_string().contains("1.2.0"));
+        let other = older_destination_hint(
+            BackupError::PlanRejected("operator said no".into()),
+            &plan(None),
+        );
+        assert_eq!(other.to_string(), "plan rejected: operator said no");
     }
 }

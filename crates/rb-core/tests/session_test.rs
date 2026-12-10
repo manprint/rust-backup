@@ -77,6 +77,7 @@ fn demo_plan() -> BackupPlan {
         estimated_bytes: 2048,
         integrity: IntegritySpec::default(),
         payload: serde_json::json!({}),
+        segment: None,
     }
 }
 

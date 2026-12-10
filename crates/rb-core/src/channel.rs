@@ -641,22 +641,74 @@ fn plan_too_large(encoded: usize, items: usize) -> BackupError {
 /// (the plan is self-contained, so a version we cannot interpret must never be
 /// half-applied).
 pub async fn recv_plan<S: DuplexStream>(ctrl: &mut S) -> Result<ReceivedPlan> {
-    match wire::recv_frame_bounded::<_, ControlFrame>(ctrl, wire::PLAN_FRAME_LIMIT, Phase::Connect)
-        .await?
-    {
+    received_plan(
+        wire::recv_frame_bounded::<_, ControlFrame>(ctrl, wire::PLAN_FRAME_LIMIT, Phase::Connect)
+            .await?,
+    )
+}
+
+/// Destination: receive the plan, accepting the progress lines a source of a
+/// segmented run sends before it.
+///
+/// Such a source takes the plan stream as soon as it is opened and only then
+/// audits and analyzes the segment, which can take far longer than a plan
+/// exchange may stall; meanwhile it sends `PeerProgress` lines, each of which
+/// is handed to `on_progress` and restarts the `idle` budget. A source that
+/// goes silent for `idle` fails the wait. A source that sends its plan first —
+/// a single plan, or a build that predates segmented runs — is received
+/// exactly as [`recv_plan`] receives it.
+pub async fn recv_segment_plan<S: DuplexStream>(
+    ctrl: &mut S,
+    idle: std::time::Duration,
+    on_progress: &mut (dyn FnMut(&str) + Send),
+) -> Result<ReceivedPlan> {
+    loop {
+        let frame = tokio::time::timeout(
+            idle,
+            wire::recv_frame_bounded::<_, ControlFrame>(
+                ctrl,
+                wire::PLAN_FRAME_LIMIT,
+                Phase::Connect,
+            ),
+        )
+        .await
+        .map_err(|_| {
+            BackupError::phase(
+                Phase::Connect,
+                "plan exchange timed out waiting for source plan",
+            )
+        })??;
+        match frame {
+            Some(ControlFrame::PeerProgress { line, .. }) => on_progress(&line),
+            other => return received_plan(other),
+        }
+    }
+}
+
+/// Source: tell a destination waiting for a plan why none will come.
+pub async fn abort_plan<S: DuplexStream>(ctrl: &mut S, reason: &str) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+    wire::send_frame(
+        ctrl,
+        &ControlFrame::Abort {
+            reason: reason.to_string(),
+        },
+    )
+    .await?;
+    ctrl.shutdown()
+        .await
+        .map_err(|error| BackupError::phase_src(Phase::Connect, "close the plan stream", error))
+}
+
+fn received_plan(frame: Option<ControlFrame>) -> Result<ReceivedPlan> {
+    match frame {
         Some(ControlFrame::Plan {
             plan: p,
             carriers,
             separate_data_streams,
             peer_progress,
         }) => {
-            if p.format_version != crate::plan::PLAN_FORMAT_VERSION {
-                return Err(BackupError::PlanRejected(format!(
-                    "unsupported plan format_version {} (this build understands {})",
-                    p.format_version,
-                    crate::plan::PLAN_FORMAT_VERSION
-                )));
-            }
+            validate_plan_format(&p)?;
             validate_plan_bounds(&p)?;
             Ok(ReceivedPlan {
                 plan: *p,
@@ -670,6 +722,46 @@ pub async fn recv_plan<S: DuplexStream>(ctrl: &mut S) -> Result<ReceivedPlan> {
             Phase::Connect,
             format!("expected Plan frame, got {other:?}"),
         )),
+    }
+}
+
+/// The plan's `format_version` must be one this build understands, and match
+/// what the plan is: [`crate::plan::PLAN_FORMAT_VERSION`] for a single plan,
+/// [`crate::plan::SEGMENTED_PLAN_FORMAT_VERSION`] for a segment of a segmented
+/// run, whose position must make sense on its own.
+pub fn validate_plan_format(plan: &crate::plan::BackupPlan) -> Result<()> {
+    use crate::plan::{
+        MAX_RUN_ID_BYTES, MAX_RUN_SEGMENTS, PLAN_FORMAT_VERSION, SEGMENTED_PLAN_FORMAT_VERSION,
+    };
+    match (&plan.segment, plan.format_version) {
+        (None, PLAN_FORMAT_VERSION) => Ok(()),
+        (Some(segment), SEGMENTED_PLAN_FORMAT_VERSION) => {
+            if segment.count < 2
+                || segment.count > MAX_RUN_SEGMENTS
+                || segment.index >= segment.count
+                || segment.run_id.is_empty()
+                || segment.run_id.len() > MAX_RUN_ID_BYTES
+            {
+                return Err(BackupError::PlanRejected(format!(
+                    "invalid plan segment {}/{} of run {:?} (at most {MAX_RUN_SEGMENTS} segments, \
+                     a run id of 1..={MAX_RUN_ID_BYTES} bytes)",
+                    u64::from(segment.index) + 1,
+                    segment.count,
+                    crate::plan::printable(&segment.run_id)
+                )));
+            }
+            Ok(())
+        }
+        (Some(_), version) | (None, version) => Err(BackupError::PlanRejected(format!(
+            "unsupported plan format_version {version} for a {} plan (this build understands \
+             {PLAN_FORMAT_VERSION} for a single plan and {SEGMENTED_PLAN_FORMAT_VERSION} for a \
+             segment of a segmented run)",
+            if plan.segment.is_some() {
+                "segmented"
+            } else {
+                "single"
+            }
+        ))),
     }
 }
 
@@ -802,6 +894,7 @@ mod tests {
             estimated_bytes: 42,
             integrity: IntegritySpec::default(),
             payload: serde_json::json!({"objects": [{"key": "a/b+c%20d", "size": 42}]}),
+            segment: None,
         }
     }
 

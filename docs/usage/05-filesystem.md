@@ -220,6 +220,8 @@ ogni voce contenuta nella root. Da sapere:
   precedente di un albero con directory `0555`) vengono rese scrivibili dal
   proprietario, senza seguire symlink, e poi cancellate: anche senza root la
   pulizia non si ferma a metà;
+- in un'esecuzione a segmenti la root viene svuotata una volta sola, prima del
+  primo segmento;
 - non è un "riprova senza rischi": il contenuto precedente è già cancellato
   quando il trasferimento comincia. Se il ripristino fallisce a metà, la root
   contiene un albero parziale non certificato; per ripetere basta rilanciare
@@ -232,6 +234,64 @@ conferma mostra anche la directory reale in cui la radice si risolve quando
 differisce (percorso relativo, symlink in un componente intermedio). `--yes` da
 solo non basta. Dettagli in
 [Conferma dell'overwrite](02-trasporto.md#conferma-delloverwrite---overwrite).
+
+## Alberi grandi: esecuzione a segmenti
+
+**Non c'è un limite al numero di voci.** Un albero con più di 100 000 voci
+(file, directory, link, …) viene copiato in **un'unica esecuzione divisa in
+segmenti**, senza nulla da configurare:
+
+```text
+the source is larger than one plan: the run is cut into 44 segments of at most 50000 items, each planned, transferred and verified in turn
+```
+
+Come funziona:
+
+1. **Una passata sui soli metadati** (nessun file viene aperto) percorre
+   l'albero, ne calcola l'impronta — percorso, tipo, dimensione, permessi,
+   proprietario, data di modifica, target dei link, inode, numero di link e
+   **ctime** di ogni voce — e lo taglia in **intervalli di percorsi contigui**
+   nell'ordine di visita (una directory, poi tutto ciò che contiene, poi la
+   directory successiva), di al massimo 50 000 voci ciascuno (meno se i
+   percorsi sono molto lunghi). Un albero fino a 100 000 voci resta un piano
+   unico, come nelle versioni precedenti.
+2. **Ogni segmento è un ciclo completo**, identico a un'esecuzione singola ma
+   limitato al proprio intervallo: impronta completa del contenuto dei suoi
+   file, piano, preflight, trasferimento, rilettura di verifica e di nuovo
+   l'impronta. Un sottoalbero che non tocca l'intervallo non viene nemmeno
+   elencato.
+3. **Alla fine l'impronta dei metadati dell'intero albero viene ricalcolata**
+   e confrontata con quella iniziale. Il ctime lo cambia il kernel a ogni
+   scrittura sul contenuto o sui metadati di un file, e nessuna system call lo
+   riporta indietro: una modifica in qualunque punto durante l'esecuzione —
+   anche in un segmento già verificato, anche riscrivendo un file con la
+   stessa dimensione e rimettendo la vecchia data di modifica — fa fallire
+   l'esecuzione con `SOURCE-IMMUTABILITY VIOLATION` (exit code `6`).
+
+Sulla destinazione:
+
+- il primo segmento trova la root vuota (o la svuota con `--overwrite`); i
+  successivi **non svuotano nulla** e rifiutano di partire se nel proprio
+  intervallo c'è già qualcosa;
+- un hard link punta sempre al primo percorso del suo inode in ordine di
+  visita, quindi a un file dello stesso segmento o di uno precedente, già
+  ripristinato;
+- le directory che contengono voci di più segmenti (anche quelle in sola
+  lettura, `0555`) vengono riaperte in scrittura per il segmento e ricevono di
+  nuovo permessi, proprietario e data di modifica della sorgente subito dopo:
+  alla fine l'albero è identico a quello di un'esecuzione singola.
+
+Alla fine entrambi i lati stampano un solo `BACKUP VERIFIED` /
+`RESTORE VERIFIED` con totali e numero di segmenti; il piano (e l'overwrite) si
+conferma una volta sola. `rust-backup plan filesystem …` mostra il piano di
+ogni segmento. **Entrambi i peer devono essere 1.2.0 o successivi**: una
+destinazione più vecchia rifiuta il primo segmento prima di scrivere
+qualsiasi cosa. Il limite è di 10 000 segmenti (500 milioni di voci) per
+esecuzione.
+
+Misura su un solo host (NVMe): 300 000 file (614 MB) in 21,8 s, 7 segmenti,
+0,34 GB di memoria di picco per lato. La 1.1.0 rifiutava alberi oltre 200 000
+voci.
 
 ## Interruzioni
 
@@ -330,6 +390,10 @@ storage di rete con molte code) il tempo scende quasi in proporzione; su un
 disco meccanico singolo più letture contemporanee possono rallentare, e conviene
 `--audit-jobs 1`. L'analisi riusa l'elenco dell'albero fatto dall'impronta
 invece di ripercorrerlo.
+
+In un'esecuzione a segmenti il contenuto di ogni file viene comunque letto tre
+volte (impronta del segmento, stream, impronta del segmento); in più l'albero
+viene percorso due volte sui soli metadati (inizio e fine esecuzione).
 
 Cosa resta fuori dal perimetro, per scelta esplicita:
 

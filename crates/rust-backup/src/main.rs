@@ -785,6 +785,37 @@ async fn print_plan(reg: &ModuleRegistry, a: &PlanArgs) -> anyhow::Result<()> {
     let params = merge_params(underlay.as_ref().map(|t| &t.params), a.params.overlay()?);
     refuse_unsupported_hot_backup(&m, &params)?;
     let src = m.open_source(&params).await.map_err(anyhow::Error::new)?;
+    // A source larger than one plan is shown as the run would cut it: every
+    // segment's plan, each refused exactly as the run would refuse it.
+    let layout = if src.hot_backup() {
+        None
+    } else {
+        src.segment_layout().await.map_err(anyhow::Error::new)?
+    };
+    if let Some(layout) = layout.filter(|layout| layout.segments > 1) {
+        println!(
+            "Segmented run: {} items, {} in {} segments of at most {} items, each planned, \
+             transferred and verified in turn\n",
+            layout.items,
+            rb_core::plan::human_bytes(layout.bytes),
+            layout.segments,
+            rb_core::module::segment_items()
+        );
+        for index in 0..layout.segments {
+            let plan = src
+                .analyze_segment(index)
+                .await
+                .map_err(anyhow::Error::new)?;
+            rb_core::channel::validate_plan_bounds(&plan).map_err(anyhow::Error::new)?;
+            println!(
+                "Segment {}/{}\n{}",
+                u64::from(index) + 1,
+                layout.segments,
+                plan.render()
+            );
+        }
+        return Ok(());
+    }
     let plan = src.analyze().await.map_err(anyhow::Error::new)?;
     // The dry-run has to refuse exactly what a transfer would refuse, or its
     // whole point is lost: a plan past the item ceiling must be named here, in

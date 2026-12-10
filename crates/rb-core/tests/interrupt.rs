@@ -70,6 +70,7 @@ impl Source for OneBlob {
             estimated_bytes: 64,
             integrity: IntegritySpec::default(),
             payload: serde_json::json!({}),
+            segment: None,
         })
     }
     async fn stream_out(&self, _plan: &BackupPlan, sink: &mut dyn ChunkSink) -> Result<()> {

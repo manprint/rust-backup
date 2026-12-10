@@ -2,6 +2,52 @@
 
 ## Unreleased
 
+### Added
+
+- **core, filesystem, s3: segmented runs — no limit on the number of objects
+  or entries.** A filesystem tree or S3 bucket larger than one plan (more than
+  100 000 entries or objects) used to be refused at the plan's 200 000-item
+  ceiling. It is now copied in one run cut into segments, with the same
+  commands and no new option. A metadata-only pass (a tree walk that opens no
+  file; an S3 listing with no per-object request) measures the whole source
+  and cuts it into contiguous ranges — paths in walk order, keys in key order
+  — that cover every possible path or key exactly once. Each segment then runs
+  the whole single-run cycle limited to its range: its full fingerprint, plan,
+  destination preflight, transfer, read-back and fingerprint again. After the
+  last segment the whole source is measured again, so a write anywhere during
+  the run — in a segment verified long before, too — fails it with
+  `SourceMutated` (exit 6). For the filesystem that pass hashes every entry's
+  inode, link count and **ctime**, which the kernel moves on every write and no
+  system call sets back: a file rewritten with its size and mtime restored is
+  still caught. One confirmation (`--yes`, `--confirm-overwrite`) covers every
+  segment; `--overwrite` empties the filesystem root once, before the first
+  segment, and cleans each S3 key range in its own segment; progress lines are
+  prefixed `[segment k/N]`; both peers end with one `BACKUP VERIFIED` /
+  `RESTORE VERIFIED` over the whole run. `plan` prints every segment's plan.
+  Segments hold 50 000 items, a measured trade-off between peak memory (a
+  peer's memory peaks with the plan it holds) and the pipeline drain at each
+  segment boundary. A source of up to 100 000 items still runs as one plan,
+  unchanged on the wire. Limits: 10 000 segments (500 million items) per run.
+  Hard links always point
+  into the same or an earlier segment; directories filled by several segments,
+  read-only ones included, get their mode, owner and mtime back after each.
+  Measured on one host (NVMe, MinIO in Docker): an S3 bucket of 1 050 000
+  objects in 786 s in 21 segments, peak RSS 0.50 GB on the source and 0.68 GB
+  on the destination; a tree of 300 000 files (614 MB) in 21.8 s in 7
+  segments, 0.34 GB per peer. 1.1.0 refused both.
+- **core:** `Source::segment_layout`, `run_fingerprint`,
+  `segment_fingerprint`, `analyze_segment` and
+  `Destination::accepts_segments` (all with defaults: a module that does not
+  implement them runs exactly as before). Plan format 2 carries a
+  `PlanSegment`; a single plan is still format 1, byte for byte as before.
+
+### Changed
+
+- **Compatibility:** a source larger than one plan needs 1.2.0 on both peers.
+  An older destination refuses the first segment before anything is written,
+  and the source names the reason. Every run that fits one plan is unchanged
+  on the wire and interoperates with 1.1.x.
+
 ### Fixed
 
 - **filesystem:** `--overwrite` as a non-root user stopped halfway with

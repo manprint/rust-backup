@@ -90,8 +90,21 @@ pub(crate) fn validate_with(
     let root = Path::new(&params.root);
     let parent = root.parent().unwrap_or_else(|| Path::new("."));
     let parent_ok = parent.is_dir();
-    let target_empty = destination_is_empty(root)?;
-    let (empty_ok, empty_detail) = if target_empty {
+    let (empty_ok, empty_detail) = if !first_part(plan) {
+        // A later segment of a run lands next to the earlier ones: the root is
+        // not empty, but nothing may sit in this segment's own range yet, and
+        // what it builds on — the directories above it, the files its hard
+        // links point at — must be what the earlier segments restored.
+        match later_segment_refusal(root, &payload)? {
+            Some(reason) => (false, reason),
+            None => (
+                true,
+                String::from(
+                    "the segment's part of the destination is empty; earlier segments in place",
+                ),
+            ),
+        }
+    } else if destination_is_empty(root)? {
         (true, String::from("destination root is absent or empty"))
     } else if !params.overwrite {
         (
@@ -178,11 +191,21 @@ pub(crate) async fn stream_in(
     let items = plan.items.clone();
     let prepared = std::sync::Arc::clone(&payload);
     let overwrite = params.overwrite;
+    let first = first_part(plan);
     let root_path = std::path::PathBuf::from(&params.root);
     crate::blocking(Phase::Apply, move || {
         validate_entries(&prepared)?;
         validate_items(&items, &prepared)?;
         let root = root_path.as_path();
+        if !first {
+            // Never emptied: the root holds the earlier segments of the run.
+            if let Some(reason) = later_segment_refusal(root, &prepared)? {
+                return Err(BackupError::phase(Phase::Apply, reason));
+            }
+            create_destination_root(root)?;
+            open_context(root, &prepared)?;
+            return create_directories(root, &prepared);
+        }
         if !destination_is_empty(root)? {
             if !overwrite {
                 return Err(BackupError::phase(
@@ -355,9 +378,14 @@ fn validate_items(items: &[rb_core::plan::PlanItem], payload: &FilesystemPlan) -
 pub(crate) fn verify_metadata(params: &FilesystemParams, plan: &BackupPlan) -> Result<()> {
     let expected = payload(plan, Phase::Verify)?;
     let root = crate::walk::checked_root(params, Phase::Verify)?;
-    let actual = crate::walk::collect(&root, crate::walk::Atime::Ignore).map_err(|error| {
-        BackupError::phase_src(Phase::Verify, "scan restored filesystem", error)
-    })?;
+    let actual = crate::walk::collect_range(
+        &root,
+        crate::walk::Atime::Ignore,
+        expected.range.as_ref(),
+        Some(&earlier_link_targets(&root, &expected, Phase::Verify)?),
+    )
+    .map_err(|error| BackupError::phase_src(Phase::Verify, "scan restored filesystem", error))?;
+    verify_context(params, &root, &expected)?;
     if actual.entries.len() != expected.entries.len() {
         return Err(BackupError::phase(
             Phase::Verify,
@@ -373,22 +401,7 @@ pub(crate) fn verify_metadata(params: &FilesystemParams, plan: &BackupPlan) -> R
     let mut expected_entries: Vec<_> = expected.entries.iter().collect();
     expected_entries.sort_by(|a, b| a.path.cmp(&b.path));
     for (source, destination) in expected_entries.into_iter().zip(&actual.entries) {
-        let ownership_matches = !params.preserve_ownership
-            || (source.uid == destination.uid && source.gid == destination.gid);
-        if source.path != destination.path
-            || source.kind != destination.kind
-            // A directory's `st_size` is the filesystem's own bookkeeping
-            // (it never shrinks on ext4), not restorable state.
-            || (source.kind != "dir" && source.size != destination.size)
-            || source.mode != destination.mode
-            || source.mtime != destination.mtime
-            || source.mtime_nsec != destination.mtime_nsec
-            || source.target != destination.target
-            || source.hardlink_to != destination.hardlink_to
-            || source.rdev != destination.rdev
-            || source.xattrs != destination.xattrs
-            || !ownership_matches
-        {
+        if !same_entry(params, source, destination) {
             return Err(BackupError::phase(
                 Phase::Verify,
                 format!(
@@ -406,6 +419,233 @@ pub(crate) fn verify_metadata(params: &FilesystemParams, plan: &BackupPlan) -> R
                 expected.total_bytes, actual.total_bytes
             ),
         ));
+    }
+    Ok(())
+}
+
+/// Whether `destination` restores `source`: path, kind and every restorable
+/// metadata field the run asked for.
+fn same_entry(
+    params: &FilesystemParams,
+    source: &FilesystemEntry,
+    destination: &FilesystemEntry,
+) -> bool {
+    let ownership_matches = !params.preserve_ownership
+        || (source.uid == destination.uid && source.gid == destination.gid);
+    source.path == destination.path
+        && source.kind == destination.kind
+        // A directory's `st_size` is the filesystem's own bookkeeping (it never
+        // shrinks on ext4), not restorable state.
+        && (source.kind == "dir" || source.size == destination.size)
+        && source.mode == destination.mode
+        && source.mtime == destination.mtime
+        && source.mtime_nsec == destination.mtime_nsec
+        && source.target == destination.target
+        && source.hardlink_to == destination.hardlink_to
+        && source.rdev == destination.rdev
+        && source.xattrs == destination.xattrs
+        && ownership_matches
+}
+
+/// Whether `plan` is a whole restore or the first segment of a run: the one
+/// that finds the root empty or, with `--overwrite`, empties it.
+fn first_part(plan: &BackupPlan) -> bool {
+    plan.segment
+        .as_ref()
+        .is_none_or(|segment| segment.index == 0)
+}
+
+/// A segment's entries must all lie in its range, and its context must be
+/// directories above them that an earlier segment restored: the ancestors of
+/// the range's lower bound. The destination applies the context's metadata,
+/// so nothing else may be named there.
+pub(crate) fn validate_segment_scope(plan: &FilesystemPlan) -> Result<()> {
+    let Some(range) = &plan.range else {
+        if plan.context.is_empty() {
+            return Ok(());
+        }
+        return Err(BackupError::phase(
+            Phase::Validate,
+            "filesystem plan carries context directories but no segment range",
+        ));
+    };
+    for entry in &plan.entries {
+        if !range.contains(&entry.path) {
+            return Err(BackupError::phase(
+                Phase::Validate,
+                format!(
+                    "filesystem entry {:?} lies outside the range of its segment",
+                    entry.path
+                ),
+            ));
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    for entry in &plan.context {
+        let path = crate::walk::relative_path(&entry.path, Phase::Validate)?;
+        let above = range
+            .after
+            .as_deref()
+            .is_some_and(|after| Path::new(after).starts_with(&path));
+        if entry.kind != "dir" || !above || !seen.insert(entry.path.as_str()) {
+            return Err(BackupError::phase(
+                Phase::Validate,
+                format!(
+                    "filesystem segment context {:?} is not a directory above the segment",
+                    entry.path
+                ),
+            ));
+        }
+        if entry.target.is_some()
+            || entry.hardlink_to.is_some()
+            || entry.rdev.is_some()
+            || !entry.xattrs.is_empty()
+        {
+            return Err(BackupError::phase(
+                Phase::Validate,
+                format!(
+                    "filesystem segment context {:?} carries more than directory metadata",
+                    entry.path
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Why a later segment of a run cannot be restored into `root`, if it cannot:
+/// something already sits in its range, a context directory is not the
+/// directory an earlier segment restored, or a hard link's target is not a
+/// regular file.
+fn later_segment_refusal(root: &Path, plan: &FilesystemPlan) -> Result<Option<String>> {
+    let meta = match fs::symlink_metadata(root) {
+        Ok(meta) => meta,
+        Err(error) => {
+            return Ok(Some(format!(
+                "destination root {} of a running segmented restore: {error}",
+                root.display()
+            )))
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Ok(Some(format!(
+            "destination root {} is no longer a directory",
+            root.display()
+        )));
+    }
+    let Some(range) = &plan.range else {
+        return Ok(Some(String::from(
+            "a later segment of a run must carry its range",
+        )));
+    };
+    let mut present = Vec::new();
+    crate::walk::walk(
+        root,
+        crate::walk::Atime::Ignore,
+        Some(range),
+        &mut crate::walk::Links::default(),
+        &mut |entry, _| {
+            present.push(entry.path);
+            Ok(())
+        },
+    )
+    .map_err(|error| BackupError::phase_src(Phase::Validate, "scan destination", error))?;
+    if !present.is_empty() {
+        let shown = present
+            .iter()
+            .take(5)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Ok(Some(format!(
+            "{} entries already exist in this segment's part of the destination ({shown}): \
+             something else is writing to it",
+            present.len()
+        )));
+    }
+    for entry in &plan.context {
+        let path = at_root(root, &entry.path, Phase::Validate)?;
+        if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir()) {
+            return Ok(Some(format!(
+                "{} is not the directory an earlier segment restored",
+                path.display()
+            )));
+        }
+    }
+    for target in outside_link_targets(plan) {
+        let path = at_root(root, target, Phase::Validate)?;
+        if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
+            return Ok(Some(format!(
+                "{} is not the regular file an earlier segment restored",
+                path.display()
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// The hard-link targets of a segment that lie outside it (in an earlier
+/// segment).
+fn outside_link_targets(plan: &FilesystemPlan) -> impl Iterator<Item = &str> {
+    let range = plan.range.as_ref();
+    plan.entries
+        .iter()
+        .filter_map(|entry| entry.hardlink_to.as_deref())
+        .filter(move |target| range.is_some_and(|range| !range.contains(target)))
+}
+
+/// Seed for the read-back walk of a segment: the destination inode of each
+/// hard-link target outside it, so a restored link reads as a link to that
+/// path, exactly as the source's walk saw it.
+fn earlier_link_targets(
+    root: &Path,
+    plan: &FilesystemPlan,
+    phase: Phase,
+) -> Result<crate::walk::Hardlinks> {
+    use std::os::unix::fs::MetadataExt;
+    let mut seeds = crate::walk::Hardlinks::new();
+    for target in outside_link_targets(plan) {
+        let path = at_root(root, target, phase)?;
+        let meta = fs::symlink_metadata(&path).map_err(|e| io_error(phase, &path, e))?;
+        seeds.insert((meta.dev(), meta.ino()), target.to_owned());
+    }
+    Ok(seeds)
+}
+
+/// A segment's context directories must carry, once it is restored, the
+/// metadata the source has: its entries were written into them.
+fn verify_context(params: &FilesystemParams, root: &Path, plan: &FilesystemPlan) -> Result<()> {
+    for source in &plan.context {
+        let path = at_root(root, &source.path, Phase::Verify)?;
+        let meta = fs::symlink_metadata(&path).map_err(|e| io_error(Phase::Verify, &path, e))?;
+        let mut destination = crate::walk::entry_from_meta(Path::new(&source.path), &meta);
+        destination.kind = if meta.is_dir() { "dir" } else { "other" }.into();
+        if !same_entry(params, source, &destination) {
+            return Err(BackupError::phase(
+                Phase::Verify,
+                format!(
+                    "filesystem metadata mismatch at {:?}: source={source:?} \
+                     destination={destination:?}",
+                    source.path
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Before a segment writes into the directories above it, make them writable
+/// by the restore again: an earlier segment gave them their final mode, which
+/// may deny it. Owner-only, like every directory the restore creates; the
+/// final mode comes back with `apply_metadata`.
+fn open_context(root: &Path, plan: &FilesystemPlan) -> Result<()> {
+    for entry in &plan.context {
+        let path = at_root(root, &entry.path, Phase::Apply)?;
+        let private = FilesystemEntry {
+            mode: OWNER_ONLY_DIR,
+            ..entry.clone()
+        };
+        chmod_no_follow(&path, &private)?;
     }
     Ok(())
 }
@@ -584,6 +824,19 @@ fn create_nodes(root: &Path, plan: &FilesystemPlan) -> Result<()> {
                     )
                 })?;
                 let target = at_root(root, first, Phase::Apply)?;
+                // A link to a file of an earlier segment of the run names a
+                // path this restore did not create in this pass: it must be a
+                // regular file, as the plan says.
+                if !fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_file()) {
+                    return Err(BackupError::phase(
+                        Phase::Apply,
+                        format!(
+                            "hardlink {} names {}, which is not a regular file in the destination",
+                            entry.path,
+                            target.display()
+                        ),
+                    ));
+                }
                 if fs::symlink_metadata(&path).is_ok() {
                     fs::remove_file(&path).map_err(|e| io_error(Phase::Apply, &path, e))?;
                 }
@@ -621,7 +874,9 @@ fn create_nodes(root: &Path, plan: &FilesystemPlan) -> Result<()> {
 
 fn apply_metadata(root: &Path, plan: &FilesystemPlan, chown: bool) -> Result<()> {
     // Apply directories last so child creation cannot change their final mtime.
-    let mut entries: Vec<_> = plan.entries.iter().collect();
+    // A segment's context directories — above its entries, restored by an
+    // earlier segment — get theirs again: this segment's entries just moved it.
+    let mut entries: Vec<_> = plan.entries.iter().chain(&plan.context).collect();
     entries.sort_by_key(|entry| (entry.kind == "dir", std::cmp::Reverse(entry.path.len())));
     for entry in entries {
         if entry.kind == "hardlink" {
@@ -742,6 +997,8 @@ fn validate_entries(plan: &FilesystemPlan) -> Result<()> {
         }
     }
 
+    validate_segment_scope(plan)?;
+
     // Two cross-entry rules. Both are about what one entry can make another
     // entry's path mean, which the per-entry checks above cannot see.
     let kinds: HashMap<&str, &str> = plan
@@ -778,6 +1035,13 @@ fn validate_entries(plan: &FilesystemPlan) -> Result<()> {
         if let Some(target) = &entry.hardlink_to {
             match kinds.get(target.as_str()) {
                 Some(&"file") => {}
+                // A segment's link to a file of an earlier segment: the target
+                // must come before the segment's range, and is checked to be a
+                // regular file in the destination before it is linked.
+                None if plan
+                    .range
+                    .as_ref()
+                    .is_some_and(|range| range.precedes(target)) => {}
                 Some(kind) => {
                     return Err(BackupError::phase(
                         Phase::Validate,

@@ -99,31 +99,47 @@ usa `plan` prima, alla conferma non ci sono sorprese.
   sulla rete.
 - **Controllare la deriva** fra due momenti, salvando l'output e confrontandolo.
 
-## Tetto agli elementi
+## Tetto agli elementi e esecuzioni a segmenti
 
-Un piano può contenere al massimo **200 000 elementi**. Vale per tutti i moduli —
-un file, una collection, un oggetto S3, una tabella contano uno ciascuno — ed è
-il limite che impedisce a un piano ricevuto dal peer di dettare quanta memoria
-allochi la destinazione.
+Un singolo piano può contenere al massimo **200 000 elementi** — un file, una
+collection, un oggetto S3, una tabella contano uno ciascuno: è il limite che
+impedisce a un piano ricevuto dal peer di dettare quanta memoria allochi la
+destinazione.
 
-Il rifiuto arriva dalla **sorgente**, appena il piano è costruito, e nomina il
-tetto:
+I moduli **filesystem** e **S3** non hanno invece un limite per esecuzione:
+una sorgente con più di 100 000 voci viene divisa automaticamente in
+**segmenti** (intervalli contigui di percorsi o di chiavi), ognuno con il
+proprio piano, preflight, trasferimento e verifica, dentro un'unica
+esecuzione e un unico audit di immutabilità complessivo. `plan` mostra allora
+una riga di riepilogo e il piano di ogni segmento:
+
+```text
+Segmented run: 1050000 items, 160.15 MiB in 21 segments of at most 50000 items, each planned, transferred and verified in turn
+
+Segment 1/21
+Backup plan  module=s3  mode=Copy1to1  created=…
+  S3 bucket big
+  items: 50000   estimated: 7.62 MiB   integrity: blake3
+…
+```
+
+Dettagli in [05-filesystem.md](05-filesystem.md#alberi-grandi-esecuzione-a-segmenti)
+e [06-s3.md](06-s3.md#bucket-grandi-esecuzione-a-segmenti).
+
+Per PostgreSQL e MongoDB il tetto resta per esecuzione (200 000 tabelle o
+collection, ben oltre ogni caso reale). Il rifiuto arriva dalla **sorgente**,
+appena il piano è costruito, e nomina il tetto:
 
 ```text
 plan has 243187 items; limit is 200000
 ```
 
-Il modulo S3 lo anticipa ancora: conta le chiavi dalla sola elencazione, prima
-di leggere qualsiasi oggetto, e si ferma con `S3 bucket "…" holds more than
-200000 objects under the selected prefix, …`.
-
-`plan` fa scattare lo stesso rifiuto senza aprire nessun canale: è il modo per
-scoprirlo prima di avviare il trasferimento. Un albero o un bucket troppo grande
-si divide in più run con radici (o `--prefix`) più strette; per S3 c'è un esempio
-completo in [06-s3.md](06-s3.md#bucket-grandi-limite-per-esecuzione-e-tempi).
+`plan` fa scattare lo stesso rifiuto senza aprire nessun canale.
 
 Il piano viaggia come un frame solo, quindi al tetto sugli elementi si accompagna
 un limite di dimensione del frame (128 MiB) dimensionato per contenerne 200 000.
+I segmenti filesystem e S3 vengono tagliati anche in base alla lunghezza dei
+percorsi e delle chiavi, così restano ben sotto questo limite.
 Un piano sotto il tetto ma con nomi o metadati abnormi può sbattere su
 quest'ultimo; anche in quel caso il rifiuto è della sorgente, dice i byte e
 suggerisce di restringere l'ambito:

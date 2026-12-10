@@ -12,6 +12,67 @@ use serde::{Deserialize, Serialize};
 /// destination rejects a plan whose `format_version` it does not understand.
 pub const PLAN_FORMAT_VERSION: u16 = 1;
 
+/// Format version of a plan that is one segment of a segmented run
+/// ([`BackupPlan::segment`]). A build that predates segmented runs knows only
+/// [`PLAN_FORMAT_VERSION`] and refuses such a plan at once: it would otherwise
+/// restore the first segment, certify it, and stop — a partial copy that looks
+/// complete. A run that fits one plan keeps [`PLAN_FORMAT_VERSION`], so it
+/// still restores on an older destination.
+pub const SEGMENTED_PLAN_FORMAT_VERSION: u16 = 2;
+
+/// The most segments one run may have: at [`crate::module::SEGMENT_ITEMS`]
+/// items each, five hundred million items. The destination keeps one small
+/// report per segment until the run ends.
+pub const MAX_RUN_SEGMENTS: u32 = 10_000;
+
+/// The longest run id a segment may carry.
+pub const MAX_RUN_ID_BYTES: usize = 128;
+
+/// Where a plan stands in a segmented run.
+///
+/// A source too large for one plan ([`crate::channel::MAX_PLAN_ITEMS`]) is cut
+/// into consecutive segments, each a complete, self-contained plan for one
+/// contiguous part of the source, sent one after the other over the same
+/// channel. The destination restores and verifies each before the next is
+/// sent; the source audits each segment before and after, and the whole run
+/// once more after the last one.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct PlanSegment {
+    /// The same for every segment of one run, and different from another
+    /// run's: the destination refuses a segment of some other run.
+    pub run_id: String,
+    /// 0-based position of this segment.
+    pub index: u32,
+    /// How many segments the run has.
+    pub count: u32,
+    /// Plan items of the whole run, as the source counted them when it cut the
+    /// segments (progress only; each segment is checked on its own).
+    pub run_items: u64,
+    /// Payload bytes of the whole run, likewise.
+    pub run_bytes: u64,
+}
+
+impl PlanSegment {
+    /// Whether this is the run's last segment.
+    pub fn is_last(&self) -> bool {
+        self.index.saturating_add(1) == self.count
+    }
+
+    /// Whether `next` is the segment that follows this one in the same run.
+    pub fn is_followed_by(&self, next: &PlanSegment) -> bool {
+        next.run_id == self.run_id
+            && next.count == self.count
+            && next.run_items == self.run_items
+            && next.run_bytes == self.run_bytes
+            && Some(next.index) == self.index.checked_add(1)
+    }
+
+    /// `k/N`, 1-based, for the operator.
+    pub fn position(&self) -> String {
+        format!("{}/{}", u64::from(self.index) + 1, self.count)
+    }
+}
+
 /// Backup operation mode. Extensible: new modes (incremental, snapshot, PITR…)
 /// are added here without breaking existing ones.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -91,6 +152,11 @@ pub struct BackupPlan {
     /// destination module needs to perform the restore (DDL, role defs, ACLs,
     /// index specs, fs metadata, bucket policy…).
     pub payload: serde_json::Value,
+    /// Set when the plan is one segment of a segmented run (and then
+    /// `format_version` is [`SEGMENTED_PLAN_FORMAT_VERSION`]); absent from the
+    /// wire otherwise, so a single plan encodes exactly as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segment: Option<PlanSegment>,
 }
 
 impl BackupPlan {
@@ -117,6 +183,14 @@ impl BackupPlan {
             printable(&self.created_at)
         ));
         out.push_str(&format!("  {}\n", printable(&self.source_summary)));
+        if let Some(segment) = &self.segment {
+            out.push_str(&format!(
+                "  segment {} of one run: {} item(s), about {} in the whole run\n",
+                segment.position(),
+                segment.run_items,
+                human_bytes(segment.run_bytes)
+            ));
+        }
         out.push_str(&format!(
             "  items: {}   estimated: {}   integrity: {}\n",
             self.items.len(),
@@ -284,6 +358,7 @@ mod tests {
             estimated_bytes: names.len() as u64,
             integrity: IntegritySpec::default(),
             payload: serde_json::Value::Null,
+            segment: None,
         }
     }
 

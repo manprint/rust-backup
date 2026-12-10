@@ -72,6 +72,7 @@ async fn plan_serde_roundtrip() {
         estimated_bytes: 1024,
         integrity: IntegritySpec::default(),
         payload: serde_json::json!({"root": "/data"}),
+        segment: None,
     };
     let js = serde_json::to_string(&plan).unwrap();
     let back: BackupPlan = serde_json::from_str(&js).unwrap();
@@ -97,6 +98,7 @@ fn bounded_plan() -> BackupPlan {
         estimated_bytes: 0,
         integrity: IntegritySpec::default(),
         payload: serde_json::Value::Null,
+        segment: None,
     }
 }
 
@@ -294,6 +296,7 @@ fn plan_frame_budget_covers_the_item_ceiling() {
         estimated_bytes: 0,
         integrity: IntegritySpec::default(),
         payload: serde_json::Value::Null,
+        segment: None,
     };
     validate_plan_bounds(&plan).expect("a plan exactly at the ceiling is accepted");
 
