@@ -18,6 +18,11 @@
   to the extension by hand, cannot be reproduced and is refused at that point,
   before the data load. Matrix row `M-PG-EXT-09`.
 
+### Changed
+
+- **deploy:** the kit and the container examples of the usage guide pin
+  `1.3.5`.
+
 ## 1.3.4 — release (2026-12-11)
 
 Patch release for a wrong backend endpoint. Each peer now checks that its own
