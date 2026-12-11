@@ -1,6 +1,14 @@
 # Changelog
 
-## Unreleased
+## 1.3.4 — release (2026-12-11)
+
+Patch release for a wrong backend endpoint. Each peer now checks that its own
+backend is reachable before the transport opens and fails at once when it is
+not, instead of in preflight after the source has analyzed. No option, wire
+frame or plan format changes: peers interoperate with 1.3.x in both
+directions. One exit code moves: an S3 destination whose bucket is missing
+without `create_bucket` now exits `7` (before the transport) instead of `3`
+(preflight).
 
 ### Changed
 
