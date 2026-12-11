@@ -830,6 +830,8 @@ pub(crate) struct SourcePool {
     probed: AtomicBool,
     /// Hot backup: every connection reads through one snapshot transaction.
     snapshot: bool,
+    /// The destination's read-back of what it has just restored.
+    read_back: bool,
 }
 
 /// A borrowed pooled connection. Held for one statement or one `COPY`.
@@ -842,6 +844,7 @@ impl SourcePool {
             conns: Mutex::new(HashMap::new()),
             probed: AtomicBool::new(false),
             snapshot: false,
+            read_back: false,
         }
     }
 
@@ -869,11 +872,23 @@ impl SourcePool {
     /// the role-can-write probe is about the source's immutability: run as the
     /// destination's admin it warned "source role … can write to the source"
     /// about a cluster that is meant to be written.
+    ///
+    /// Nor does it refuse an object this build cannot reproduce: that refusal
+    /// is about what a copy would lose, the source has already made it (or its
+    /// operator has accepted the loss with `allow_unsupported_objects`), and the
+    /// option is a source one. Repeated here, a dotted identifier the source had
+    /// accepted failed the run in verify, after every row had been loaded.
     pub(crate) fn read_back(params: PostgresParams) -> Self {
         Self {
             probed: AtomicBool::new(true),
+            read_back: true,
             ..Self::new(params)
         }
+    }
+
+    /// This pool is the destination re-reading its own restore.
+    pub(crate) fn is_read_back(&self) -> bool {
+        self.read_back
     }
 
     pub(crate) fn params(&self) -> &PostgresParams {

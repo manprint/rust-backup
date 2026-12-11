@@ -143,6 +143,26 @@ about 80 characters of each side around it, and the report ends with a `note:`
 line naming how the views were compared and every view that could not be
 re-rendered, with its reason.
 
+The same instability reaches the two other places an expression is stored: a
+**`CHECK` or `EXCLUDE` constraint** (`pg_get_constraintdef`) and an **index**
+predicate or expression (`pg_get_indexdef`) — Odoo's `calendar_recurrence`,
+`queue_job` and `stock_move_line` carry an `IN` list on a `varchar` column in
+exactly these (matrix rows M-PG-CON-19 and M-PG-IDX-19). These are compared
+verbatim first, and only a definition that differs is probed: the destination
+creates a temporary table with the restored table's columns (`LIKE`,
+session-local, gone at disconnect), applies the source's definition to it and
+renders the result. When that is what the restored object renders as, the object
+is what the source text builds on this server and the two compare equal; for an
+index the statement up to `USING` (name, uniqueness, table) must match as it
+stands. A probe that fails, or a rendering that still differs, leaves the source
+text in place, so the check fails closed, and the report's `note:` line names
+every definition that could not be re-rendered.
+
+The read-back does not repeat the source's refusal of objects this build cannot
+reproduce (below): that decision is the source's, and `allow_unsupported_objects`
+is a source option. A cluster accepted with it is read back and compared like
+any other.
+
 ## A failed restore removes what it created
 
 `CREATE DATABASE` cannot run inside a transaction, so a restore is not one

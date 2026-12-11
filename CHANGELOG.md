@@ -1,5 +1,34 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **postgres: a `CHECK` constraint or an index whose text does not survive its
+  own round-trip no longer fails the catalog read-back.** `state IN ('a','b')`
+  on a `varchar` column is rendered by the source as
+  `ARRAY['a'::character varying, 'b'::character varying]::text[]` and, once
+  re-created from that text, as `ARRAY['a'::character varying::text, …]` — on
+  the same major. Views were already compared through the destination's own
+  rendering; constraints and indexes were still compared verbatim, so
+  every Odoo database (`calendar_recurrence`, `queue_job`, `stock_move_line`)
+  ended a faithful restore with `PostgreSQL catalog read-back differs from the
+  source plan`, after the whole load, and the uncertified database was removed.
+  A `CHECK`/`EXCLUDE` constraint or index definition that differs is now applied
+  to a temporary table with the restored table's columns and rendered by the
+  destination; the restored object has to render exactly so. A probe that
+  fails, or a rendering that still differs, is refused as before, and the
+  report says how the definitions were compared. Matrix rows `M-PG-CON-19` and
+  `M-PG-IDX-19`.
+- **postgres: the destination's read-back no longer repeats the source's
+  refusal of unsupported objects.** `allow_unsupported_objects` is a source
+  option, but the read-back ran the same probes under the destination's own
+  setting: a cluster the source had accepted (an identifier containing a dot,
+  which is copied) failed in verify with `[Verify] re-introspect PostgreSQL
+  database …: [Analyze] this build cannot reproduce the following objects`,
+  after every row had been loaded, unless the option was repeated on the
+  destination. The refusal now belongs to the source's analysis alone.
+
 ## 1.3.5 — release (2026-12-11)
 
 Patch release for PostgreSQL restores that failed on an index over an extension

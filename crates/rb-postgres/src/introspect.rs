@@ -70,8 +70,13 @@ pub async fn introspect_cluster(pool: &SourcePool) -> Result<PgPlanPayload> {
         db.extensions = gather_extensions(&conn.client, server_major).await?;
         db.extension_configs = gather_extension_configs(&conn.client).await?;
         db.schemas = gather_schemas(&conn.client, server_major).await?;
-        let unsupported = find_unsupported_objects(&conn.client, &db.name, server_major).await?;
-        report_unsupported(unsupported, params.allow_unsupported_objects)?;
+        // The refusal belongs to the source's analysis; see
+        // `SourcePool::read_back`.
+        if !pool.is_read_back() {
+            let unsupported =
+                find_unsupported_objects(&conn.client, &db.name, server_major).await?;
+            report_unsupported(unsupported, params.allow_unsupported_objects)?;
+        }
     }
 
     Ok(PgPlanPayload {

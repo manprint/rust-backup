@@ -827,6 +827,11 @@ pub async fn verify_catalog(params: &PostgresParams, plan: &BackupPlan) -> Resul
         destination_major == source_major,
     );
     let deviations = reconcile_extension_versions(&expected, &mut actual, params.extension_version);
+    let definition_probe_failures = if actual != expected {
+        restate_differing_definitions(params, &mut expected, &actual).await?
+    } else {
+        Vec::new()
+    };
     if actual != expected {
         let mut differences = catalog_differences(&expected, &actual);
         let counted = if differences.len() >= MAX_REPORTED_DIFFERENCES {
@@ -843,6 +848,14 @@ pub async fn verify_catalog(params: &PostgresParams, plan: &BackupPlan) -> Resul
             differences.push(format!(
                 "note: {}",
                 view_comparison_note(source_major, destination_major, &probe_failures)
+            ));
+        }
+        if differences.iter().any(|d| {
+            (d.contains(".constraints[") || d.contains(".indexes[")) && d.contains("].definition ")
+        }) {
+            differences.push(format!(
+                "note: {}",
+                definition_comparison_note(&definition_probe_failures)
             ));
         }
         return Err(BackupError::phase(
@@ -1175,6 +1188,305 @@ async fn render_view_definition_pinned(client: &Client, definition: &str) -> Res
         .await
         .map_err(|e| BackupError::phase_src(Phase::Verify, "drop view definition probe", e))?;
     Ok(rendered)
+}
+
+/// Accept a `CHECK`/`EXCLUDE` constraint or an index whose restored definition
+/// differs from the source's text only because PostgreSQL's deparser does not
+/// survive its own round-trip.
+///
+/// It is the instability [`restate_view_definitions`] absorbs for views, in the
+/// two other places an expression is stored: `state IN ('a','b')` on a
+/// `varchar` column is rendered by the source as
+/// `state::text = ANY (ARRAY['a'::character varying, 'b'::character varying]::text[])`
+/// and, once re-created from that text, as
+/// `ARRAY['a'::character varying::text, 'b'::character varying::text]` — on the
+/// same major, for every Odoo database (`queue_job`, `stock_move_line`,
+/// `calendar_recurrence`). The restore was faithful and the read-back refused
+/// it, after every row had been loaded.
+///
+/// Only a definition that differs is probed, so a database without the shape
+/// costs nothing. The probe is a temporary table with the restored table's
+/// columns (`LIKE`, session-local, gone at disconnect): the source's text is
+/// applied to it and the destination renders the result. When that rendering is
+/// what the restored object renders as, the object *is* what the source's text
+/// builds on this server and the expected definition takes the destination's
+/// form. Anything else — a probe that fails, a rendering that still differs —
+/// leaves the source text in place, so the comparison fails closed.
+///
+/// Returns the probes that could not run, for the report.
+async fn restate_differing_definitions(
+    params: &PostgresParams,
+    expected: &mut PgPlanPayload,
+    actual: &PgPlanPayload,
+) -> Result<Vec<String>> {
+    let mut failed = Vec::new();
+    for database in &mut expected.databases {
+        let Some(actual_db) = actual.databases.iter().find(|d| d.name == database.name) else {
+            continue;
+        };
+        let mut conn: Option<PgConnection> = None;
+        for schema in &mut database.schemas {
+            let Some(actual_schema) = actual_db.schemas.iter().find(|s| s.name == schema.name)
+            else {
+                continue;
+            };
+            for table in &mut schema.tables {
+                let Some(actual_table) = actual_schema
+                    .tables
+                    .iter()
+                    .find(|t| t.schema == table.schema && t.name == table.name)
+                else {
+                    continue;
+                };
+                let qual = quote_qualified(&table.schema, &table.name);
+                let label = format!("{}.{}.{}", database.name, table.schema, table.name);
+                for constraint in &mut table.constraints {
+                    if constraint.kind != "c" && constraint.kind != "x" {
+                        continue;
+                    }
+                    let Some(restored) = actual_table
+                        .constraints
+                        .iter()
+                        .find(|c| c.name == constraint.name)
+                        .filter(|c| c.definition != constraint.definition)
+                    else {
+                        continue;
+                    };
+                    let client = probe_connection(&mut conn, params, &database.name).await?;
+                    match render_constraint_definition(client, &qual, &constraint.definition).await
+                    {
+                        Ok(rendered) if rendered == restored.definition => {
+                            tracing::debug!(
+                                constraint = %format!("{label}.{}", constraint.name),
+                                "constraint definition matches once re-rendered on the destination"
+                            );
+                            constraint.definition = rendered;
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            let named = format!("constraint {label}.{}", constraint.name);
+                            tracing::warn!(
+                                object = %named,
+                                %error,
+                                "could not re-render the definition on the destination; \
+                                 comparing the source text verbatim"
+                            );
+                            failed.push(format!("{named}: {}", error_chain(&error)));
+                        }
+                    }
+                }
+                for index in &mut table.indexes {
+                    let Some(restored) = actual_table
+                        .indexes
+                        .iter()
+                        .find(|i| i.name == index.name)
+                        .filter(|i| i.definition != index.definition)
+                    else {
+                        continue;
+                    };
+                    // The statement names the index and its table; only what
+                    // follows them can be rebuilt on the probe table, and the
+                    // head has to match as it stands.
+                    let (Some((head, tail)), Some((restored_head, restored_tail))) = (
+                        split_index_definition(&index.definition),
+                        split_index_definition(&restored.definition),
+                    ) else {
+                        continue;
+                    };
+                    if head != restored_head {
+                        continue;
+                    }
+                    let client = probe_connection(&mut conn, params, &database.name).await?;
+                    match render_index_definition(client, &qual, head, tail).await {
+                        Ok(rendered) if rendered == restored_tail => {
+                            tracing::debug!(
+                                index = %format!("{label}.{}", index.name),
+                                "index definition matches once re-rendered on the destination"
+                            );
+                            index.definition = restored.definition.clone();
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            let named = format!("index {label}.{}", index.name);
+                            tracing::warn!(
+                                object = %named,
+                                %error,
+                                "could not re-render the definition on the destination; \
+                                 comparing the source text verbatim"
+                            );
+                            failed.push(format!("{named}: {}", error_chain(&error)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(failed)
+}
+
+/// The probe session of one database, opened at the first definition that
+/// needs it.
+async fn probe_connection<'a>(
+    conn: &'a mut Option<PgConnection>,
+    params: &PostgresParams,
+    database: &str,
+) -> Result<&'a Client> {
+    let conn = match conn {
+        Some(conn) => conn,
+        None => conn.insert(PgConnection::connect(params, database).await?),
+    };
+    Ok(&conn.client)
+}
+
+/// How constraint and index definitions in a failed read-back were compared,
+/// appended to the report whenever one is among its differences.
+fn definition_comparison_note(probe_failures: &[String]) -> String {
+    let mut note = "a CHECK or EXCLUDE constraint or an index whose definition differed was \
+                    re-rendered on the destination through a temporary table before comparing"
+        .to_string();
+    if probe_failures.is_empty() {
+        note.push_str("; every re-render ran, and what is listed still differs");
+    } else {
+        note.push_str(&format!(
+            "; {} could not be re-rendered and were compared verbatim: {}",
+            probe_failures.len(),
+            probe_failures.join("; ")
+        ));
+    }
+    note
+}
+
+/// Split `pg_get_indexdef` output at its access method: `CREATE [UNIQUE] INDEX
+/// name ON [ONLY] schema.table` and ` USING method (…) [INCLUDE …] [WHERE …]`.
+///
+/// The head holds nothing but keywords and identifiers, so the first ` USING `
+/// outside double quotes ends it — an index or a table may be *named*
+/// `a USING b`.
+fn split_index_definition(definition: &str) -> Option<(&str, &str)> {
+    const KEYWORD: &str = " USING ";
+    let mut quoted = false;
+    for (at, byte) in definition.bytes().enumerate() {
+        match byte {
+            b'"' => quoted = !quoted,
+            b' ' if !quoted && definition[at..].starts_with(KEYWORD) => {
+                return Some(definition.split_at(at));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+const DEFINITION_PROBE_TABLE: &str = "__rb_definition_probe";
+const DEFINITION_PROBE_OBJECT: &str = "__rb_definition_probe_object";
+
+/// Run `probe` against a fresh temporary copy of `qual`'s columns, under the
+/// search path every read-only session pins (`pg_catalog, pg_temp`) — the one
+/// the source rendered the definition under and the read-back renders the
+/// restored object under (see [`render_view_definition`]).
+async fn with_definition_probe(
+    client: &Client,
+    qual: &str,
+    statement: &str,
+    query: &str,
+) -> Result<String> {
+    fn verify(what: &'static str) -> impl FnOnce(tokio_postgres::Error) -> BackupError {
+        move |e| BackupError::phase_src(Phase::Verify, what, e)
+    }
+    client
+        .batch_execute("SET search_path = pg_catalog, pg_temp")
+        .await
+        .map_err(verify("pin the probe's search path"))?;
+    let rendered = async {
+        client
+            .batch_execute(&format!(
+                "DROP TABLE IF EXISTS pg_temp.{DEFINITION_PROBE_TABLE}; \
+                 CREATE TEMP TABLE {DEFINITION_PROBE_TABLE} (LIKE {qual})"
+            ))
+            .await
+            .map_err(verify("create definition probe table"))?;
+        client
+            .batch_execute(statement)
+            .await
+            .map_err(verify("apply the definition to the probe table"))?;
+        let row = client
+            .query_one(query, &[])
+            .await
+            .map_err(verify("render definition probe"))?;
+        Ok::<String, BackupError>(row.get(0))
+    }
+    .await;
+    // Drop the probe and go back to the session's own path whatever it did.
+    let reset = client
+        .batch_execute(&format!(
+            "DROP TABLE IF EXISTS pg_temp.{DEFINITION_PROBE_TABLE}; RESET search_path"
+        ))
+        .await
+        .map_err(verify("drop definition probe table"));
+    let rendered = rendered?;
+    reset?;
+    Ok(rendered)
+}
+
+/// The destination's own rendering of a constraint `definition`, added to a
+/// temporary copy of the table's columns.
+async fn render_constraint_definition(
+    client: &Client,
+    qual: &str,
+    definition: &str,
+) -> Result<String> {
+    let add = format!(
+        "ALTER TABLE pg_temp.{DEFINITION_PROBE_TABLE} \
+         ADD CONSTRAINT {DEFINITION_PROBE_OBJECT} {definition}"
+    );
+    with_definition_probe(
+        client,
+        qual,
+        &add,
+        &format!(
+            "SELECT pg_catalog.pg_get_constraintdef(c.oid, true)::text \
+           FROM pg_catalog.pg_constraint c \
+          WHERE c.conrelid = 'pg_temp.{DEFINITION_PROBE_TABLE}'::regclass \
+            AND c.conname = '{DEFINITION_PROBE_OBJECT}'"
+        ),
+    )
+    .await
+}
+
+/// The destination's own rendering of an index definition's `tail` (from
+/// ` USING ` on), built on a temporary copy of the table's columns.
+async fn render_index_definition(
+    client: &Client,
+    qual: &str,
+    head: &str,
+    tail: &str,
+) -> Result<String> {
+    let unique = if head.starts_with("CREATE UNIQUE INDEX ") {
+        "UNIQUE "
+    } else {
+        ""
+    };
+    let create = format!(
+        "CREATE {unique}INDEX {DEFINITION_PROBE_OBJECT} \
+         ON pg_temp.{DEFINITION_PROBE_TABLE}{tail}"
+    );
+    let rendered = with_definition_probe(
+        client,
+        qual,
+        &create,
+        &format!(
+            "SELECT pg_catalog.pg_get_indexdef(\
+                    'pg_temp.{DEFINITION_PROBE_OBJECT}'::regclass, 0, true)::text"
+        ),
+    )
+    .await?;
+    match split_index_definition(&rendered) {
+        Some((_, tail)) => Ok(tail.to_string()),
+        None => Err(BackupError::phase(
+            Phase::Verify,
+            format!("definition probe rendered an index without an access method: {rendered}"),
+        )),
+    }
 }
 
 /// How many catalog differences a failed read-back names before it stops
@@ -2134,6 +2446,173 @@ mod tests {
             "{cross_failed}"
         );
         assert!(cross_failed.contains("permission denied"), "{cross_failed}");
+    }
+
+    /// The index statement is cut at its access method, and a name that
+    /// contains the keyword does not move the cut.
+    #[test]
+    fn an_index_definition_splits_at_its_access_method() {
+        assert_eq!(
+            split_index_definition(
+                "CREATE UNIQUE INDEX i ON ONLY public.t USING btree (a) WHERE a > 0"
+            ),
+            Some((
+                "CREATE UNIQUE INDEX i ON ONLY public.t",
+                " USING btree (a) WHERE a > 0"
+            ))
+        );
+        assert_eq!(
+            split_index_definition(
+                "CREATE INDEX \"a USING b\" ON public.\"t \"\" USING x\" USING gin (doc)"
+            ),
+            Some((
+                "CREATE INDEX \"a USING b\" ON public.\"t \"\" USING x\"",
+                " USING gin (doc)"
+            ))
+        );
+        assert_eq!(split_index_definition("CREATE INDEX i ON public.t"), None);
+    }
+
+    /// The note says the definitions were re-rendered and names every probe
+    /// that could not run, with the server's reason.
+    #[test]
+    fn the_definition_note_names_the_probe_failures() {
+        let clean = definition_comparison_note(&[]);
+        assert!(clean.contains("re-rendered on the destination"), "{clean}");
+        assert!(clean.contains("still differs"), "{clean}");
+
+        let failed = vec!["index db.public.t.i: permission denied".to_string()];
+        let note = definition_comparison_note(&failed);
+        assert!(note.contains("1 could not be re-rendered"), "{note}");
+        assert!(note.contains("permission denied"), "{note}");
+    }
+
+    fn live_params() -> Option<PostgresParams> {
+        let host = std::env::var("RUST_BACKUP_PG_HOST").ok()?;
+        Some(PostgresParams {
+            host,
+            port: std::env::var("RUST_BACKUP_PG_PORT")
+                .ok()
+                .and_then(|p| p.parse().ok())
+                .unwrap_or(5432),
+            user: std::env::var("RUST_BACKUP_PG_USER").unwrap_or_else(|_| "postgres".into()),
+            password: std::env::var("RUST_BACKUP_PG_PASSWORD").ok(),
+            sslmode: "prefer".into(),
+            ..params(std::env::var("RUST_BACKUP_PG_DATABASE").ok().as_deref())
+        })
+    }
+
+    /// An `IN` list on a `varchar` column, in a CHECK constraint and in a
+    /// partial index (the shape of Odoo's `queue_job` and `stock_move_line`):
+    /// the definition re-created from the source's text renders differently,
+    /// and the read-back accepts it because the destination renders the
+    /// source's text the same way. A constraint that really differs stays
+    /// refused.
+    #[tokio::test]
+    async fn a_definition_that_does_not_survive_its_round_trip_is_accepted_live() {
+        let Some(params) = live_params() else {
+            eprintln!(
+                "SKIP a_definition_that_does_not_survive_its_round_trip_is_accepted_live: \
+                 set RUST_BACKUP_PG_HOST to run"
+            );
+            return;
+        };
+        let database = params.database.clone().unwrap_or_else(|| "postgres".into());
+        let conn = PgConnection::connect(&params, &database)
+            .await
+            .expect("connect");
+        let client = &conn.client;
+        client
+            .batch_execute(
+                "DROP SCHEMA IF EXISTS rb_defprobe CASCADE; \
+                 CREATE SCHEMA rb_defprobe; \
+                 SET search_path = pg_catalog, pg_temp; \
+                 CREATE TABLE rb_defprobe.src (id integer, state varchar, qty numeric, \
+                   CONSTRAINT c CHECK (state IN ('a', 'b') OR qty > 0)); \
+                 CREATE INDEX i ON rb_defprobe.src (id) \
+                   WHERE state NOT IN ('cancel', 'done') AND qty > 0; \
+                 CREATE TABLE rb_defprobe.dst (LIKE rb_defprobe.src)",
+            )
+            .await
+            .expect("fixture");
+        let text = |sql: &'static str| async move {
+            client
+                .query_one(sql, &[])
+                .await
+                .expect(sql)
+                .get::<_, String>(0)
+        };
+        let source_check = text(
+            "SELECT pg_catalog.pg_get_constraintdef(oid, true)::text \
+               FROM pg_catalog.pg_constraint \
+              WHERE conname = 'c' AND conrelid = 'rb_defprobe.src'::regclass",
+        )
+        .await;
+        let source_index =
+            text("SELECT pg_catalog.pg_get_indexdef('rb_defprobe.i'::regclass, 0, true)::text")
+                .await;
+
+        // "Restore": re-create both from the source's text, as the DDL does.
+        let (head, tail) = split_index_definition(&source_index).expect("index head");
+        assert_eq!(head, "CREATE INDEX i ON rb_defprobe.src");
+        client
+            .batch_execute(&format!(
+                "ALTER TABLE rb_defprobe.dst ADD CONSTRAINT c {source_check}; \
+                 CREATE INDEX i2 ON rb_defprobe.dst{tail}"
+            ))
+            .await
+            .expect("restore");
+        let restored_check = text(
+            "SELECT pg_catalog.pg_get_constraintdef(oid, true)::text \
+               FROM pg_catalog.pg_constraint \
+              WHERE conname = 'c' AND conrelid = 'rb_defprobe.dst'::regclass",
+        )
+        .await;
+        let restored_index =
+            text("SELECT pg_catalog.pg_get_indexdef('rb_defprobe.i2'::regclass, 0, true)::text")
+                .await;
+        let (_, restored_tail) = split_index_definition(&restored_index).expect("index head");
+        // The premise: the text does not survive its own round-trip.
+        assert_ne!(source_check, restored_check);
+        assert_ne!(tail, restored_tail);
+        client
+            .batch_execute("RESET search_path")
+            .await
+            .expect("reset");
+
+        let qual = quote_qualified("rb_defprobe", "dst");
+        let probed_check = render_constraint_definition(client, &qual, &source_check)
+            .await
+            .expect("constraint probe");
+        assert_eq!(probed_check, restored_check);
+        let probed_tail = render_index_definition(client, &qual, head, tail)
+            .await
+            .expect("index probe");
+        assert_eq!(probed_tail, restored_tail);
+
+        // A different predicate does not render as the restored one.
+        let other = render_constraint_definition(
+            client,
+            &qual,
+            "CHECK (state::text = ANY (ARRAY['a'::character varying]::text[]) OR qty > 0)",
+        )
+        .await
+        .expect("constraint probe");
+        assert_ne!(other, restored_check);
+        // A definition the server rejects is an error, not a match.
+        assert!(
+            render_constraint_definition(client, &qual, "CHECK (no_such_column > 0)")
+                .await
+                .is_err()
+        );
+        // The probe leaves the session as it found it.
+        let path = text("SHOW search_path").await;
+        assert!(!path.starts_with("pg_catalog, pg_temp"), "{path}");
+
+        client
+            .batch_execute("DROP SCHEMA rb_defprobe CASCADE")
+            .await
+            .expect("cleanup");
     }
 
     #[test]

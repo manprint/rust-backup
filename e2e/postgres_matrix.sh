@@ -215,10 +215,23 @@ strip_view_bodies() {
 # constraint definitions with newer spellings. Only cross-major runs normalise.
 normalize_counts() { # file cross
   if [[ ${2:-} == "cross-major" ]]; then
-    grep -vE '^con	[^	]*	[^	]*	NOT NULL' "$1" | strip_not_null_names
+    grep -vE '^con	[^	]*	[^	]*	NOT NULL' "$1" | strip_not_null_names |
+      strip_round_trip_definitions
   else
-    cat "$1"
+    strip_round_trip_definitions <"$1"
   fi
+}
+
+# M-PG-CON-19 and M-PG-IDX-19 are the same instability as M-PG-VIEW-10 in a
+# CHECK constraint and in an index predicate: neither oracle can compare the
+# expression, on any pair of majors. The line stays in both outputs with its
+# name, table and validity; the expression is proved by rust-backup's own
+# read-back, which re-renders the source text on the destination and compares
+# the restored definition with that.
+strip_round_trip_definitions() {
+  sed -E \
+    -e '/(^|[^A-Za-z0-9_])c_con_19([^A-Za-z0-9_]|$)/s/CHECK .*$/CHECK <round-trip>/' \
+    -e '/(^|[^A-Za-z0-9_])i_idx_19([^A-Za-z0-9_]|$)/s/ WHERE .*$/ WHERE <round-trip>/'
 }
 
 # M-PG-VIEW-10 is a view PostgreSQL itself does not render identically after a
@@ -236,9 +249,10 @@ strip_round_trip_views() {
 
 normalize_schema() { # file cross
   if [[ ${2:-} == "cross-major" ]]; then
-    strip_view_bodies <"$1" | float_partition_attach | strip_not_null_names
+    strip_view_bodies <"$1" | float_partition_attach | strip_not_null_names |
+      strip_round_trip_definitions
   else
-    strip_round_trip_views <"$1"
+    strip_round_trip_views <"$1" | strip_round_trip_definitions
   fi
 }
 
@@ -384,6 +398,12 @@ BEGIN
   RETURN pg_catalog.textin(pg_catalog.record_out($1));
 END $$;
 CREATE CAST (public.t1 AS text) WITH FUNCTION public.t1_text(public.t1);
+-- A relation whose name contains a dot (a query pasted as an identifier, as
+-- found on a production Odoo database). The source refuses it unless
+-- allow_unsupported_objects is set; set on the source alone it is copied, and
+-- the destination's read-back must not refuse it again after the load.
+CREATE TABLE public."select id from t1 x where x.i" (id_ref varchar);
+INSERT INTO public."select id from t1 x where x.i" VALUES ('a'), ('b');
 ALTER DATABASE hijackdb SET search_path = public, pg_catalog;
 SQL
 }
@@ -605,6 +625,7 @@ M-PG-IDX-15|10|mx.i_idx_15
 M-PG-IDX-16|10|mx.I Idx 16
 M-PG-IDX-17|15|mx.i_idx_17
 M-PG-IDX-18|10|mx.i_idx_18
+M-PG-IDX-19|10|mx.i_idx_19
 M-PG-CON-01|10|mx.t_con_01.c_con_01
 M-PG-CON-02|10|mx.t_con_02.c_con_02
 M-PG-CON-03|10|mx.t_con_03.c_con_03
@@ -623,6 +644,7 @@ M-PG-CON-15|10|mx.t_con_15.c_con_15
 M-PG-CON-16|11|mx.t_con_16.c_con_16
 M-PG-CON-17|18|mx.t_con_17
 M-PG-CON-18|15|mx.t_con_18.c_con_18
+M-PG-CON-19|10|mx.t_con_19.c_con_19
 M-PG-EXT-01|10|mx.t_ext_01,mx.i_ext_01_trgm
 M-PG-EXT-02|10|btree_gist
 M-PG-EXT-03|10|mx.t_ext_03,mx.i_ext_03_gin
@@ -1205,6 +1227,8 @@ SQL
   run_transfer "$SRC_PORT" "$DST_PORT" "pgjob-hijack-${CASE_ID}" overwrite hijackdb || hijack_rc=$?
   hijack_src=$(hijack_rows "$SRC")
   hijack_dst=$(hijack_rows "$DST" 2>/dev/null || echo "missing")
+  dotted_dst=$(docker exec "$DST" psql -U postgres -d hijackdb -At -c \
+    'SELECT count(*) FROM public."select id from t1 x where x.i"' 2>/dev/null || echo "missing")
   if (( hijack_rc != 0 )); then
     fail_row "T-IMMUT-PG-HIJACK" "the run failed (rc=${hijack_rc}): $(tail -1 "$WORK/src.log")"
     tail -5 "$WORK/src.log" || true
@@ -1212,6 +1236,8 @@ SQL
     fail_row "T-IMMUT-PG-HIJACK" "the source was written: ${hijack_src}"
   elif [[ "$hijack_dst" != "0" ]]; then
     fail_row "T-IMMUT-PG-HIJACK" "the destination ran the planted code: ${hijack_dst}"
+  elif [[ "$dotted_dst" != "2" ]]; then
+    fail_row "T-IMMUT-PG-HIJACK" "the dotted relation did not round-trip: ${dotted_dst} rows"
   else
     pass_row "T-IMMUT-PG-HIJACK"
   fi

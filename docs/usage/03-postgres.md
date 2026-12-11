@@ -301,6 +301,11 @@ Per accettare comunque una copia parziale:
 rust-backup postgres source … -P allow_unsupported_objects=true
 ```
 
+Il parametro è della sola sorgente: la destinazione non va configurata, e la
+sua rilettura del catalogo non ripete il rifiuto (fino alla 1.3.5 lo ripeteva, e
+un identificatore con un punto accettato dalla sorgente faceva fallire la
+destinazione in verifica, a copia finita).
+
 L'esecuzione elenca allora nei log esattamente ciò che lascia indietro:
 
 ```text
@@ -613,5 +618,6 @@ Schema completo in [07 — Sessioni YAML](07-sessioni-yaml.md).
 | exit `3`, `pass --hot-backup to the destination` | la sorgente ha fatto un backup a caldo: aggiungere `--hot-backup` anche alla destinazione |
 | exit `5` | la rilettura della destinazione non coincide: **il ripristino non è valido**, non usarlo |
 | exit `5`, `views[…].definition differs at character N` | la vista restaurata non si rende come la destinazione rende il testo della sorgente (ogni definizione viene ridisegnata sulla destinazione con una vista temporanea prima del confronto); il messaggio mostra le due parti attorno al primo carattere diverso e una riga `note:` elenca, con il motivo, ogni vista che non è stato possibile ridisegnare |
+| exit `5`, `constraints[…].definition` o `indexes[…].definition differs at character N` | un vincolo `CHECK`/`EXCLUDE` o un indice restaurato non si rende come la destinazione rende il testo della sorgente. La differenza di sola resa (`ARRAY['a'::character varying]::text[]` contro `'a'::character varying::text`, tipica di Odoo) è assorbita dalla 1.3.6 con una tabella temporanea di prova; se l'errore resta, la riga `note:` dice se la prova è fallita e perché |
 
 Tabella completa dei codici: [11 — Codici di uscita](11-codici-uscita.md).

@@ -115,6 +115,7 @@ left behind). `Oracle` names the external check that decides the row:
 | M-PG-IDX-16 | quoted index name | 10 | `50_indexes.sql` | round-trip | idx def |
 | M-PG-IDX-17 | `NULLS NOT DISTINCT` unique index | 15 | `50_indexes.ge15.sql` | round-trip | idx def |
 | M-PG-IDX-18 | index with a `COMMENT` | 10 | `50_indexes.sql` | round-trip | schema diff |
+| M-PG-IDX-19 | partial index whose predicate is an `IN` list on a `varchar` column (Odoo `queue_job` shape): the definition does not survive its own round-trip | 10 | `60_constraints.sql` | round-trip | read-back verified; idx def up to `WHERE` |
 
 ## CON — constraints
 
@@ -138,6 +139,7 @@ left behind). `Oracle` names the external check that decides the row:
 | M-PG-CON-16 | constraint inherited on a partition (`conislocal = false`), must not be re-added | 11 | `60_constraints.ge11.sql` | round-trip | catalog (`pg_constraint.conislocal`, `coninhcount`) |
 | M-PG-CON-17 | plain NOT NULL as a catalog row (`contype = 'n'`) | 18 | `60_constraints.ge18.sql` | round-trip | catalog (`pg_constraint.contype = 'n'`) |
 | M-PG-CON-18 | UNIQUE constraint `NULLS NOT DISTINCT` | 15 | `60_constraints.ge15.sql` | round-trip | con state |
+| M-PG-CON-19 | CHECK with an `IN` list on a `varchar` column (Odoo `calendar_recurrence` shape): the definition does not survive its own round-trip | 10 | `60_constraints.sql` | round-trip | read-back verified; con state |
 
 ## EXT — extensions
 

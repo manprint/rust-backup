@@ -1,5 +1,5 @@
--- M-PG-CON-01 .. 06, 09 .. 15, and M-PG-EXT-02 (btree_gist, which CON-14
--- needs). The tables are local to this file.
+-- M-PG-CON-01 .. 06, 09 .. 15, 19, M-PG-IDX-19 and M-PG-EXT-02 (btree_gist,
+-- which CON-14 needs). The tables are local to this file.
 
 -- CON-14 needs an equality operator class for a scalar column in a GiST
 -- exclusion constraint; that comes from btree_gist (M-PG-EXT-02).
@@ -80,3 +80,18 @@ CREATE TABLE mx.t_con_15 (id integer, code text);
 ALTER TABLE mx.t_con_15 ADD CONSTRAINT c_con_15 UNIQUE (code);
 COMMENT ON CONSTRAINT c_con_15 ON mx.t_con_15 IS 'constraint comment for M-PG-CON-15';
 INSERT INTO mx.t_con_15 SELECT g, 'c-' || g FROM generate_series(1, 3) g;
+
+-- CON-19 / IDX-19: an IN list on a varchar column in a CHECK constraint and in
+-- a partial index, the shape of Odoo's calendar_recurrence, queue_job and
+-- stock_move_line. As in VIEW-10, PostgreSQL stores `state::text = ANY
+-- (ARRAY['…'::character varying, …]::text[])` and renders the restored copy as
+-- `ARRAY['…'::character varying::text, …]`: the text does not survive its own
+-- round-trip, on any major, so only a comparison against the destination's
+-- rendering of the source text can pass.
+CREATE TABLE mx.t_con_19 (id integer, state varchar, qty numeric(8,2));
+ALTER TABLE mx.t_con_19
+  ADD CONSTRAINT c_con_19 CHECK (state IN ('draft', 'done', 'cancel') OR qty > 0);
+CREATE INDEX i_idx_19 ON mx.t_con_19 (id)
+  WHERE state NOT IN ('cancel', 'done') AND qty > 0;
+INSERT INTO mx.t_con_19
+SELECT g, (ARRAY['draft', 'done', 'cancel'])[1 + g % 3], g * 1.5 FROM generate_series(1, 6) g;
