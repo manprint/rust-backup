@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased
+## 1.3.6 — release (2026-12-11)
+
+Patch release for PostgreSQL restores that were refused in verify although the
+copy was faithful: a `CHECK` constraint or partial index with an `IN` list on a
+`varchar` column (every Odoo database), and a cluster accepted on the source
+with `allow_unsupported_objects`. No option, wire frame or plan format changes:
+peers interoperate with 1.3.x in both directions, and both fixes are on the
+destination — it is the side that needs 1.3.6.
 
 ### Fixed
 
