@@ -156,6 +156,58 @@ pub struct PgExtension {
     pub name: String,
     pub version: String,
     pub schema: String,
+    /// The functions the extension owns, with the attributes `ALTER FUNCTION`
+    /// can change after `CREATE EXTENSION` ran. `CREATE EXTENSION` recreates
+    /// them at their packaged defaults, so a source that ran e.g. `ALTER
+    /// FUNCTION unaccent(text) IMMUTABLE` — and then indexed an expression
+    /// over it — is only restorable when the destination re-applies the
+    /// difference. `None` in a plan written before this field existed: nothing
+    /// is reconciled and nothing is compared.
+    #[serde(default)]
+    pub functions: Option<Vec<PgExtensionFunction>>,
+}
+
+/// A plain function owned by an extension, reduced to what can drift from the
+/// packaged definition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PgExtensionFunction {
+    pub schema: String,
+    pub name: String,
+    /// `pg_get_function_identity_arguments`.
+    pub signature: String,
+    /// `pg_proc.provolatile`: `i`, `s` or `v`.
+    pub volatility: String,
+    pub strict: bool,
+    pub security_definer: bool,
+    pub leakproof: bool,
+    /// `pg_proc.proparallel`: `s`, `r` or `u`.
+    pub parallel: String,
+    /// `pg_proc.procost` as text.
+    pub cost: String,
+    /// `pg_proc.prorows` as text (`0` unless set-returning).
+    pub rows: String,
+    /// `pg_proc.proconfig` (`name=value`).
+    pub config: Vec<String>,
+    /// Truncated BLAKE3 of `pg_proc.prosrc`. A body cannot be re-applied from
+    /// the plan, so a difference is refused rather than papered over.
+    pub body: String,
+}
+
+impl PgExtensionFunction {
+    /// `"schema"."name"(identity arguments)`, as `ALTER FUNCTION` takes it.
+    pub fn qualified(&self) -> String {
+        format!(
+            "\"{}\".\"{}\"({})",
+            self.schema.replace('"', "\"\""),
+            self.name.replace('"', "\"\""),
+            self.signature
+        )
+    }
+
+    /// Whether `other` is the same function (not the same attributes).
+    pub fn same_identity(&self, other: &Self) -> bool {
+        self.schema == other.schema && self.name == other.name && self.signature == other.signature
+    }
 }
 
 /// A relation registered through `pg_extension_config_dump`.
@@ -484,6 +536,7 @@ pub(crate) fn test_fixture() -> PgPlanPayload {
                     name: "pgcrypto".to_string(),
                     version: "1.3".to_string(),
                     schema: "public".to_string(),
+                    functions: None,
                 }],
                 extension_configs: vec![],
                 schemas: vec![PgSchema {

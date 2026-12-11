@@ -403,7 +403,14 @@ async fn restore_databases(
     let mut conns: HashMap<String, PgConnection> = HashMap::new();
     for dbddl in &ddl.per_database {
         let conn = PgConnection::connect(params, &dbddl.name).await?;
-        run_statements(&conn.client, &dbddl.pre_data).await?;
+        let split = dbddl.after_extensions.min(dbddl.pre_data.len());
+        run_statements(&conn.client, &dbddl.pre_data[..split]).await?;
+        if let Some(database) = payload.databases.iter().find(|db| db.name == dbddl.name) {
+            let same_major = conn.server_major == payload.server_major;
+            reapply_extension_functions(&conn.client, conn.server_major, database, same_major)
+                .await?;
+        }
+        run_statements(&conn.client, &dbddl.pre_data[split..]).await?;
         conns.insert(dbddl.name.clone(), conn);
     }
 
@@ -448,6 +455,158 @@ async fn restore_databases(
         derived_rows,
         created_databases: Vec::new(),
     })
+}
+
+/// Give the extension functions `CREATE EXTENSION` just created the attributes
+/// they have on the source.
+///
+/// `CREATE EXTENSION` installs the packaged definition, so anything the source
+/// changed afterwards is gone: `ALTER FUNCTION unaccent(text) IMMUTABLE` is the
+/// common one, and the index over `unaccent(col)` that it made possible then
+/// fails in post_data, after every row was loaded. Attribute differences are
+/// re-applied here, before any table exists. A different *body* cannot be
+/// re-applied from the plan, so it is refused here — still before the load —
+/// when both sides run the same extension version on the same major, the only
+/// case in which the packaged bodies are known to be identical.
+async fn reapply_extension_functions(
+    client: &Client,
+    major: u32,
+    database: &crate::model::PgDatabase,
+    same_major: bool,
+) -> Result<()> {
+    if database.extensions.iter().all(|e| e.functions.is_none()) {
+        return Ok(());
+    }
+    let failed = |what: &str, error: tokio_postgres::Error| {
+        BackupError::phase_src(Phase::Apply, what.to_string(), error)
+    };
+    // The source renders identity arguments under `search_path = pg_catalog`
+    // (`public.gbtreekey_var`, not `gbtreekey_var`); the same pin here, scoped
+    // to one transaction, is what makes the two lists comparable by name.
+    client
+        .batch_execute("BEGIN; SET LOCAL search_path = pg_catalog, pg_temp")
+        .await
+        .map_err(|e| failed("pin search_path to read the installed extensions", e))?;
+    let rows = client
+        .query(&crate::introspect::extension_functions_sql(major), &[])
+        .await;
+    let ended = client.batch_execute("ROLLBACK").await;
+    let rows = rows.map_err(|e| failed("read the functions of the installed extensions", e))?;
+    ended.map_err(|e| failed("release the search_path pin", e))?;
+    let installed = crate::introspect::extension_functions_from_rows(&rows);
+    let versions: HashMap<String, String> = client
+        .query(
+            "SELECT extname::text, extversion::text FROM pg_catalog.pg_extension",
+            &[],
+        )
+        .await
+        .map_err(|e| failed("read the installed extension versions", e))?
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
+
+    for extension in &database.extensions {
+        let Some(functions) = &extension.functions else {
+            continue;
+        };
+        let same_version = versions.get(&extension.name) == Some(&extension.version);
+        for function in functions {
+            let found = installed
+                .iter()
+                .find(|(name, f)| name == &extension.name && f.same_identity(function))
+                .map(|(_, f)| f);
+            let Some(found) = found else {
+                if same_version {
+                    return Err(BackupError::phase(
+                        Phase::Apply,
+                        format!(
+                            "database {}: function {} belongs to extension {} {} on the source \
+                             but CREATE EXTENSION did not create it on the destination; it was \
+                             added to the extension by hand and cannot be reproduced",
+                            database.name,
+                            function.qualified(),
+                            extension.name,
+                            extension.version
+                        ),
+                    ));
+                }
+                continue;
+            };
+            if same_version && same_major && found.body != function.body {
+                return Err(BackupError::phase(
+                    Phase::Apply,
+                    format!(
+                        "database {}: the body of function {} differs from the one extension {} \
+                         {} installs; it was redefined on the source and cannot be reproduced",
+                        database.name,
+                        function.qualified(),
+                        extension.name,
+                        extension.version
+                    ),
+                ));
+            }
+            if let Some(statement) = crate::ddl::alter_extension_function(function, found)? {
+                tracing::info!(
+                    database = %database.name,
+                    extension = %extension.name,
+                    %statement,
+                    "re-applying a source change to an extension function"
+                );
+                run_statements(client, std::slice::from_ref(&statement)).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Bring the extension function lists of the two catalogs onto what a faithful
+/// restore is able to make equal.
+///
+/// * a plan without the list compares nothing;
+/// * a body is only comparable on the same extension version and major;
+/// * under a different installed version (`--extension-version default`) the
+///   two versions may package different functions, so only the ones both have
+///   are compared — attributes included, which the restore re-applied.
+fn reconcile_extension_functions(
+    expected: &mut PgPlanPayload,
+    actual: &mut PgPlanPayload,
+    same_major: bool,
+) {
+    for (expected_db, actual_db) in expected
+        .databases
+        .iter_mut()
+        .zip(actual.databases.iter_mut())
+    {
+        for expected_extension in &mut expected_db.extensions {
+            let Some(actual_extension) = actual_db
+                .extensions
+                .iter_mut()
+                .find(|e| e.name == expected_extension.name)
+            else {
+                continue;
+            };
+            let (Some(wanted), Some(have)) = (
+                expected_extension.functions.as_mut(),
+                actual_extension.functions.as_mut(),
+            ) else {
+                expected_extension.functions = None;
+                actual_extension.functions = None;
+                continue;
+            };
+            let same_version = expected_extension.version == actual_extension.version;
+            if !same_version {
+                wanted.retain(|w| have.iter().any(|h| h.same_identity(w)));
+                have.retain(|h| wanted.iter().any(|w| w.same_identity(h)));
+            }
+            if !same_version || !same_major {
+                for h in have.iter_mut() {
+                    if let Some(w) = wanted.iter().find(|w| w.same_identity(h)) {
+                        h.body = w.body.clone();
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// The refresh that produced these rows runs during apply, so a count that
@@ -662,6 +821,11 @@ pub async fn verify_catalog(params: &PostgresParams, plan: &BackupPlan) -> Resul
     // differ from the source's — and only that. Every other extension field
     // still has to match, so the comparison keeps the name and schema and
     // reports each substitution as a named deviation rather than hiding it.
+    reconcile_extension_functions(
+        &mut expected,
+        &mut actual,
+        destination_major == source_major,
+    );
     let deviations = reconcile_extension_versions(&expected, &mut actual, params.extension_version);
     if actual != expected {
         let mut differences = catalog_differences(&expected, &actual);

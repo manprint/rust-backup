@@ -40,6 +40,11 @@ pub struct DatabaseDdl {
     pub name: String,
     /// Applied before `COPY` (structure only).
     pub pre_data: Vec<String>,
+    /// How many leading `pre_data` statements create the schemas and the
+    /// extensions. The destination pauses there to re-apply what the source
+    /// changed on extension-owned functions, before any table, generated
+    /// column or index can depend on it.
+    pub after_extensions: usize,
     /// Applied after `COPY` (constraints, indexes, sequence values, grants…).
     pub post_data: Vec<String>,
 }
@@ -317,6 +322,125 @@ pub fn create_extension(e: &PgExtension, policy: ExtensionVersionPolicy) -> Stri
             quote_ident(&e.schema)
         ),
     }
+}
+
+/// The `ALTER FUNCTION` that gives the destination's freshly created extension
+/// function the attributes it has on the source, or `None` when they already
+/// agree. Only the differing attributes are named, so an untouched extension
+/// produces no statement at all. The body is not an attribute: the caller
+/// decides what a different `body` means.
+pub fn alter_extension_function(
+    source: &PgExtensionFunction,
+    installed: &PgExtensionFunction,
+) -> Result<Option<String>> {
+    let mut actions: Vec<String> = Vec::new();
+    if source.volatility != installed.volatility {
+        actions.push(
+            match source.volatility.as_str() {
+                "i" => "IMMUTABLE",
+                "s" => "STABLE",
+                "v" => "VOLATILE",
+                other => {
+                    return Err(BackupError::phase(
+                        Phase::Apply,
+                        format!(
+                            "extension function {}: unknown volatility {other:?} in the plan",
+                            source.qualified()
+                        ),
+                    ))
+                }
+            }
+            .to_string(),
+        );
+    }
+    if source.strict != installed.strict {
+        actions.push(
+            if source.strict {
+                "STRICT"
+            } else {
+                "CALLED ON NULL INPUT"
+            }
+            .to_string(),
+        );
+    }
+    if source.security_definer != installed.security_definer {
+        actions.push(
+            if source.security_definer {
+                "SECURITY DEFINER"
+            } else {
+                "SECURITY INVOKER"
+            }
+            .to_string(),
+        );
+    }
+    if source.leakproof != installed.leakproof {
+        actions.push(
+            if source.leakproof {
+                "LEAKPROOF"
+            } else {
+                "NOT LEAKPROOF"
+            }
+            .to_string(),
+        );
+    }
+    if source.parallel != installed.parallel {
+        actions.push(
+            match source.parallel.as_str() {
+                "s" => "PARALLEL SAFE",
+                "r" => "PARALLEL RESTRICTED",
+                "u" => "PARALLEL UNSAFE",
+                other => {
+                    return Err(BackupError::phase(
+                        Phase::Apply,
+                        format!(
+                            "extension function {}: unknown parallel safety {other:?} in the plan",
+                            source.qualified()
+                        ),
+                    ))
+                }
+            }
+            .to_string(),
+        );
+    }
+    for (keyword, wanted, have) in [
+        ("COST", &source.cost, &installed.cost),
+        ("ROWS", &source.rows, &installed.rows),
+    ] {
+        if wanted == have {
+            continue;
+        }
+        // Plan text reaches a statement here: accept a plain number only.
+        if wanted.is_empty()
+            || !wanted
+                .chars()
+                .all(|c| c.is_ascii_digit() || ".e+".contains(c))
+        {
+            return Err(BackupError::phase(
+                Phase::Apply,
+                format!(
+                    "extension function {}: {keyword} {wanted:?} in the plan is not a number",
+                    source.qualified()
+                ),
+            ));
+        }
+        actions.push(format!("{keyword} {wanted}"));
+    }
+    if source.config != installed.config {
+        if !installed.config.is_empty() {
+            actions.push("RESET ALL".to_string());
+        }
+        for kv in &source.config {
+            actions.push(format!("SET {}", set_clause(kv)?));
+        }
+    }
+    if actions.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "ALTER FUNCTION {} {};",
+        source.qualified(),
+        actions.join(" ")
+    )))
 }
 
 /// `CREATE SCHEMA … AUTHORIZATION …;` (public is created via IF NOT EXISTS).
@@ -850,6 +974,7 @@ fn build_database_ddl(
     for e in &d.extensions {
         pre.push(create_extension(e, extension_version));
     }
+    let after_extensions = pre.len();
 
     // PostgreSQL creates an owned sequence itself for every IDENTITY column. Do
     // not create a second sequence before the CREATE TABLE; retain post-data
@@ -1074,6 +1199,7 @@ fn build_database_ddl(
     Ok(DatabaseDdl {
         name: d.name.clone(),
         pre_data: pre,
+        after_extensions,
         post_data: post,
     })
 }
@@ -1290,7 +1416,35 @@ mod tests {
             name: "rbtest".to_string(),
             version: "1.0".to_string(),
             schema: "public".to_string(),
+            functions: None,
         };
+        let source = PgExtensionFunction {
+            schema: "public".to_string(),
+            name: "unaccent".to_string(),
+            signature: "text".to_string(),
+            volatility: "i".to_string(),
+            strict: true,
+            parallel: "s".to_string(),
+            cost: "1".to_string(),
+            rows: "0".to_string(),
+            ..Default::default()
+        };
+        let mut installed = source.clone();
+        assert_eq!(
+            alter_extension_function(&source, &installed).expect("same"),
+            None
+        );
+        installed.volatility = "s".to_string();
+        installed.config = vec!["search_path=public".to_string()];
+        assert_eq!(
+            alter_extension_function(&source, &installed)
+                .expect("alter")
+                .as_deref(),
+            Some("ALTER FUNCTION \"public\".\"unaccent\"(text) IMMUTABLE RESET ALL;")
+        );
+        let mut hostile = source.clone();
+        hostile.cost = "1; DROP TABLE t".to_string();
+        assert!(alter_extension_function(&hostile, &installed).is_err());
         assert_eq!(
             create_extension(&e, ExtensionVersionPolicy::Source),
             "CREATE EXTENSION IF NOT EXISTS \"rbtest\" WITH SCHEMA \"public\" VERSION '1.0';"
@@ -1326,6 +1480,7 @@ mod tests {
                 name: "postgis".to_string(),
                 version: "3.4.2".to_string(),
                 schema: "gis".to_string(),
+                functions: None,
             }],
             ..Default::default()
         };

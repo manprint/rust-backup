@@ -85,6 +85,17 @@ dall'estensione (`DELETE` con la sua condizione, `TRUNCATE` se non ne ha
 registrata una) e vi carica le righe della sorgente. Le righe inserite da
 `CREATE EXTENSION` vengono quindi sostituite, non sommate a quelle di origine.
 
+Le funzioni di un'estensione modificate dopo l'installazione (il caso tipico è
+`ALTER FUNCTION unaccent(text) IMMUTABLE`, necessario per indicizzare
+`unaccent(colonna)`) sono riallineate: il piano porta gli attributi di ogni
+funzione delle estensioni e la destinazione, subito dopo `CREATE EXTENSION`,
+esegue un `ALTER FUNCTION` per ogni differenza (volatilità, `STRICT`,
+`SECURITY DEFINER`, `LEAKPROOF`, `PARALLEL`, `COST`, `ROWS`, `SET`). Una
+funzione il cui corpo è stato ridefinito sulla sorgente, o aggiunta a mano
+all'estensione, non è riproducibile: il ripristino si ferma lì, prima del
+caricamento dei dati. Dettagli in
+[docs/modules/POSTGRES.md](../modules/POSTGRES.md#extension-functions-altered-on-the-source).
+
 Durante l'analisi la sorgente conta le righe di ogni elemento del piano e di
 ogni vista materializzata popolata (le righe delle tabelle vengono dall'audit
 appena fatto, che le ha già contate leggendole: vedi sotto). La destinazione confronta quei numeri con

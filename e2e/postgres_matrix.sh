@@ -630,6 +630,7 @@ M-PG-EXT-04|10|mx.t_ext_04
 M-PG-EXT-05|10|mx.t_ext_05
 M-PG-EXT-06|10|tablefunc
 M-PG-EXT-07|10|public.rbtest_cfg
+M-PG-EXT-09|10|mx.t_ext_09,mx.i_ext_09_unaccent
 ROWS
 }
 

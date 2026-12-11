@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **postgres: a change made to an extension function on the source is
+  re-applied on the destination.** `CREATE EXTENSION` installs the packaged
+  definition, so `ALTER FUNCTION unaccent(text) IMMUTABLE` on the source — and
+  the index over `unaccent(col)` it made legal — ended a restore in post-data
+  with `functions in index expression must be marked IMMUTABLE`, after every
+  row had been loaded. The plan now lists every plain function an extension
+  owns with its volatility, `STRICT`, `SECURITY DEFINER`, `LEAKPROOF`, parallel
+  safety, `COST`, `ROWS` and `SET` configuration; the destination compares the
+  list with its own catalog right after `CREATE EXTENSION` and issues an
+  `ALTER FUNCTION` for each difference, and the catalog read-back checks the
+  result. A function whose body was redefined on the source, or that was added
+  to the extension by hand, cannot be reproduced and is refused at that point,
+  before the data load. Matrix row `M-PG-EXT-09`.
+
 ## 1.3.4 — release (2026-12-11)
 
 Patch release for a wrong backend endpoint. Each peer now checks that its own

@@ -61,6 +61,38 @@ each substitution is reported as `deviation: extension <name> restored at versio
 the version, never the extension: one the destination cannot install at all is
 still refused.
 
+## Extension functions altered on the source
+
+`CREATE EXTENSION` installs the packaged definition of every object the
+extension owns, so a change made afterwards on the source is not in it. The
+common one is `ALTER FUNCTION unaccent(text) IMMUTABLE`, which is what makes an
+index over `unaccent(col)` legal: without it the restore fails in post-data with
+`functions in index expression must be marked IMMUTABLE`, after every row was
+loaded. `pg_dump` has the same gap.
+
+The plan therefore lists every plain function an extension owns with its
+volatility, `STRICT`, `SECURITY DEFINER`, `LEAKPROOF`, parallel safety, `COST`,
+`ROWS`, `SET` configuration and a hash of its body. Right after `CREATE
+EXTENSION`, before any table exists, the destination reads the same list from
+its own catalog and issues one `ALTER FUNCTION` per function whose attributes
+differ, naming only the differing ones; each is logged. An untouched extension
+produces no statement. The catalog read-back compares the list too.
+
+What cannot be re-applied is refused at that point, before the data load:
+
+- a function whose **body** differs from the one the same extension version
+  installs on the same PostgreSQL major (it was redefined on the source with
+  `CREATE OR REPLACE`);
+- a function the source's extension owns that the same version does not create
+  on the destination (it was added with `ALTER EXTENSION … ADD FUNCTION`).
+
+Across majors, or under `--extension-version default` with a different
+installed version, bodies and function sets legitimately differ: there only the
+attributes of the functions both sides have are re-applied and compared.
+Aggregates, window functions and procedures owned by an extension, and the
+owner, privileges and comment of any extension-owned object, are not carried. A
+plan written by a source older than 1.3.5 has no list: nothing is re-applied.
+
 ## Completion proof
 
 The source counts the rows of every plan item — in exactly the scope the item

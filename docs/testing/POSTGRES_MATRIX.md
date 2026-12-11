@@ -151,6 +151,7 @@ left behind). `Oracle` names the external check that decides the row:
 | M-PG-EXT-06 | extension installed in a non-public schema (`CREATE EXTENSION tablefunc SCHEMA ext`; `hstore` already occupies `public` for EXT-03) | 10 | `70_extensions.sql` | round-trip | catalog (`pg_extension.extnamespace`) |
 | M-PG-EXT-07 | custom extension `rbtest` with a config table registered by `pg_extension_config_dump`, custom row matching the condition | 10 | `71_rbtest_extension.sh`, `70_extensions.sql` | round-trip | row digest of `rbtest_cfg` (k = 1000 present, seeded rows not duplicated) |
 | M-PG-EXT-08 | extension whose exact version is missing on the destination | 10 | `71_rbtest_extension.sh 1.1` on the destination | refused before transfer without `--extension-version default`; round-trip with it | refusal, then catalog (`pg_extension.extversion`) plus a logged deviation line |
+| M-PG-EXT-09 | extension function altered after `CREATE EXTENSION` (`ALTER FUNCTION unaccent(text) IMMUTABLE`) with an expression index that depends on the change | 10 | `70_extensions.sql` | round-trip | schema diff + idx def (the index cannot be built unless the attribute was re-applied) |
 
 ## GIS — PostGIS
 

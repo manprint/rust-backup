@@ -37,3 +37,12 @@ CREATE EXTENSION tablefunc SCHEMA ext;
 -- round-trip.
 CREATE EXTENSION rbtest;
 INSERT INTO rbtest_cfg VALUES (1000, 'custom');
+
+-- EXT-09: an extension function altered after CREATE EXTENSION. unaccent(text)
+-- is packaged STABLE; marking it IMMUTABLE is what makes the expression index
+-- below legal, and CREATE EXTENSION on the destination does not repeat it.
+CREATE EXTENSION unaccent;
+ALTER FUNCTION public.unaccent(text) IMMUTABLE;
+CREATE TABLE mx.t_ext_09 (id integer, name text);
+INSERT INTO mx.t_ext_09 SELECT g, 'Nòme ' || g FROM generate_series(1, 10) g;
+CREATE INDEX i_ext_09_unaccent ON mx.t_ext_09 USING gin (public.unaccent(name) gin_trgm_ops);

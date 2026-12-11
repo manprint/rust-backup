@@ -67,7 +67,7 @@ pub async fn introspect_cluster(pool: &SourcePool) -> Result<PgPlanPayload> {
     // Per-database trees require a connection to each database.
     for db in &mut databases {
         let conn = pool.get(Some(&db.name)).await?;
-        db.extensions = gather_extensions(&conn.client).await?;
+        db.extensions = gather_extensions(&conn.client, server_major).await?;
         db.extension_configs = gather_extension_configs(&conn.client).await?;
         db.schemas = gather_schemas(&conn.client, server_major).await?;
         let unsupported = find_unsupported_objects(&conn.client, &db.name, server_major).await?;
@@ -318,7 +318,73 @@ async fn gather_databases_meta(
 
 // --- per-database ------------------------------------------------------------
 
-async fn gather_extensions(client: &ReadOnlyClient) -> Result<Vec<PgExtension>> {
+/// Every plain function an extension owns, with the attributes that can drift
+/// from the packaged definition. Columns: extension, then the fields of
+/// [`PgExtensionFunction`] in order, `prosrc` last. Shared with the
+/// destination, which reads its own freshly created extensions through it.
+pub(crate) fn extension_functions_sql(major: u32) -> String {
+    // Aggregates and window functions are not `ALTER FUNCTION` targets;
+    // `prokind` exists on pg 11+.
+    let kind_filter = if major >= 11 {
+        "p.prokind = 'f'"
+    } else {
+        "NOT p.proisagg AND NOT p.proiswindow"
+    };
+    format!(
+        "SELECT e.extname::text, n.nspname::text, p.proname::text, \
+                pg_catalog.pg_get_function_identity_arguments(p.oid)::text, \
+                p.provolatile::text, p.proisstrict, p.prosecdef, p.proleakproof, \
+                p.proparallel::text, p.procost::text, p.prorows::text, \
+                p.proconfig::text[], p.prosrc::text \
+         FROM pg_catalog.pg_proc p \
+         JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+         JOIN pg_catalog.pg_depend d ON d.classid = 'pg_catalog.pg_proc'::regclass \
+              AND d.objid = p.oid AND d.deptype = 'e' \
+              AND d.refclassid = 'pg_catalog.pg_extension'::regclass \
+         JOIN pg_catalog.pg_extension e ON e.oid = d.refobjid \
+         WHERE {kind_filter} \
+         ORDER BY 1, 2, 3, 4"
+    )
+}
+
+/// Decode the rows of [`extension_functions_sql`] into `(extension, function)`.
+pub(crate) fn extension_functions_from_rows(
+    rows: &[tokio_postgres::Row],
+) -> Vec<(String, PgExtensionFunction)> {
+    rows.iter()
+        .map(|r| {
+            let body: Option<String> = r.get(12);
+            let hash = blake3::hash(body.unwrap_or_default().as_bytes()).to_hex();
+            (
+                r.get(0),
+                PgExtensionFunction {
+                    schema: r.get(1),
+                    name: r.get(2),
+                    signature: r.get(3),
+                    volatility: r.get(4),
+                    strict: r.get(5),
+                    security_definer: r.get(6),
+                    leakproof: r.get(7),
+                    parallel: r.get(8),
+                    cost: r.get(9),
+                    rows: r.get(10),
+                    config: r.get::<_, Option<Vec<String>>>(11).unwrap_or_default(),
+                    body: hash.as_str()[..16].to_string(),
+                },
+            )
+        })
+        .collect()
+}
+
+async fn gather_extensions(client: &ReadOnlyClient, major: u32) -> Result<Vec<PgExtension>> {
+    let function_rows = client
+        .query(&extension_functions_sql(major), &[])
+        .await
+        .map_err(|e| analyze_err("extension functions", e))?;
+    let mut functions: HashMap<String, Vec<PgExtensionFunction>> = HashMap::new();
+    for (extension, function) in extension_functions_from_rows(&function_rows) {
+        functions.entry(extension).or_default().push(function);
+    }
     let rows = client
         .query(
             "SELECT e.extname::text, e.extversion::text, n.nspname::text \
@@ -331,10 +397,14 @@ async fn gather_extensions(client: &ReadOnlyClient) -> Result<Vec<PgExtension>> 
         .map_err(|e| analyze_err("extensions", e))?;
     Ok(rows
         .iter()
-        .map(|r| PgExtension {
-            name: r.get(0),
-            version: r.get(1),
-            schema: r.get(2),
+        .map(|r| {
+            let name: String = r.get(0);
+            PgExtension {
+                functions: Some(functions.remove(&name).unwrap_or_default()),
+                name,
+                version: r.get(1),
+                schema: r.get(2),
+            }
         })
         .collect())
 }
