@@ -15,6 +15,8 @@
   whose bucket is missing without `create_bucket` fails there too. The probe
   writes nothing and replaces no preflight check. Modules get it through the
   new `Source::probe` / `Destination::probe`, which default to no check.
+- **deploy:** the kit and the container examples of the usage guide pin
+  `1.3.4`.
 
 ## 1.3.3 — release (2026-12-10)
 
