@@ -329,6 +329,14 @@ impl FilesystemSource {
 
 #[async_trait]
 impl Source for FilesystemSource {
+    async fn probe(&self) -> Result<()> {
+        let params = self.params.clone();
+        blocking(Phase::Connect, move || {
+            walk::checked_root(&params, Phase::Connect).map(drop)
+        })
+        .await
+    }
+
     fn hot_backup(&self) -> bool {
         self.params.hot_backup
     }
@@ -413,6 +421,11 @@ struct FilesystemDestination {
 
 #[async_trait]
 impl Destination for FilesystemDestination {
+    async fn probe(&self) -> Result<()> {
+        let root = std::path::PathBuf::from(&self.params.root);
+        blocking(Phase::Connect, move || dest::probe_root(&root)).await
+    }
+
     fn max_carriers(&self) -> usize {
         32
     }
@@ -493,6 +506,46 @@ mod tests {
     use rb_core::verification::RestoreEvidence;
 
     use super::*;
+
+    /// The reachability probe: a source root must be a directory; a
+    /// destination root must be one, or be creatable under one.
+    #[tokio::test]
+    async fn probe_checks_the_root_before_any_transport() {
+        let dir = tempdir("probe");
+        let at = |path: &Path| TargetParams::from_value(serde_json::json!({ "root": path }));
+        let missing = dir.join("missing");
+        let file = dir.join("file");
+        fs::write(&file, b"x").unwrap();
+
+        let source = |path: &Path| {
+            let params = at(path);
+            async move { Module.open_source(&params).await.unwrap().probe().await }
+        };
+        let dest = |path: &Path| {
+            let params = at(path);
+            async move {
+                Module
+                    .open_destination(&params)
+                    .await
+                    .unwrap()
+                    .probe()
+                    .await
+            }
+        };
+
+        source(&dir).await.unwrap();
+        for bad in [&missing, &file] {
+            let err = source(bad).await.expect_err("source probe must fail");
+            assert!(err.to_string().contains("[Connect]"), "got: {err}");
+        }
+
+        dest(&dir).await.unwrap();
+        dest(&missing).await.unwrap();
+        for bad in [&file, &missing.join("deeper")] {
+            let err = dest(bad).await.expect_err("destination probe must fail");
+            assert!(err.to_string().contains("[Connect]"), "got: {err}");
+        }
+    }
 
     /// The capability probe must read the real effective set, uid 0 included.
     /// Root with `--cap-drop=CHOWN` is an ordinary container, and answering

@@ -263,6 +263,29 @@ Il tipo del valore si deduce dalla forma:
 
 Un `-P` vince sul flag tipizzato corrispondente e sullo YAML.
 
+## Controllo di raggiungibilità del backend
+
+Sorgente e destinazione, appena avviate e **prima di aprire il trasporto**,
+controllano che il proprio backend sia raggiungibile con i parametri
+configurati. Se non lo è il comando fallisce subito (exit `7`, fase `Connect`):
+il canale non viene registrato, il peer non viene atteso e nulla è trasferito.
+
+| Modulo | Sorgente | Destinazione |
+|--------|----------|--------------|
+| `postgres` | una connessione in sola lettura al database iniziale | una connessione al database iniziale |
+| `mongodb` | una connessione in sola lettura, con lettura della versione | una connessione, con lettura della versione |
+| `s3` | una richiesta di elenco da una chiave sul bucket (endpoint, credenziali, bucket) | `HeadBucket`; un bucket assente è accettato solo con `create_bucket` |
+| `filesystem` | la root esiste ed è una directory | la root è una directory, oppure è assente sotto una directory esistente |
+
+Il controllo non scrive nulla e non sostituisce il preflight, che resta completo
+e arriva con il piano. Serve a non scoprire un endpoint sbagliato della
+destinazione solo dopo che la sorgente ha analizzato per minuti:
+
+```text
+checking that the destination s3 backend is reachable
+[Connect] the destination s3 backend is not reachable with the configured parameters (checked before the transport opened: nothing was transferred): [Connect] check destination S3 bucket "rizzola": dispatch failure: … Connection refused …
+```
+
 ## Timeout
 
 | Variabile | Default | Significato |

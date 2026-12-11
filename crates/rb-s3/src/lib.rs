@@ -788,6 +788,22 @@ pub(crate) fn canonical_policy_bytes(policy: Option<&str>, phase: Phase) -> Resu
 
 #[async_trait]
 impl Destination for S3Destination {
+    async fn probe(&self) -> Result<()> {
+        let client = client(&self.params).await;
+        match bucket_exists(&client, &self.params.bucket, Phase::Connect).await? {
+            true => Ok(()),
+            false if self.params.create_bucket => Ok(()),
+            false => Err(BackupError::phase(
+                Phase::Connect,
+                format!(
+                    "destination S3 bucket {:?} is missing; set create_bucket=true to permit \
+                     creation",
+                    self.params.bucket
+                ),
+            )),
+        }
+    }
+
     fn overwrite_target(&self) -> Option<OverwriteTarget> {
         overwrite_target(&self.params)
     }
@@ -2104,6 +2120,24 @@ async fn discard_upload(client: &Client, bucket: &str, key: &str, upload_id: &st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The reachability probe of both sides fails in the Connect phase when
+    /// nothing listens at the configured endpoint — before any transport.
+    #[tokio::test]
+    async fn probe_fails_without_endpoint() {
+        let params = TargetParams::from_value(serde_json::json!({
+            "endpoint": "http://127.0.0.1:1",
+            "bucket": "probe",
+            "access_key": "k",
+            "secret_key": "s",
+        }));
+        let source = Module.open_source(&params).await.unwrap();
+        let err = source.probe().await.expect_err("source probe must fail");
+        assert!(err.to_string().contains("[Connect]"), "got: {err}");
+        let dest = Module.open_destination(&params).await.unwrap();
+        let err = dest.probe().await.expect_err("destination probe must fail");
+        assert!(err.to_string().contains("[Connect]"), "got: {err}");
+    }
 
     fn object(key: &str, size: u64) -> S3Object {
         S3Object {

@@ -189,6 +189,12 @@ struct MongoDbSource {
 
 #[async_trait]
 impl Source for MongoDbSource {
+    async fn probe(&self) -> Result<()> {
+        connect::ReadOnlyConnection::connect(&self.params)
+            .await
+            .map(drop)
+    }
+
     fn hot_backup(&self) -> bool {
         self.params.hot_backup
     }
@@ -233,6 +239,12 @@ struct MongoDbDestination {
 
 #[async_trait]
 impl Destination for MongoDbDestination {
+    async fn probe(&self) -> Result<()> {
+        connect::MongoConnection::connect(&self.params)
+            .await
+            .map(drop)
+    }
+
     fn accepts_hot_backup(&self) -> bool {
         self.params.hot_backup
     }
@@ -378,5 +390,23 @@ mod tests {
             err.to_string().contains("[Connect]"),
             "expected a Connect-phase error, got: {err}"
         );
+    }
+
+    /// The reachability probe of both sides fails in the Connect phase when
+    /// nothing listens at the configured endpoint — before any transport.
+    #[tokio::test]
+    async fn probe_fails_without_server() {
+        let m = Module;
+        let params = TargetParams::from_value(serde_json::json!({
+            "host": "127.0.0.1",
+            "port": 1,
+            "uri": "mongodb://127.0.0.1:1/?serverSelectionTimeoutMS=800"
+        }));
+        let source = m.open_source(&params).await.unwrap();
+        let err = source.probe().await.expect_err("source probe must fail");
+        assert!(err.to_string().contains("[Connect]"), "got: {err}");
+        let dest = m.open_destination(&params).await.unwrap();
+        let err = dest.probe().await.expect_err("destination probe must fail");
+        assert!(err.to_string().contains("[Connect]"), "got: {err}");
     }
 }

@@ -1174,6 +1174,10 @@ async fn execute(
                     .open_source(params)
                     .await
                     .map_err(anyhow::Error::new)?;
+                // Before the transport opens: a source whose backend cannot
+                // be reached must not register the channel and draw the
+                // destination into a run that cannot start.
+                probe_backend(module.name(), role, src.probe()).await?;
                 let ch = rb_transport::connect_source(transport).await.map_err(|e| {
                     anyhow::Error::new(rb_core::BackupError::phase_src(
                         rb_core::Phase::Connect,
@@ -1200,6 +1204,10 @@ async fn execute(
                     std::io::stdin().is_terminal(),
                 )
                 .map_err(anyhow::Error::new)?;
+                // Before the transport opens: the preflight that would find a
+                // wrong endpoint runs only once the plan is here, after the
+                // source has analyzed — minutes, on a large source.
+                probe_backend(module.name(), role, dst.probe()).await?;
                 let ch = rb_transport::connect_destination(transport)
                     .await
                     .map_err(|e| {
@@ -1264,6 +1272,36 @@ async fn execute(
     .await;
     reporter.finish(result.as_ref().err());
     result
+}
+
+/// Run a side's reachability probe ([`rb_core::module::Source::probe`],
+/// [`rb_core::module::Destination::probe`]) and say in the error that the run
+/// stopped before it began: nothing was transferred, the peer was not waited
+/// for.
+async fn probe_backend(
+    module: &str,
+    role: Role,
+    probe: impl std::future::Future<Output = rb_core::Result<()>>,
+) -> anyhow::Result<()> {
+    let side = match role {
+        Role::Source => "source",
+        Role::Destination => "destination",
+    };
+    tracing::info!("checking that the {side} {module} backend is reachable");
+    match probe.await {
+        Ok(()) => {
+            tracing::info!("the {side} {module} backend is reachable");
+            Ok(())
+        }
+        Err(error) => Err(anyhow::Error::new(rb_core::BackupError::phase_src(
+            rb_core::Phase::Connect,
+            format!(
+                "the {side} {module} backend is not reachable with the configured parameters \
+                 (checked before the transport opened: nothing was transferred): {error}"
+            ),
+            error,
+        ))),
+    }
 }
 
 /// How an overwrite is confirmed in this run.

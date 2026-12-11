@@ -248,6 +248,16 @@ struct PostgresSource {
 
 #[async_trait]
 impl Source for PostgresSource {
+    async fn probe(&self) -> Result<()> {
+        // A connection of its own, closed at once: a hot backup's pool opens
+        // its snapshot with its first connection, and the probe must not be
+        // what decides when that is.
+        let params = self.pool.params();
+        connect::ReadOnlyConnection::connect(params, &params.bootstrap_database())
+            .await
+            .map(drop)
+    }
+
     async fn analyze(&self) -> Result<BackupPlan> {
         let baseline = self
             .baseline
@@ -305,6 +315,12 @@ struct PostgresDestination {
 
 #[async_trait]
 impl Destination for PostgresDestination {
+    async fn probe(&self) -> Result<()> {
+        connect::PgConnection::connect(&self.params, &self.params.bootstrap_database())
+            .await
+            .map(drop)
+    }
+
     async fn validate(&self, plan: &BackupPlan) -> Result<Preflight> {
         dest::validate(&self.params, plan).await
     }
@@ -607,5 +623,24 @@ mod tests {
             err.to_string().contains("[Connect]"),
             "expected a Connect-phase error, got: {err}"
         );
+    }
+
+    /// The reachability probe of both sides fails in the Connect phase when
+    /// nothing listens at the configured endpoint — before any transport.
+    #[tokio::test]
+    async fn probe_fails_without_server() {
+        let m = Module;
+        let params = TargetParams::from_value(serde_json::json!({
+            "host": "127.0.0.1",
+            "port": 1,
+            "user": "postgres",
+            "sslmode": "disable",
+        }));
+        let source = m.open_source(&params).await.unwrap();
+        let err = source.probe().await.expect_err("source probe must fail");
+        assert!(err.to_string().contains("[Connect]"), "got: {err}");
+        let dest = m.open_destination(&params).await.unwrap();
+        let err = dest.probe().await.expect_err("destination probe must fail");
+        assert!(err.to_string().contains("[Connect]"), "got: {err}");
     }
 }

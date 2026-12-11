@@ -130,6 +130,17 @@ impl TargetParams {
 /// The source side of a target: analyze (read-only) and stream payload out.
 #[async_trait]
 pub trait Source: Send + Sync {
+    /// Check that the configured backend can be reached with the configured
+    /// credentials, as cheaply as the backend allows: one connection, one
+    /// request, one `stat`. The binary calls it right after
+    /// [`BackupModule::open_source`] and before the transport opens, so a
+    /// wrong endpoint fails the run at once instead of after the peer was
+    /// waited for. It proves reachability only — every later step still checks
+    /// what it needs. MUST NOT mutate the source. Default: nothing to check.
+    async fn probe(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Inspect the backend and build a complete, self-describing [`BackupPlan`].
     /// MUST NOT mutate the source.
     async fn analyze(&self) -> Result<BackupPlan>;
@@ -210,6 +221,17 @@ pub trait Source: Send + Sync {
 /// The destination side of a target: validate and apply the streamed payload.
 #[async_trait]
 pub trait Destination: Send + Sync {
+    /// Check that the configured backend can be reached with the configured
+    /// credentials, as cheaply as the backend allows. The binary calls it
+    /// right after [`BackupModule::open_destination`] and before the transport
+    /// opens: a destination whose endpoint is wrong must not let the source
+    /// analyze for minutes only to fail the preflight. It needs no plan, proves
+    /// reachability only — [`Destination::validate`] still runs every check —
+    /// and MUST NOT write anything. Default: nothing to check.
+    async fn probe(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Maximum independent data carriers this destination can apply safely.
     /// The conservative default protects new modules until they opt in.
     fn max_carriers(&self) -> usize {

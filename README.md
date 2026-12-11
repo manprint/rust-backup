@@ -147,6 +147,11 @@ source audit, timeout, or acknowledgement failures produce a non-zero exit and
 never print verified completion. See each module document for the exact
 restorable contract and its explicit exclusions.
 
+Before the transport opens, each side checks that its own backend is reachable
+with the configured parameters and fails at once (exit `7`) when it is not, so
+a wrong endpoint is not discovered only after the source has analyzed
+([details](docs/usage/02-trasporto.md#controllo-di-raggiungibilità-del-backend)).
+
 The exit code says which of them failed: `2` configuration, `3` preflight (the
 destination is not in a state to receive), `4` the plan was not accepted, `5`
 integrity, apply or read-back, `6` the source changed during the run, `7`

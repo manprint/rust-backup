@@ -28,6 +28,45 @@ pub(crate) fn validate_destination_params(params: &FilesystemParams) -> Result<(
     Ok(())
 }
 
+/// The reachability check made before the transport opens: the restore needs
+/// `root` to be a directory, or to be creatable — absent, under a directory
+/// that exists. Reads metadata only; the preflight still decides the rest.
+pub(crate) fn probe_root(root: &Path) -> Result<()> {
+    match std::fs::metadata(root) {
+        Ok(meta) if meta.is_dir() => Ok(()),
+        Ok(_) => Err(BackupError::phase(
+            Phase::Connect,
+            format!(
+                "filesystem destination root is not a directory: {}",
+                root.display()
+            ),
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let parent = match root.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => parent,
+                _ => Path::new("."),
+            };
+            if parent.is_dir() {
+                Ok(())
+            } else {
+                Err(BackupError::phase(
+                    Phase::Connect,
+                    format!(
+                        "filesystem destination root {} is absent and cannot be created: \
+                         {} is not a directory",
+                        root.display(),
+                        parent.display()
+                    ),
+                ))
+            }
+        }
+        Err(error) => Err(BackupError::phase(
+            Phase::Connect,
+            format!("filesystem destination root {}: {error}", root.display()),
+        )),
+    }
+}
+
 /// What this process is allowed to do, resolved once so preflight and the
 /// tests can answer the same question the same way — the tests build the
 /// capability set instead of the kernel.

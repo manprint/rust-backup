@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **Both peers check that their backend is reachable before the transport
+  opens.** A destination pointed at an endpoint where nothing listened failed
+  only in preflight, once the plan had arrived: on a 330 000-object bucket
+  that was seven minutes of source listing for `Connection refused`. Source and
+  destination now probe their backend right after start (one PostgreSQL or
+  MongoDB connection, one S3 request, one `stat` of the filesystem root) and
+  fail at once in the `Connect` phase (exit `7`) when it cannot be reached: the
+  channel is not registered and the peer is not waited for. An S3 destination
+  whose bucket is missing without `create_bucket` fails there too. The probe
+  writes nothing and replaces no preflight check. Modules get it through the
+  new `Source::probe` / `Destination::probe`, which default to no check.
+
 ## 1.3.3 — release (2026-12-10)
 
 Patch release for the end of a run. A destination that had verified its

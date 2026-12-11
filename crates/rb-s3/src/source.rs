@@ -613,6 +613,26 @@ pub(crate) fn policy_error_kind(code: Option<&str>, status: Option<u16>) -> Poli
 
 #[async_trait]
 impl Source for S3Source {
+    async fn probe(&self) -> Result<()> {
+        // One key of the listing the analysis is about to page through: it
+        // answers for the endpoint, the credential and the bucket at once.
+        let mut request = self
+            .s3
+            .list_objects_v2()
+            .bucket(&self.params.bucket)
+            .max_keys(1);
+        if let Some(prefix) = &self.params.prefix {
+            request = request.prefix(prefix);
+        }
+        request.send().await.map(drop).map_err(|error| {
+            sdk_error(
+                Phase::Connect,
+                format!("reach source S3 bucket {:?}", self.params.bucket),
+                error,
+            )
+        })
+    }
+
     fn hot_backup(&self) -> bool {
         self.params.hot_backup
     }
