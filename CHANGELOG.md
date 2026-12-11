@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+## 1.3.5 — release (2026-12-11)
+
+Patch release for PostgreSQL restores that failed on an index over an extension
+function the source had altered (`unaccent` marked `IMMUTABLE`). No option or
+wire frame changes. The PostgreSQL plan gains an optional list of extension
+functions: a 1.3.x peer on either side ignores it, and the fix needs 1.3.5 on
+both the source and the destination.
 
 ### Fixed
 
