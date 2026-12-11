@@ -29,6 +29,11 @@
   after every row had been loaded, unless the option was repeated on the
   destination. The refusal now belongs to the source's analysis alone.
 
+### Changed
+
+- **deploy:** the kit and the container examples of the usage guide pin
+  `1.3.6`.
+
 ## 1.3.5 — release (2026-12-11)
 
 Patch release for PostgreSQL restores that failed on an index over an extension
