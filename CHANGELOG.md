@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.4.0 — release (2026-12-12)
 
 MongoDB 9 and PostgreSQL 19 join the supported and tested majors. No option,
 wire frame or plan format changes: peers interoperate with 1.3.x in both
