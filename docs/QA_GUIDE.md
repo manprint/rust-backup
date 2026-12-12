@@ -207,7 +207,7 @@ bash e2e/full_matrix.sh
 It runs plain and TLS relay smoke with one and four carriers, two-target
 sessions, the non-backend part of the fault matrix, and MinIO. Add
 `RUST_BACKUP_FULL_DB_MATRIX=1` for the Docker PostgreSQL/MongoDB matrices
-(PostgreSQL 10–18 including cross-major pairs, MongoDB 4–8).
+(PostgreSQL 10–19 including cross-major pairs, MongoDB 4–9).
 
 The PostgreSQL matrix also runs on PostGIS images, which is the only
 configuration that exercises the `M-PG-GIS-*` rows — an extension that owns
@@ -221,7 +221,7 @@ RB_PG_IMAGE_REPO=postgis/postgis bash e2e/postgres_matrix.sh 12:16
 A cross-major PostGIS pair ships two PostGIS versions, so the case runs with
 `--extension-version default` and `M-PG-GIS-06` first asserts that the same pair
 is refused at preflight without it. In CI this is jobs `postgres-postgis`
-(majors 10–18) and `postgres-postgis-cross-version` (`12:16`); the four
+(majors 10–19) and `postgres-postgis-cross-version` (`12:16`, `18:19`); the four
 PostgreSQL e2e jobs carry `timeout-minutes: 80`.
 
 Memory is proved separately, because a matrix row cannot show it: one 2 GiB

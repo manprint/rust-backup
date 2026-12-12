@@ -1643,7 +1643,7 @@ mod tests {
                  ENCODING = 'UTF8' LC_COLLATE = 'C' LC_CTYPE = 'en_US.utf8';"
             );
         }
-        for major in 15..=18 {
+        for major in 15..=19 {
             assert_eq!(
                 create_database(&base, major).expect("libc provider DDL"),
                 "CREATE DATABASE \"appdb\" WITH TEMPLATE = template0 OWNER = \"app_owner\" \
@@ -1676,7 +1676,7 @@ mod tests {
 
         database.icu_rules = Some("&V < w <<< W".into());
         assert!(create_database(&database, 15).is_err());
-        for major in 16..=18 {
+        for major in 16..=19 {
             let ddl = create_database(&database, major).expect("ICU rules DDL");
             assert!(ddl.contains("ICU_RULES = '&V < w <<< W'"));
         }
@@ -1685,7 +1685,7 @@ mod tests {
         database.provider_locale = Some("C.UTF-8".into());
         database.icu_rules = None;
         assert!(create_database(&database, 16).is_err());
-        for major in 17..=18 {
+        for major in 17..=19 {
             let ddl = create_database(&database, major).expect("builtin DDL");
             assert!(ddl.contains("LOCALE_PROVIDER = builtin"));
             assert!(ddl.contains("BUILTIN_LOCALE = 'C.UTF-8'"));
@@ -2909,5 +2909,13 @@ mod tests {
         assert!(db18
             .post_data
             .contains(&"GRANT USAGE ON SCHEMA \"public\" TO PUBLIC;".to_string()));
+
+        // PostgreSQL 19 changes nothing this build emits: a plan restores onto
+        // it with the statements a PostgreSQL 18 destination gets.
+        let pg19 = build_cluster_ddl(&payload, 19, ExtensionVersionPolicy::Source)
+            .expect("PostgreSQL 19 DDL");
+        let db19 = &pg19.per_database[0];
+        assert_eq!(db19.pre_data, db18.pre_data);
+        assert_eq!(db19.post_data, db18.post_data);
     }
 }

@@ -52,6 +52,7 @@ left behind). `Oracle` names the external check that decides the row:
 | M-PG-TAB-16 | TOAST-heavy table, 1 MiB text values, 200 rows | 10 | `10_tables.sql` | round-trip | row digest |
 | M-PG-TAB-17 | table-level and column-level `COMMENT` | 10 | `10_tables.sql` | round-trip | schema diff |
 | M-PG-TAB-18 | table owned by a non-superuser role with GRANTs to two roles | 10 | `00_roles.sql`, `10_tables.sql` | round-trip | schema diff |
+| M-PG-TAB-19 | `oid8` column and `oid8[]` array, values on both sides of the 32-bit limit (PostgreSQL 19) | 19 | `10_tables.ge19.sql` | round-trip | schema diff + row digest |
 
 ## SEQ — sequences
 
@@ -154,6 +155,7 @@ left behind). `Oracle` names the external check that decides the row:
 | M-PG-EXT-07 | custom extension `rbtest` with a config table registered by `pg_extension_config_dump`, custom row matching the condition | 10 | `71_rbtest_extension.sh`, `70_extensions.sql` | round-trip | row digest of `rbtest_cfg` (k = 1000 present, seeded rows not duplicated) |
 | M-PG-EXT-08 | extension whose exact version is missing on the destination | 10 | `71_rbtest_extension.sh 1.1` on the destination | refused before transfer without `--extension-version default`; round-trip with it | refusal, then catalog (`pg_extension.extversion`) plus a logged deviation line |
 | M-PG-EXT-09 | extension function altered after `CREATE EXTENSION` (`ALTER FUNCTION unaccent(text) IMMUTABLE`) with an expression index that depends on the change | 10 | `70_extensions.sql` | round-trip | schema diff + idx def (the index cannot be built unless the attribute was re-applied) |
+| M-PG-EXT-10 | `btree_gist` on a PostgreSQL 19 destination, which ships 1.9 alone, from an older source (pairs `10:19`, `18:19`) | 10 | `70_extensions.sql` | refused before transfer without `--extension-version default`; round-trip with it | refusal, then schema diff plus a logged deviation line |
 
 ## GIS — PostGIS
 
@@ -162,9 +164,9 @@ Only run under `RB_PG_IMAGE_REPO=postgis/postgis`; otherwise every row prints
 checked with `docker manifest inspect`; a major with no resolvable PostGIS tag
 prints `SKIP` for the whole group. Tags resolved on 2026-09-16 (R5):
 
-| major | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 |
-|-------|----|----|----|----|----|----|----|----|----|
-| tag | `10-2.5` | `11-3.3` | `12-3.4` | `13-3.5` | `14-3.5` | `15-3.5` | `16-3.5` | `17-3.5` | `18-3.6` |
+| major | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 |
+|-------|----|----|----|----|----|----|----|----|----|----|
+| tag | `10-2.5` | `11-3.3` | `12-3.4` | `13-3.5` | `14-3.5` | `15-3.5` | `16-3.5` | `17-3.5` | `18-3.6` | `19-3.7` |
 
 A cross-major PostGIS pair ships two different PostGIS versions, so the whole
 case runs with `--extension-version default`; M-PG-GIS-06 asserts both halves of
@@ -178,7 +180,7 @@ reported as a `deviation:` line).
 | M-PG-GIS-03 | GiST index on the geometry column | 10 | `postgis/80_postgis.sql` | round-trip | idx def |
 | M-PG-GIS-04 | custom `spatial_ref_sys` row (srid 990001) | 10 | `postgis/80_postgis.sql` | round-trip | row digest of `spatial_ref_sys` restricted to the extension config condition |
 | M-PG-GIS-05 | view using `ST_AsText` | 10 | `postgis/80_postgis.sql` | round-trip | schema diff |
-| M-PG-GIS-06 | cross-major pair `12:16`, extension version differs | 12 | `postgis/80_postgis.sql` | refused before transfer without `--extension-version default`; round-trip with it | refusal, then schema diff |
+| M-PG-GIS-06 | cross-major pair (`12:16`, `18:19`), extension version differs | 12 | `postgis/80_postgis.sql` | refused before transfer without `--extension-version default`; round-trip with it | refusal, then schema diff |
 
 ## REF — refusals
 
@@ -202,3 +204,5 @@ table, and the run must fail before any byte is transferred.
 | M-PG-REF-13 | `ALTER DEFAULT PRIVILEGES` | 10 | `refusals/default_privileges.sql` | refused before transfer | refusal |
 | M-PG-REF-14 | publication | 10 | `refusals/publication.sql` | refused before transfer | refusal |
 | M-PG-REF-15 | named NOT NULL constraint | 18 | `refusals/named_not_null.ge18.sql` | refused before transfer | refusal |
+| M-PG-REF-16 | `regclass` column | 10 | `refusals/reg_column.sql` | refused before transfer | refusal |
+| M-PG-REF-17 | `regdatabase` column and array (PostgreSQL 19) | 19 | `refusals/regdatabase_column.ge19.sql` | refused before transfer | refusal |

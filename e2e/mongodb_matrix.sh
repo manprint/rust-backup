@@ -12,7 +12,7 @@
 # proven unchanged.
 #
 # Usage: bash e2e/mongodb_matrix.sh [SOURCE[:DESTINATION] ...] (default: 6)
-# Examples: `6` tests 6 -> 6, `4:8` tests a cross-major restore.
+# Examples: `6` tests 6 -> 6, `4:9` tests a cross-major restore.
 # Needs:  docker, cargo. No sudo. Relay-only (--no-udp) for CI determinism.
 # Exits non-zero on any failure.
 set -euo pipefail

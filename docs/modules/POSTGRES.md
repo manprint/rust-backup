@@ -5,10 +5,23 @@ introspection and binary `COPY`; it never calls `pg_dump`.
 
 **Supported majors.** Major 10 is the enforced minimum (`MIN_PG_MAJOR`): an
 older server is refused at connect. There is no enforced upper bound. The CI
-matrix runs 10–18 same-major plus the cross-major pairs `10:18`, `12:16`,
-`14:17` and `16:18`; a newer major is accepted and, because analysis fails on
+matrix runs 10–19 same-major plus the cross-major pairs `10:18`, `12:16`,
+`14:17`, `16:18`, `10:19` and `18:19`; a newer major is accepted and, because analysis fails on
 any catalog object this build cannot reproduce (see below), a version that
 introduces something new refuses rather than certifying a partial copy.
+
+**PostgreSQL 19** is covered as a source and as a destination. Two things are
+specific to it:
+
+- its new `oid8` type is a plain 64-bit number and is copied like any other
+  column; its new `regdatabase` type is a `reg*` type and is refused with the
+  others (below);
+- it ships `btree_gist` as version 1.9 alone — the scripts of 1.2 to 1.8 are
+  gone — so a plan from an older major that installs `btree_gist` is refused at
+  preflight (`extension btree_gist version 1.8 is not available on the
+  destination (available: 1.9)`) until the destination is given
+  `--extension-version default` (see *Extension versions*). The restore is then
+  certified with the substitution reported as a deviation.
 
 Database encoding and locale are restored independently of the destination
 cluster defaults. The module uses `template0` automatically and preserves the
@@ -388,8 +401,9 @@ types (enum, domain, composite, range), aggregate or window functions, foreign
 tables, column-level privileges, default privileges (`ALTER DEFAULT PRIVILEGES`), large
 objects, user-defined collations, rules other than a view's own `_RETURN`, an
 inheritance child whose inherited column is locally `NOT NULL`, or a `reg*`
-column — whose binary `COPY` representation is a raw OID that names a different
-object on the destination.
+column (`regclass`, `regrole`, … and, from PostgreSQL 19, `regdatabase`; arrays
+included) — whose binary `COPY` representation is a raw OID that names a
+different object on the destination.
 
 Analysis also fails on **logical-replication publications and subscriptions**
 (a publication is not copied and a subscription would restart replication
@@ -679,6 +693,6 @@ previous contents must survive a failed attempt.
   compare a commitment instead of the streamed bytes, which the transport's
   per-item digest does not do today.
 - Live version-matrix verification requires Docker: `e2e/postgres_matrix.sh
-  10 11 12 13 14 15 16 17 18`. Cross-major syntax is `source:destination`, for
-  example `e2e/postgres_matrix.sh 10:18 12:16 14:17 16:18`; destinations older
+  10 11 12 13 14 15 16 17 18 19`. Cross-major syntax is `source:destination`, for
+  example `e2e/postgres_matrix.sh 10:18 12:16 14:17 16:18 10:19 18:19`; destinations older
   than their source are rejected.

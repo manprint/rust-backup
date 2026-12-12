@@ -1,5 +1,54 @@
 # Changelog
 
+## Unreleased
+
+MongoDB 9 and PostgreSQL 19 join the supported and tested majors. No option,
+wire frame or plan format changes: peers interoperate with 1.3.x in both
+directions. The one behaviour change is on a PostgreSQL 19 **source** holding a
+`regdatabase` column, which is now refused in analysis instead of being copied
+wrong.
+
+### Added
+
+- **mongodb: MongoDB 9 is supported, as a source and as a destination.** The
+  module needed no change — it has no upper bound and carries collection options
+  and index specifications as the server reports them — and is now proved
+  against `mongo:9.0`: the same-major matrix (`9`), the cross-major pairs `4:9`
+  and `8:9` (a 9 source is refused by an older destination at preflight, like
+  every downgrade), the least-privilege source (`T-IMMUT-MONGO-LP`) and the hot
+  backup under writes. The CI matrix runs 4–9 plus `4:9` and `8:9`.
+- **postgres: PostgreSQL 19 is supported, as a source and as a destination.**
+  The CI matrix runs 10–19 same-major, the cross-major pairs `10:19` and
+  `18:19`, and PostGIS on 19 (`19-3.7`) with the pair `18:19`; the hot backup,
+  the 2 GiB resident-set test and the introspection test pass on 19 too. New
+  matrix rows: `M-PG-TAB-19` (the new 64-bit `oid8` type and its array
+  round-trip bit for bit), `M-PG-REF-16`/`M-PG-REF-17` (a `regclass` column and
+  a PostgreSQL 19 `regdatabase` column are refused before transfer) and
+  `M-PG-EXT-10` (below).
+
+### Fixed
+
+- **postgres: a `regdatabase` column (new in PostgreSQL 19) is refused like
+  every other `reg*` column.** Binary `COPY` carries the database's OID, and
+  the database of the same name has another one on the destination: the restore
+  was certified — the streamed bytes matched — while the column named a
+  different database or none. The `reg*` probe now lists the type, arrays
+  included; `allow_unsupported_objects` still accepts the partial copy
+  explicitly.
+
+### Changed
+
+- **postgres: restoring an older major onto PostgreSQL 19 needs
+  `--extension-version default` when the source uses `btree_gist`.** PostgreSQL
+  19 ships that extension as 1.9 alone — the scripts of 1.2 to 1.8 are gone —
+  so the source's exact version cannot be installed there. Nothing changed in
+  this tool: the existing preflight refuses the plan before anything is created
+  and names the fix (`extension btree_gist version 1.8 is not available on the
+  destination (available: 1.9); install it or pass --extension-version
+  default`); with the option the restore is certified and the substitution is
+  reported as a deviation. Documented in `docs/modules/POSTGRES.md`, asserted on
+  every pair that ends on 19 by `M-PG-EXT-10`.
+
 ## 1.3.6 — release (2026-12-11)
 
 Patch release for PostgreSQL restores that were refused in verify although the

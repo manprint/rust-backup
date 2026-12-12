@@ -1,6 +1,6 @@
 # MongoDB module
 
-`mongodb` performs a logical MongoDB 4..=8 copy using the Rust driver and BSON
+`mongodb` performs a logical MongoDB 4..=9 copy using the Rust driver and BSON
 streaming; it never calls `mongodump`.
 
 ## Captured and restore order
@@ -225,6 +225,6 @@ fresh collection name and switch over if they must survive a failed attempt.
   unless `allow_skipped_namespaces` is set (see above).
 - Discrete host/port parameters are plaintext unless the server policy provides
   transport protection. A URI with `?tls=true` is the current TLS path.
-- Live matrix verification requires Docker: `e2e/mongodb_matrix.sh 4 5 6 7 8`.
+- Live matrix verification requires Docker: `e2e/mongodb_matrix.sh 4 5 6 7 8 9`.
   Cross-major syntax is `source:destination`, for example
-  `e2e/mongodb_matrix.sh 4:8 5:7 6:8`.
+  `e2e/mongodb_matrix.sh 4:8 5:7 6:8 4:9 8:9`.

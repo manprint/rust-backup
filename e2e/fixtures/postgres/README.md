@@ -40,7 +40,7 @@ Objects are named after their matrix row so a failure names the case:
 One file per `M-PG-REF-*` row, each loaded **alone** into its own scratch
 database on top of one plain table, because each of them makes the whole run
 fail before transfer. The same `.ge<major>` gate applies
-(`named_not_null.ge18.sql`).
+(`named_not_null.ge18.sql`, `regdatabase_column.ge19.sql`).
 
 ## `oracle_ignore.txt`
 

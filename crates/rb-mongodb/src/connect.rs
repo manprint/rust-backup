@@ -372,7 +372,7 @@ async fn probe_version(client: &Client, params: &MongoDbParams) -> Result<(Strin
 }
 
 /// Parse the major version from a MongoDB `version` string. `"6.0.8"` → 6,
-/// `"4.4.18"` → 4, `"8.0.0"` → 8. Tolerates pre-release suffixes: `"7.0.0-rc0"`
+/// `"4.4.18"` → 4, `"9.0.8"` → 9. Tolerates pre-release suffixes: `"7.0.0-rc0"`
 /// → 7.
 pub fn parse_major(s: &str) -> Option<u32> {
     let head = s.trim().split(['.', ' ', '-']).next()?;
@@ -411,6 +411,8 @@ mod tests {
             ("6.0.8", 6),
             ("7.0.0", 7),
             ("8.0.0", 8),
+            ("8.2.3", 8),
+            ("9.0.8", 9),
         ] {
             assert_eq!(parse_major(input), Some(want), "input={input}");
         }
@@ -421,6 +423,7 @@ mod tests {
         assert_eq!(parse_major("7.0.0-rc0"), Some(7));
         assert_eq!(parse_major("  6.0.8  "), Some(6));
         assert_eq!(parse_major("8.0.0-alpha"), Some(8));
+        assert_eq!(parse_major("9.0.0-rc3"), Some(9));
     }
 
     #[test]

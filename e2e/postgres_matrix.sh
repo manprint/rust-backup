@@ -104,6 +104,7 @@ postgis_tag() { # major
     16) echo "16-3.5" ;;
     17) echo "17-3.5" ;;
     18) echo "18-3.6" ;;
+    19) echo "19-3.7" ;;
     *)  echo "" ;;
   esac
 }
@@ -300,7 +301,7 @@ fidelity_probe() { # container db major
   fi
 }
 
-# Immutable database properties, with catalog columns normalized across 10..18.
+# Immutable database properties, with catalog columns normalized across 10..19.
 database_metadata() { # container major
   local container="$1" major="$2" locale_columns
   if (( major >= 17 )); then
@@ -582,6 +583,7 @@ M-PG-TAB-15|10|mx.t_tab_15
 M-PG-TAB-16|10|mx.t_tab_16
 M-PG-TAB-17|10|mx.t_tab_17
 M-PG-TAB-18|10|mx.t_tab_18
+M-PG-TAB-19|19|mx.t_tab_19
 M-PG-SEQ-01|10|mx.s_seq_01
 M-PG-SEQ-02|10|mx.s_seq_02
 M-PG-SEQ-03|10|mx.s_seq_03
@@ -714,6 +716,9 @@ evaluate_rows() { # source_major counts_dst schema_dst counts_diff schema_diff
   if (( GIS_CROSS == 0 )); then
     skip_row "M-PG-GIS-06" "cross-major PostGIS pair, run as 12:16"
   fi
+  if (( EXT10 == 0 )); then
+    skip_row "M-PG-EXT-10" "needs a PostgreSQL >= 19 destination newer than its source"
+  fi
   # M-PG-EXT-08 is asserted by run_extension_version, which needs its own
   # source database and a destination that carries only rbtest 1.1.
 }
@@ -735,6 +740,8 @@ refusal_row_id() { # fixture basename
     default_privileges)  echo "M-PG-REF-13" ;;
     publication)         echo "M-PG-REF-14" ;;
     named_not_null)      echo "M-PG-REF-15" ;;
+    reg_column)          echo "M-PG-REF-16" ;;
+    regdatabase_column)  echo "M-PG-REF-17" ;;
     *)                   echo "M-PG-REF-??" ;;
   esac
 }
@@ -874,9 +881,23 @@ for CASE in "${CASES[@]}"; do
   CROSS=""
   if (( SOURCE_MAJOR != DESTINATION_MAJOR )); then CROSS="cross-major"; fi
   EXTRA_DEST_ARGS=()
+  # Rows that assert the extension-version policy on this pair, as
+  # `ROW|extension`: the pair is refused without --extension-version default and
+  # the rest of the case runs with it.
+  EXTVER_ROWS=()
   GIS_CROSS=0
   if [[ $IMAGE_REPO == "postgis/postgis" && -n $CROSS ]]; then
     GIS_CROSS=1
+    EXTVER_ROWS+=("M-PG-GIS-06|postgis")
+  fi
+  # PostgreSQL 19 ships btree_gist as 1.9 alone: the script of every older
+  # version is gone, so no older source's version exists on that destination.
+  EXT10=0
+  if (( SOURCE_MAJOR < 19 && DESTINATION_MAJOR >= 19 )); then
+    EXT10=1
+    EXTVER_ROWS+=("M-PG-EXT-10|btree_gist")
+  fi
+  if (( ${#EXTVER_ROWS[@]} > 0 )); then
     EXTRA_DEST_ARGS=(--extension-version default)
   fi
   echo "================  PostgreSQL ${SOURCE_MAJOR} -> ${DESTINATION_MAJOR} (${IMAGE_REPO})  ================"
@@ -902,26 +923,32 @@ for CASE in "${CASES[@]}"; do
     fail_row "IMMUT-ABORT" "source mutated by the aborted transfer"
   fi
 
-  # 1b) M-PG-GIS-06: the two PostGIS images carry different PostGIS versions, so
-  # the pair must be refused at preflight without --extension-version default —
-  # and the rest of the case then runs with it (EXTRA_DEST_ARGS).
-  GIS06_REFUSED=0
-  if (( GIS_CROSS == 1 )); then
+  # 1b) M-PG-GIS-06 / M-PG-EXT-10: the two images carry different versions of
+  # an extension (PostGIS across majors; btree_gist on a PostgreSQL 19
+  # destination), so the pair must be refused at preflight without
+  # --extension-version default — and the rest of the case then runs with it
+  # (EXTRA_DEST_ARGS).
+  EXTVER_REFUSED=()
+  if (( ${#EXTVER_ROWS[@]} > 0 )); then
     saved_extra=("${EXTRA_DEST_ARGS[@]}")
     EXTRA_DEST_ARGS=()
-    gis_rc=0
-    run_transfer "$SRC_PORT" "$DST_PORT" "pggis06-${CASE_ID}" || gis_rc=$?
+    extver_rc=0
+    run_transfer "$SRC_PORT" "$DST_PORT" "pgextver-${CASE_ID}" || extver_rc=$?
     EXTRA_DEST_ARGS=("${saved_extra[@]}")
-    if (( gis_rc == 0 )); then
-      fail_row "M-PG-GIS-06" "the destination restored a PostGIS version it does not have"
-    elif ! grep -q 'extension postgis version .* is not available' "$WORK/dst.log"; then
-      fail_row "M-PG-GIS-06" "no version refusal in the destination log: $(tail -1 "$WORK/dst.log")"
-    elif docker exec "$DST" psql -U postgres -At -c \
-        "SELECT 1 FROM pg_database WHERE datname = '${DATABASE}'" | grep -q 1; then
-      fail_row "M-PG-GIS-06" "the destination holds ${DATABASE} although preflight refused the plan"
-    else
-      GIS06_REFUSED=1
-    fi
+    for extver_row in "${EXTVER_ROWS[@]}"; do
+      extver_id=${extver_row%%|*}
+      extver_ext=${extver_row##*|}
+      if (( extver_rc == 0 )); then
+        fail_row "$extver_id" "the destination restored a ${extver_ext} version it does not have"
+      elif ! grep -q "extension ${extver_ext} version .* is not available" "$WORK/dst.log"; then
+        fail_row "$extver_id" "no ${extver_ext} version refusal in the destination log: $(tail -1 "$WORK/dst.log")"
+      elif docker exec "$DST" psql -U postgres -At -c \
+          "SELECT 1 FROM pg_database WHERE datname = '${DATABASE}'" | grep -q 1; then
+        fail_row "$extver_id" "the destination holds ${DATABASE} although preflight refused the plan"
+      else
+        EXTVER_REFUSED+=("$extver_row")
+      fi
+    done
   fi
 
   # 2) Full backup -> restore.
@@ -943,13 +970,15 @@ for CASE in "${CASES[@]}"; do
     continue
   fi
 
-  if (( GIS_CROSS == 1 && GIS06_REFUSED == 1 )); then
-    if grep -q 'deviation: extension postgis restored at version' "$WORK/dst.log"; then
-      pass_row "M-PG-GIS-06"
+  for extver_row in ${EXTVER_REFUSED[@]+"${EXTVER_REFUSED[@]}"}; do
+    extver_id=${extver_row%%|*}
+    extver_ext=${extver_row##*|}
+    if grep -q "deviation: extension ${extver_ext} restored at version" "$WORK/dst.log"; then
+      pass_row "$extver_id"
     else
-      fail_row "M-PG-GIS-06" "the substituted PostGIS version was not reported as a deviation"
+      fail_row "$extver_id" "the substituted ${extver_ext} version was not reported as a deviation"
     fi
-  fi
+  done
 
   # 3) The source must be untouched, and its own log must show only reads.
   if [[ "$fp_before" == "$(data_checksum "$SRC" "$DATABASE")" ]]; then

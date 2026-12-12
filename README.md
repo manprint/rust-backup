@@ -15,8 +15,8 @@ again on every exit path to prove that it was not modified.
 Supported modules:
 
 - PostgreSQL 10+: logical cluster metadata and binary `COPY` data. Major 10 is
-  the enforced minimum; the CI matrix covers 10–18.
-- MongoDB 4–8: databases, collection options, indexes and BSON documents.
+  the enforced minimum; the CI matrix covers 10–19.
+- MongoDB 4–9: databases, collection options, indexes and BSON documents.
 - POSIX filesystem: files, directories, symlinks, hardlinks, FIFOs and device
   nodes, with modes, ownership and mtimes.
 - AWS S3 and compatible storage such as MinIO: streaming multipart restore.
@@ -696,14 +696,14 @@ sudo -n "$PWD/e2e/bandwidth_netem.sh"
 
 # PostgreSQL same-major and cross-major restores.
 bash e2e/postgres_introspect.sh 16
-bash e2e/postgres_matrix.sh 10 11 12 13 14 15 16 17 18
-bash e2e/postgres_matrix.sh 10:18 12:16 14:17 16:18
+bash e2e/postgres_matrix.sh 10 11 12 13 14 15 16 17 18 19
+bash e2e/postgres_matrix.sh 10:18 12:16 14:17 16:18 10:19 18:19
 # The same matrix on PostGIS images, which adds the spatial rows.
 RB_PG_IMAGE_REPO=postgis/postgis bash e2e/postgres_matrix.sh 16 12:16
 
 # MongoDB same-major and cross-major restores.
-bash e2e/mongodb_matrix.sh 4 5 6 7 8
-bash e2e/mongodb_matrix.sh 4:8 5:7 6:8
+bash e2e/mongodb_matrix.sh 4 5 6 7 8 9
+bash e2e/mongodb_matrix.sh 4:8 5:7 6:8 4:9 8:9
 
 # S3-compatible and optional credential-gated real AWS.
 bash e2e/s3_minio_test.sh

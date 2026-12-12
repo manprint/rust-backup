@@ -11,11 +11,11 @@ return non-zero on any failure.
 | `session_two_targets.sh` | T-SESSION-2 | 7 | parallel YAML pairs, progress, fail-fast |
 | `transport_netns_test.sh` | T-NET1 | 1 | direct path, setup fallback, active-loss fail-safe |
 | `postgres_introspect.sh` | T-PG-INTROSPECT | 2.2 | seed a pg, run the gated live introspection test |
-| `postgres_matrix.sh` | T-PG-MATRIX, T-PG-IMMUT, T-IMMUT-PG-LP, T-IMMUT-PG-HIJACK, T-IMMUT-PG-RLS | 2.8, 4.7 | pg 10..18 same/cross-major restore + catalog/data proof + abort immutability + a full run as a read-only role, proven from the server log + a database whose unprivileged owner planted `search_path`-shadowing functions, a row-type cast and an RLS policy: neither peer runs them (overwrite confirmed with `--confirm-overwrite`) |
+| `postgres_matrix.sh` | T-PG-MATRIX, T-PG-IMMUT, T-IMMUT-PG-LP, T-IMMUT-PG-HIJACK, T-IMMUT-PG-RLS | 2.8, 4.7 | pg 10..19 same/cross-major restore + catalog/data proof + abort immutability + a full run as a read-only role, proven from the server log + a database whose unprivileged owner planted `search_path`-shadowing functions, a row-type cast and an RLS policy: neither peer runs them (overwrite confirmed with `--confirm-overwrite`) |
 | `postgres_large_table.sh` | T-PG-RSS | 3.4 | one 2 GiB table end to end, peak RSS of both peers sampled and capped |
 | `postgres_hot_backup.sh` | T-PG-HOT | — | `--hot-backup` under concurrent writes: consistent snapshot restored and verified, no orphan children, no sequence behind its table; cold run still exit 6, no destination consent exit 3 |
 | `hot_backup_test.sh` | T-HOT | — | `--hot-backup` of a filesystem tree, an S3 bucket and a MongoDB database written for the whole (segmented) run: both peers exit 0 with one hot-backup commitment, items changed while read are skipped and counted, every restored file/object is a state the source really held; the same writes under a cold backup still exit 6, no destination consent exit 3 |
-| `mongodb_matrix.sh` | T-MONGO-IMMUT, T-IMMUT-MONGO-LP | 3, 4.7 | mongo 4..8 same/cross-major restore + catalog/BSON proof + abort/overwrite + a full run as a `read`-only user, proven from the mongod command log |
+| `mongodb_matrix.sh` | T-MONGO-IMMUT, T-IMMUT-MONGO-LP | 3, 4.7 | mongo 4..9 same/cross-major restore + catalog/BSON proof + abort/overwrite + a full run as a `read`-only user, proven from the mongod command log |
 | `filesystem_netns_test.sh` | T-FS-OWN, T-FS-IMMUT | 4 | ownership (root vs non-root) + immutability |
 | `filesystem_matrix.sh` | T-FS-MATRIX, T-FS-SPECIAL, T-FS-ATIME | 5.3 | every `M-FS-*` row: a privileged pass and an unprivileged one over the whole fixture, the three refusals, the access-time guard (files and directories, atimes aged then compared by `lstat` alone), the `--overwrite` confirmation and the xattr refusal. Root only |
 | `filesystem_disk_full.sh` | T-FS-ENOSPC | F2.4 | real ext4 ENOSPC, abort propagation, cleanup + immutability |
@@ -43,8 +43,8 @@ or expose a root-owned runner with narrowly validated inputs.
 fault bank, session orchestration, resource hygiene, and MinIO. Set
 `RUST_BACKUP_PRIVILEGED=1` for the filesystem metadata and matrix runs, ENOSPC,
 transport and bandwidth sudo tests.
-Set `RUST_BACKUP_FULL_DB_MATRIX=1` to additionally run PostgreSQL 10..18 and
-MongoDB 4..8 same-version matrices plus the configured cross-version pairs.
+Set `RUST_BACKUP_FULL_DB_MATRIX=1` to additionally run PostgreSQL 10..19 and
+MongoDB 4..9 same-version matrices plus the configured cross-version pairs.
 Each successful E2E path calls `rb_assert_formal_verification`: both peers must
 print their formal verified message, finish at `status="verified"` and `100.0%`,
 and report the same 64-character payload BLAKE3.

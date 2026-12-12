@@ -1480,6 +1480,35 @@ mod tests {
             .any(|c| c.name == "server_version" && !c.passed));
     }
 
+    /// MongoDB 9 is the newest supported major: every older source restores
+    /// onto it, and a plan read from it is refused by every older destination.
+    #[test]
+    fn mongodb_9_is_a_destination_for_every_major_and_a_source_only_for_itself() {
+        for source_major in crate::connect::MIN_MONGO_MAJOR..=9 {
+            let mut payload = crate::model::test_fixture();
+            payload.server_major = source_major;
+            payload.server_version = format!("{source_major}.0.0");
+            let pf = assess(&plan_for(&payload), &payload, &probe(9, &[]), false);
+            assert!(pf.ok, "{source_major} -> 9: {:?}", pf.checks);
+        }
+        let mut payload = crate::model::test_fixture();
+        payload.server_major = 9;
+        payload.server_version = "9.0.8".to_string();
+        for dest_major in crate::connect::MIN_MONGO_MAJOR..9 {
+            let pf = assess(
+                &plan_for(&payload),
+                &payload,
+                &probe(dest_major, &[]),
+                false,
+            );
+            assert!(!pf.ok, "9 -> {dest_major} must be refused");
+            assert!(pf
+                .checks
+                .iter()
+                .any(|c| c.name == "server_version" && !c.passed));
+        }
+    }
+
     #[test]
     fn existing_collection_blocks_unless_overwrite() {
         let payload = crate::model::test_fixture();

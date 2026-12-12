@@ -17,7 +17,7 @@ is staged to disk on either host** — all data streams.
 - `rust-backup plan <module> <PARAMS>` — dry-run: print plan only (no role positional)
 
 **Modules** (`module ∈ postgres | mongodb | filesystem | s3`): postgres (cluster
-fidelity, pg 10+ — minimum enforced, CI matrix 10..=18), mongodb (4..=8), filesystem (POSIX, ownership/perms on
+fidelity, pg 10+ — minimum enforced, CI matrix 10..=19), mongodb (4..=9), filesystem (POSIX, ownership/perms on
 Linux), s3 (AWS S3 + MinIO). All use **pure-Rust drivers — no external binaries**
 (`pg_dump`/`mongodump` are NOT used).
 
@@ -140,7 +140,7 @@ bash scripts/gates.sh               # the full gate
 ```
 
 Status: all four modules are implemented and exercised against live backends by
-`e2e/` (PostgreSQL 10..=18 incl. cross-major pairs, MongoDB 4..=8, MinIO/AWS S3,
+`e2e/` (PostgreSQL 10..=19 incl. cross-major pairs, MongoDB 4..=9, MinIO/AWS S3,
 POSIX filesystem); `rb-transport` carries both the relay and the direct
 UDP/QUIC path with automatic fallback. The only deliberate gaps are recorded in
 `docs/modules/*.md` ("Limits") — a module refuses what it cannot reproduce

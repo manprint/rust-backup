@@ -3,8 +3,14 @@
 Copia **logica** di un cluster PostgreSQL da una sorgente in sola lettura a una
 destinazione, con driver Rust puro: `pg_dump` e `pg_restore` non vengono usati e
 non devono essere installati. Versioni supportate: **PostgreSQL 10 e superiori**
-(il minimo è imposto dal codice; la matrice di CI copre 10–18, comprese le
-coppie cross-major come 10→18 o 14→17).
+(il minimo è imposto dal codice; la matrice di CI copre 10–19, comprese le
+coppie cross-major come 10→18, 14→17 o 18→19).
+
+> **Destinazione PostgreSQL 19.** PostgreSQL 19 distribuisce `btree_gist` solo
+> nella versione 1.9: se la sorgente è di una major precedente e usa
+> `btree_gist`, il preflight rifiuta il piano finché alla destinazione non si
+> passa `--extension-version default` (la sostituzione viene riportata come
+> `deviation` nella riga `RESTORE VERIFIED`).
 
 ## Caso minimal
 
@@ -280,7 +286,7 @@ build non sa ricostruire. I più frequenti:
   dall'utente;
 - aggregati, foreign table e large object;
 - ACL di colonna o di default (`ALTER DEFAULT PRIVILEGES`);
-- colonne `reg*`, publication e subscription di replica logica, event trigger;
+- colonne `reg*` (da PostgreSQL 19 anche `regdatabase`), publication e subscription di replica logica, event trigger;
 - identificatori che contengono un punto;
 - impostazioni di tabella o colonna che il modello non porta: `REPLICA
   IDENTITY`, `CLUSTER ON`, `STORAGE`/`COMPRESSION`, statistiche estese.

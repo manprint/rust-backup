@@ -1,8 +1,8 @@
 # 04 — MongoDB
 
 Copia **logica** di database MongoDB con driver Rust puro: `mongodump` e
-`mongorestore` non vengono usati. Versioni supportate: **MongoDB 4–8**, comprese
-le coppie cross-major (per esempio 4→8) verificate in CI.
+`mongorestore` non vengono usati. Versioni supportate: **MongoDB 4–9**, comprese
+le coppie cross-major (per esempio 4→8 o 8→9) verificate in CI.
 
 ## Caso minimal
 

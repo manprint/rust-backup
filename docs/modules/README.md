@@ -7,8 +7,8 @@ of `BackupPlan.payload`), a `Source` (read-only analyze + stream out), and a
 
 | Module | Crate | Versions | Driver | Status |
 |--------|-------|----------|--------|--------|
-| postgres | `rb-postgres` | 10+ | `tokio-postgres` (pure Rust) | complete; live matrix 10–18 + cross-major pairs green — limits in [POSTGRES.md](POSTGRES.md) |
-| mongodb | `rb-mongodb` | 4..=8 | `mongodb` (pure Rust) | complete; live matrix 4–8 + cross-major pairs green — limits in [MONGODB.md](MONGODB.md) |
+| postgres | `rb-postgres` | 10+ | `tokio-postgres` (pure Rust) | complete; live matrix 10–19 + cross-major pairs green — limits in [POSTGRES.md](POSTGRES.md) |
+| mongodb | `rb-mongodb` | 4..=9 | `mongodb` (pure Rust) | complete; live matrix 4–9 + cross-major pairs green — limits in [MONGODB.md](MONGODB.md) |
 | filesystem | `rb-filesystem` | POSIX | `std` + `nix` | complete; privileged metadata, netns and ENOSPC e2e green — limits in [FILESYSTEM.md](FILESYSTEM.md) |
 | s3 | `rb-s3` | AWS S3 / MinIO | `aws-sdk-s3` | complete; MinIO matrix green, real AWS credential-gated — limits in [S3.md](S3.md) |
 

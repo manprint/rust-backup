@@ -1178,6 +1178,8 @@ mod tests {
             ("16.3", 16),
             ("17.0", 17),
             ("18", 18),
+            ("18.7", 18),
+            ("19.0", 19),
         ] {
             assert_eq!(parse_major(input), Some(want), "input={input}");
         }
@@ -1187,6 +1189,8 @@ mod tests {
     fn parse_major_tolerates_suffixes() {
         assert_eq!(parse_major("16beta1"), Some(16));
         assert_eq!(parse_major("17rc1"), Some(17));
+        assert_eq!(parse_major("19beta3"), Some(19));
+        assert_eq!(parse_major("19.0 (Debian 19.0-1.pgdg13+1)"), Some(19));
         assert_eq!(parse_major("14.2 (Debian 14.2-1.pgdg110+1)"), Some(14));
         assert_eq!(parse_major("  15.4  "), Some(15));
     }

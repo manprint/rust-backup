@@ -46,7 +46,7 @@ l'access time, e servono root o `--allow-atime-updates` (vedi
 | [01 — Server di coordinamento](01-server.md) | avvio del server, TLS, `--max-conns`, systemd, container |
 | [02 — Trasporto](02-trasporto.md) | flag comuni a tutti i moduli: `--to`, `--channel`, secret, carriers, UDP/QUIC, rate limit |
 | [03 — PostgreSQL](03-postgres.md) | backup/restore cluster PostgreSQL 10+ |
-| [04 — MongoDB](04-mongodb.md) | backup/restore MongoDB 4–8 |
+| [04 — MongoDB](04-mongodb.md) | backup/restore MongoDB 4–9 |
 | [05 — Filesystem](05-filesystem.md) | backup/restore alberi POSIX, permessi e ownership |
 | [06 — S3 / MinIO](06-s3.md) | backup/restore bucket S3-compatibili |
 | [07 — Sessioni YAML](07-sessioni-yaml.md) | `rust-backup run --config`, schema completo del file |

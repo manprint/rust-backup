@@ -1362,7 +1362,7 @@ fn unsupported_probes(major: u32) -> Vec<(&'static str, &'static str)> {
              WHERE c.relkind IN ('r', 'p') AND a.attnum > 0 AND NOT a.attisdropped \
                AND n.nspname <> 'information_schema' AND left(n.nspname, 3) <> 'pg_' \
                AND pg_catalog.format_type(a.atttypid, NULL) ~ \
-                   '^reg(class|proc|procedure|type|namespace|role|oper|operator|config|dictionary|collation)(\\[\\])?$'",
+                   '^reg(class|proc|procedure|type|namespace|role|oper|operator|config|dictionary|collation|database)(\\[\\])?$'",
         ),
         (
             "logical-replication publications",
@@ -1856,7 +1856,7 @@ mod tests {
             database_locale_projection(16),
             "d.datlocprovider::text, d.daticulocale::text, d.daticurules::text"
         );
-        for major in 17..=18 {
+        for major in 17..=19 {
             assert_eq!(
                 database_locale_projection(major),
                 "d.datlocprovider::text, d.datlocale::text, d.daticurules::text"
@@ -2036,7 +2036,7 @@ mod tests {
             "column-level privileges",
             "security labels",
         ];
-        for major in [10, 11, 18] {
+        for major in [10, 11, 18, 19] {
             for (what, sql) in unsupported_probes(major) {
                 if NOT_EXTENSION_OWNED.contains(&what) || what.starts_with("identifiers containing")
                 {
@@ -2059,7 +2059,7 @@ mod tests {
         let names = |major| -> Vec<&'static str> {
             unsupported_probes(major).iter().map(|p| p.0).collect()
         };
-        for major in [10, 13, 14, 18] {
+        for major in [10, 13, 14, 18, 19] {
             let probes = names(major);
             for what in [
                 "extended statistics (CREATE STATISTICS)",
@@ -2077,6 +2077,44 @@ mod tests {
                 major >= 14,
                 "attcompression exists from PostgreSQL 14"
             );
+        }
+    }
+
+    /// `regdatabase` is new in PostgreSQL 19 and is, like every other `reg*`
+    /// type, a raw OID in binary COPY: the destination's database of the same
+    /// name has another OID. The probe is one statement for every major, so a
+    /// type an older server lacks must simply never match there.
+    #[test]
+    fn the_reg_column_probe_names_every_oid_alias_type_up_to_postgresql_19() {
+        for major in [crate::connect::MIN_PG_MAJOR, 13, 18, 19] {
+            let probes = unsupported_probes(major);
+            let (_, sql) = probes
+                .iter()
+                .find(|(what, _)| what.starts_with("reg* columns"))
+                .unwrap_or_else(|| panic!("no reg* probe on {major}"));
+            for alias in [
+                "class",
+                "proc",
+                "procedure",
+                "type",
+                "namespace",
+                "role",
+                "oper",
+                "operator",
+                "config",
+                "dictionary",
+                "collation",
+                "database",
+            ] {
+                let listed = sql
+                    .split_once("'^reg(")
+                    .and_then(|(_, rest)| rest.split_once(')'))
+                    .map(|(names, _)| names.split('|').any(|name| name == alias));
+                assert_eq!(listed, Some(true), "reg{alias} missing on {major}");
+            }
+            // Matched through `format_type`, never a `'regdatabase'::regtype`
+            // literal, which a server older than 19 would fail to resolve.
+            assert!(!sql.contains("::regtype"), "{sql}");
         }
     }
 

@@ -69,7 +69,7 @@ enum Cmd {
     Plan(PlanArgs),
     /// PostgreSQL backup/restore (10+).
     Postgres(TargetArgs),
-    /// MongoDB backup/restore (4..=8).
+    /// MongoDB backup/restore (4..=9).
     Mongodb(TargetArgs),
     /// Filesystem backup/restore (POSIX; ownership/perms on Linux).
     Filesystem(TargetArgs),

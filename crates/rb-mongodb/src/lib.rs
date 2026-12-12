@@ -6,7 +6,7 @@
 
 //! rust-backup MongoDB module.
 //!
-//! Logical, pure-Rust backup/restore for MongoDB 4..=8 via catalog introspection
+//! Logical, pure-Rust backup/restore for MongoDB 4..=9 via catalog introspection
 //! and BSON document streaming (no `mongodump`). Built phase by phase per the
 //! plan's Phase 3 (`docs/plans/RUST_BACKUP_PLAN.md`).
 
@@ -146,7 +146,7 @@ impl BackupModule for Module {
     }
 
     fn version_support(&self) -> &'static str {
-        "MongoDB 4..=8 (logical, pure Rust)"
+        "MongoDB 4..=9 (logical, pure Rust)"
     }
 
     fn supports_hot_backup(&self) -> bool {
