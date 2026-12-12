@@ -32,7 +32,7 @@ Nessun dato passa dal disco di un host: tutto viaggia in streaming.
   NAT di Docker.
 - **La stessa release su tutti e tre gli host.** Una destinazione PostgreSQL
   può rifiutare il piano di un'altra release (`catalog_rendering`). `RB_IMAGE`
-  è fissata a `ghcr.io/manprint/rust-backup:1.3.6`: conviene fissare sempre una
+  è fissata a `ghcr.io/manprint/rust-backup:1.4.0`: conviene fissare sempre una
   versione, perché `latest` segue il ramo `main` e si sposta con esso. Per
   un'immagine costruita in proprio: `docker build -t rust-backup:local .` dalla
   radice, poi `RB_IMAGE=rust-backup:local` sui tre host.

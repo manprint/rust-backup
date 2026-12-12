@@ -48,6 +48,8 @@ wrong.
   default`); with the option the restore is certified and the substitution is
   reported as a deviation. Documented in `docs/modules/POSTGRES.md`, asserted on
   every pair that ends on 19 by `M-PG-EXT-10`.
+- **deploy:** the kit and the container examples of the usage guide pin
+  `1.4.0`.
 
 ## 1.3.6 — release (2026-12-11)
 
