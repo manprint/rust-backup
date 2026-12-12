@@ -101,6 +101,11 @@ pub struct PostgresParams {
     #[serde(default)]
     pub extension_version: ExtensionVersionPolicy,
 
+    /// Destination-only policy for a successfully refreshed materialized view
+    /// whose row count differs from the source's stored count.
+    #[serde(default)]
+    pub matview_count_mismatch: MatviewCountMismatch,
+
     /// Source-only: proceed even though the cluster holds object classes this
     /// build cannot reproduce (triggers, row-level security policies,
     /// user-defined types, aggregates, foreign tables, large objects, column
@@ -136,6 +141,17 @@ pub struct PostgresParams {
     /// on PostgreSQL 14+ a large table is split into block ranges.
     #[serde(default)]
     pub audit_jobs: Option<u32>,
+}
+
+/// How to handle row-count drift in regenerated materialized views.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MatviewCountMismatch {
+    /// Require matching counts.
+    #[default]
+    Error,
+    /// Keep the refreshed view and report the difference.
+    Warn,
 }
 
 impl std::fmt::Debug for PostgresParams {
@@ -222,6 +238,7 @@ impl BackupModule for Module {
             created_databases: std::sync::Mutex::new(Vec::new()),
             table_rows: AtomicU64::new(0),
             derived_rows: AtomicU64::new(0),
+            matview_deviations: std::sync::Mutex::new(Vec::new()),
         }))
     }
 }
@@ -311,6 +328,7 @@ struct PostgresDestination {
     /// applying. Atomics rather than a mutex: two counters, no poisoning.
     table_rows: AtomicU64,
     derived_rows: AtomicU64,
+    matview_deviations: std::sync::Mutex<Vec<String>>,
 }
 
 #[async_trait]
@@ -338,6 +356,10 @@ impl Destination for PostgresDestination {
         self.table_rows.store(rows.table_rows, Ordering::Relaxed);
         self.derived_rows
             .store(rows.derived_rows, Ordering::Relaxed);
+        *self
+            .matview_deviations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = rows.matview_deviations;
         // A poisoned lock here would mean another task panicked while holding
         // it; the restore itself is single-threaded, and losing the list would
         // only cost the cleanup, so the run is not failed for it.
@@ -367,7 +389,14 @@ impl Destination for PostgresDestination {
         if let Some(progress) = &progress {
             progress.set_detail("comparing the restored catalog with the plan");
         }
-        let catalog = dest::verify_catalog(&self.params, plan).await?;
+        let mut catalog = dest::verify_catalog(&self.params, plan).await?;
+        catalog.deviations.extend(
+            self.matview_deviations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .cloned(),
+        );
         if let Some(progress) = &progress {
             progress.set_detail("reading the restored tables back");
         }
@@ -566,6 +595,7 @@ mod tests {
             admin: false,
             overwrite: false,
             extension_version: ExtensionVersionPolicy::Source,
+            matview_count_mismatch: Default::default(),
             allow_unsupported_objects: false,
             hot_backup: false,
             audit_jobs: None,
@@ -595,6 +625,7 @@ mod tests {
             admin: false,
             overwrite: false,
             extension_version: ExtensionVersionPolicy::Source,
+            matview_count_mismatch: Default::default(),
             allow_unsupported_objects: false,
             hot_backup: false,
             audit_jobs: None,

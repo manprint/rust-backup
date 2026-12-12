@@ -25,7 +25,7 @@ use rb_core::progress::Stage;
 use crate::ddl::{build_cluster_ddl, create_database, quote_ident, quote_qualified};
 use crate::model::PgPlanPayload;
 use crate::source::{ItemMeta, DATA_ITEM_KINDS};
-use crate::{ExtensionVersionPolicy, PgConnection, PostgresParams};
+use crate::{ExtensionVersionPolicy, MatviewCountMismatch, PgConnection, PostgresParams};
 
 /// Facts gathered from the destination needed to assess the plan.
 #[derive(Debug, Clone, Default)]
@@ -382,8 +382,10 @@ pub async fn abandon_created(params: &PostgresParams, created: &[String]) {
 pub struct RestoredRows {
     /// Rows written by `COPY … FROM STDIN`.
     pub table_rows: u64,
-    /// Rows a `REFRESH MATERIALIZED VIEW` produced on this side.
+    /// Rows in refreshed materialized views whose counts matched.
     pub derived_rows: u64,
+    /// Differences explicitly accepted by the destination operator.
+    pub matview_deviations: Vec<String>,
     /// Databases this run created, in the order of the plan. Empty when every
     /// target database was already there.
     pub created_databases: Vec<String>,
@@ -449,10 +451,12 @@ async fn restore_databases(
     // 5. A populated materialized view's rows are produced here, by the
     //    `REFRESH` in post_data, not streamed — so the source's count is the
     //    only evidence that the refresh reproduced them.
-    let derived_rows = check_matview_rows(&conns, payload).await?;
+    let (derived_rows, matview_deviations) =
+        check_matview_rows(&conns, payload, params.matview_count_mismatch).await?;
     Ok(RestoredRows {
         table_rows,
         derived_rows,
+        matview_deviations,
         created_databases: Vec::new(),
     })
 }
@@ -631,13 +635,34 @@ fn item_end_mismatch(item_id: u32, open_id: u32, received: u64) -> BackupError {
     )
 }
 
+fn matview_count_deviation(
+    policy: MatviewCountMismatch,
+    name: &str,
+    expected: u64,
+    actual: u64,
+) -> Result<Option<String>> {
+    if expected == actual {
+        return Ok(None);
+    }
+    let message = format!(
+        "materialized view {name}: source stored {expected} rows, destination REFRESH produced {actual} ({:+})",
+        i128::from(actual) - i128::from(expected)
+    );
+    match policy {
+        MatviewCountMismatch::Error => Err(BackupError::Integrity(message)),
+        MatviewCountMismatch::Warn => Ok(Some(format!("{message}; kept refreshed view"))),
+    }
+}
+
 /// Count every populated materialized view on the destination and compare it
 /// with the count the source took.
 async fn check_matview_rows(
     conns: &HashMap<String, PgConnection>,
     payload: &PgPlanPayload,
-) -> Result<u64> {
+    policy: MatviewCountMismatch,
+) -> Result<(u64, Vec<String>)> {
     let mut total: u64 = 0;
+    let mut deviations = Vec::new();
     for db in &payload.databases {
         let Some(conn) = conns.get(&db.name) else {
             continue;
@@ -654,16 +679,23 @@ async fn check_matview_rows(
                     .await
                     .map_err(|e| matview_count_error(&view.schema, &view.name, e))?;
                 let actual = row.get::<_, i64>(0).max(0) as u64;
-                check_expected_rows(
-                    &format!("materialized view {}.{}", view.schema, view.name),
-                    Some(expected.max(0) as u64),
-                    actual,
-                )?;
-                total = total.saturating_add(actual);
+                let name = format!(
+                    "{}.{}",
+                    quote_ident(&db.name),
+                    quote_qualified(&view.schema, &view.name)
+                );
+                if let Some(deviation) =
+                    matview_count_deviation(policy, &name, expected.max(0) as u64, actual)?
+                {
+                    tracing::warn!(%deviation);
+                    deviations.push(deviation);
+                } else {
+                    total = total.saturating_add(actual);
+                }
             }
         }
     }
-    Ok(total)
+    Ok((total, deviations))
 }
 
 /// Target database names that already exist on the destination.
@@ -2108,6 +2140,7 @@ mod tests {
             admin: true,
             overwrite: true,
             extension_version: ExtensionVersionPolicy::Source,
+            matview_count_mismatch: Default::default(),
         }
     }
 
@@ -2485,6 +2518,25 @@ mod tests {
         let note = definition_comparison_note(&failed);
         assert!(note.contains("1 could not be re-rendered"), "{note}");
         assert!(note.contains("permission denied"), "{note}");
+    }
+
+    #[test]
+    fn materialized_view_count_drift_requires_explicit_consent() {
+        let name = "rizzola.public.report_contr_gest";
+        let strict = MatviewCountMismatch::default();
+        assert_eq!(strict, MatviewCountMismatch::Error);
+        assert!(matches!(
+            matview_count_deviation(strict, name, 465096, 465101),
+            Err(BackupError::Integrity(_))
+        ));
+        let warning = matview_count_deviation(MatviewCountMismatch::Warn, name, 465096, 465101)
+            .unwrap()
+            .unwrap();
+        assert!(warning.contains("REFRESH produced 465101 (+5)"));
+        assert_eq!(
+            matview_count_deviation(MatviewCountMismatch::Warn, name, 465101, 465101).unwrap(),
+            None
+        );
     }
 
     fn live_params() -> Option<PostgresParams> {

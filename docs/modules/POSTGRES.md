@@ -113,10 +113,19 @@ streams, `FROM ONLY` for an inheritance parent and restricted to its condition
 for an extension configuration table — and of every populated materialized view.
 While applying, the destination compares each count with the rows its `COPY`
 actually wrote, and after the refresh statements it counts every populated
-materialized view on its own side. A difference is an integrity failure. The
+materialized view on its own side. A difference is an integrity failure by default. The
 BLAKE3 commitments prove that what arrived is what was sent; only the counts
 prove that nothing was left behind, and a plan that carries no counts is
 restored with one warning saying the row check was skipped.
+
+A source materialized view can hold an older result than its defining query.
+To accept the recalculated result, set `params.matview_count_mismatch: warn`
+on the PostgreSQL destination in YAML (or pass `-P matview_count_mismatch=warn`
+to `postgres destination`). Default: `error`. With `warn`, the destination
+keeps the refreshed view and reports its database, schema, name, and both counts
+as a verification deviation on both peers. Its rows are not counted as verified.
+The run succeeds only if all other checks pass. SQL errors, table `COPY` count
+mismatches, and read-back failures remain fatal. No refresh is run on the source.
 
 A constraint is compared in full: its definition, its comment, and the state
 `pg_constraint` records — `convalidated`, `condeferrable`, `condeferred`. A

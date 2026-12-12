@@ -212,5 +212,36 @@ else
   show_logs hot03
 fi
 
+# A stale materialized view is legal: the stored result is older than its base table.
+src_sql 'CREATE TABLE mv_base (id integer PRIMARY KEY);
+         INSERT INTO mv_base VALUES (1);
+         CREATE MATERIALIZED VIEW mv_stale AS SELECT id FROM mv_base;
+         INSERT INTO mv_base VALUES (2);' >/dev/null
+transfer mv_strict --hot-backup -- --hot-backup --overwrite --confirm-overwrite "127.0.0.1:$DST_PORT"
+if (( SRC_RC != 0 && DST_RC != 0 )) && grep -q 'source stored 1 rows, destination REFRESH produced 2 (+1)' "$WORK/mv_strict.dst.log"; then
+  pass 'materialized-view count drift is fatal by default'
+else
+  fail "strict materialized-view count drift: source=$SRC_RC destination=$DST_RC"
+  show_logs mv_strict
+fi
+transfer mv_warn --hot-backup -- --hot-backup --overwrite --confirm-overwrite "127.0.0.1:$DST_PORT" -P matview_count_mismatch=warn
+if (( SRC_RC == 0 && DST_RC == 0 )) &&
+    grep -q 'completed with warnings' "$WORK/mv_warn.src.log" &&
+    grep -q 'completed with warnings' "$WORK/mv_warn.dst.log" &&
+    grep -q 'kept refreshed view' "$WORK/mv_warn.src.log" &&
+    [[ $(dst_sql 'SELECT count(*) FROM mv_stale') == 2 && $(src_sql 'SELECT count(*) FROM mv_stale') == 1 ]]; then
+  pass 'warning mode retains the refreshed view and reports the deviation on both peers'
+else
+  fail "warning mode: source=$SRC_RC destination=$DST_RC"
+  show_logs mv_warn
+fi
+RUST_BACKUP_PG_TEST_EXPECTED_ROWS_DELTA=1 transfer mv_table_error --hot-backup -- --hot-backup --overwrite --confirm-overwrite "127.0.0.1:$DST_PORT" -P matview_count_mismatch=warn
+if (( SRC_RC != 0 && DST_RC != 0 )) && grep -q 'destination COPY wrote' "$WORK/mv_table_error.dst.log"; then
+  pass 'materialized-view warning policy does not relax table COPY checks'
+else
+  fail "table count drift: source=$SRC_RC destination=$DST_RC"
+  show_logs mv_table_error
+fi
+
 echo "T-PG-HOT summary: ${PASS} pass, ${FAIL} fail"
 (( FAIL == 0 ))

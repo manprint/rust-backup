@@ -26,6 +26,7 @@ fn params_from_env() -> Option<PostgresParams> {
         admin: false,
         overwrite: false,
         extension_version: ExtensionVersionPolicy::Source,
+        matview_count_mismatch: Default::default(),
     })
 }
 

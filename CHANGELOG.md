@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.4.1
+
+- PostgreSQL destinations can opt in to `matview_count_mismatch: warn` to keep
+  successfully refreshed materialized views whose row counts differ from the
+  source. Both peers report the deviation; strict mode stays the default.
+
 ## 1.4.0 — release (2026-12-12)
 
 MongoDB 9 and PostgreSQL 19 join the supported and tested majors. No option,

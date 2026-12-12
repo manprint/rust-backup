@@ -528,6 +528,7 @@ async fn run_source_scoped(
                 bytes = outcome.verification.bytes_verified,
                 blake3 = %outcome.verification.payload_blake3,
                 detail = %outcome.verification.detail,
+                completion = verification_completion(&outcome.verification),
                 "BACKUP VERIFIED: source unchanged; destination read-back matches"
             );
             Ok(outcome)
@@ -605,6 +606,7 @@ async fn run_segmented_source(
                 bytes = outcome.verification.bytes_verified,
                 blake3 = %outcome.verification.payload_blake3,
                 detail = %outcome.verification.detail,
+                completion = verification_completion(&outcome.verification),
                 segments = layout.segments,
                 "BACKUP VERIFIED: source unchanged; destination read-back matches"
             );
@@ -843,6 +845,7 @@ fn log_hot_backup_verified(report: &VerificationReport, segments: Option<u32>) {
         skipped = report.items_skipped,
         blake3 = %report.payload_blake3,
         detail = %report.detail,
+        completion = verification_completion(report),
         segments,
         "BACKUP VERIFIED (hot backup): destination read-back matches what the source read; \
          the online source was not audited"
@@ -1666,6 +1669,7 @@ where
                 bytes = report.bytes_verified,
                 blake3 = %report.payload_blake3,
                 detail = %report.detail,
+                completion = verification_completion(&report),
                 carriers = channel.carriers(),
                 "{}",
                 restore_verified_headline(&plan)
@@ -1683,6 +1687,7 @@ where
                 bytes = run.bytes_verified,
                 blake3 = %run.payload_blake3,
                 detail = %run.detail,
+                completion = verification_completion(&run),
                 carriers = channel.carriers(),
                 segments = segment.count,
                 "{}",
@@ -2097,6 +2102,14 @@ fn hot_backup_consent(
             "the source ran as a hot backup (online, not audited for immutability); \
              pass --hot-backup to the destination to accept a copy of an online source",
         )
+    }
+}
+
+fn verification_completion(report: &VerificationReport) -> &'static str {
+    if report.deviations.is_empty() && report.items_skipped == 0 {
+        "completed"
+    } else {
+        "completed with warnings"
     }
 }
 

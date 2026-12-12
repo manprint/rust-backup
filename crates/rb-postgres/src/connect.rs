@@ -1313,6 +1313,7 @@ mod tests {
             admin: false,
             overwrite: false,
             extension_version: crate::ExtensionVersionPolicy::Source,
+            matview_count_mismatch: Default::default(),
         })
     }
 
@@ -1345,6 +1346,7 @@ mod tests {
             admin: false,
             overwrite: false,
             extension_version: crate::ExtensionVersionPolicy::Source,
+            matview_count_mismatch: Default::default(),
         }
     }
 
