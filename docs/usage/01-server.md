@@ -226,6 +226,11 @@ RUST_BACKUP_RELAY_MAX_RATE=12.5 rust-backup server --secret-file /etc/rust-backu
 - Vale **solo per il relay**. Un trasferimento che stabilisce il percorso
   diretto UDP/QUIC non passa dal server e non è rallentato; uno che ricade sul
   relay lo è.
+- Per applicarlo a **tutti** i trasferimenti, avviare il server con
+  `--udp=false` (`RUST_BACKUP_UDP=false`): il server non media più il percorso
+  diretto, risponde subito ai client che non è disponibile e ogni canale passa
+  dal relay, anche se i client hanno `udp: true`. Prima della 1.5.1 il flag del
+  server era ignorato e i client potevano comunque andare in diretto.
 - Si limita solo il payload inoltrato. Connessioni di controllo, heartbeat e
   brokering UDP non sono contati, quindi la liveness non dipende dal limite.
 - Nessun buffering: il server legge più lentamente, la finestra yamux si

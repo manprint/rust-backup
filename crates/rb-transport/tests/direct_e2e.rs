@@ -175,3 +175,79 @@ async fn the_relay_rate_limit_does_not_touch_the_direct_path() {
         started.elapsed()
     );
 }
+
+/// A server started with `--udp=false` brokers no direct path: peers that both
+/// ask for UDP are told `UdpUnavailable` at once and ride the relay — so the
+/// relay rate limit applies to them. Before 1.5.1 the server flag was ignored
+/// and such peers went direct, bypassing `--relay-max-rate`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_without_udp_forces_the_relay_even_for_udp_clients() {
+    let port = free_port();
+    let addr = format!("127.0.0.1:{port}");
+    let server_cfg = ServerConfig {
+        bind_addr: "127.0.0.1".to_string(),
+        control_port: port,
+        secret: None,
+        tls_cert: None,
+        tls_key: None,
+        max_conns: 256,
+        udp: false,
+        relay_max_rate: Some(1_000_000),
+    };
+    tokio::spawn(async move {
+        let _ = rb_transport::run_server(&server_cfg).await;
+    });
+    tokio::time::sleep(tokio::time::Duration::from_millis(150)).await;
+
+    let cfg = TransportConfig {
+        to: addr,
+        channel: "server-no-udp".to_string(),
+        secret: None,
+        carriers: 1,
+        udp: true,
+        insecure: true,
+        max_rate: None,
+    };
+    let src_cfg = cfg.clone();
+    const TOTAL: usize = 2_000_000;
+    let source = tokio::spawn(async move {
+        let channel = rb_transport::connect_source(&src_cfg)
+            .await
+            .expect("source connect");
+        let mut s = channel.accept_stream().await.expect("accept");
+        let mut buf = Vec::with_capacity(TOTAL);
+        s.read_to_end(&mut buf).await.expect("read");
+        (buf.len(), channel.is_direct().await)
+    });
+
+    let paired = std::time::Instant::now();
+    let dest_channel = rb_transport::connect_destination(&cfg)
+        .await
+        .expect("dest connect");
+    assert!(
+        !dest_channel.is_direct().await,
+        "a --udp=false server must not broker a direct path"
+    );
+    // Told at once, not after the 10 s broker timeout.
+    assert!(
+        paired.elapsed() < std::time::Duration::from_secs(5),
+        "relay fallback took {:?}",
+        paired.elapsed()
+    );
+    let started = std::time::Instant::now();
+    let mut out = dest_channel.open_stream().await.expect("open");
+    out.write_all(&vec![3u8; TOTAL]).await.expect("write");
+    out.shutdown().await.expect("shutdown");
+    let (got, source_direct) = tokio::time::timeout(std::time::Duration::from_secs(20), source)
+        .await
+        .expect("relay transfer timed out")
+        .expect("source join");
+    assert!(!source_direct, "source must be on the relay");
+    assert_eq!(got, TOTAL);
+    // 2 MB through the 1 MB/s relay cap: the limit applies.
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(1_700),
+        "2 MB at 1 MB/s finished in {:?}",
+        started.elapsed()
+    );
+}

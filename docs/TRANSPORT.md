@@ -64,6 +64,11 @@ Only the splice is paced — readiness markers and control substreams
 (heartbeats, UDP brokering) are not, so liveness never depends on the limit. The
 direct UDP/QUIC path never traverses the server and is never limited.
 
+A server started with `--udp=false` brokers no direct path at all: both peers'
+control loops get a closed matchmaker and answer `UdpUnavailable` at once, so
+every channel rides the relay (and its rate limit) regardless of the clients'
+`udp` setting, with no wait for the 10 s broker timeout.
+
 A channel pairs exactly **one** source with **one** destination. The channel id
 is claimed atomically, so two sources that register at the same moment cannot
 both believe they own it and the loser can never evict the winner. A second

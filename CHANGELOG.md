@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.5.1
+
+- **server: `--udp=false` (`RUST_BACKUP_UDP=false`) now actually forces the
+  relay.** The flag was parsed but never read: the server kept brokering UDP
+  candidates, so clients with `udp: true` still went direct — bypassing
+  `--relay-max-rate`. The server now answers `UdpUnavailable` at once to both
+  peers and every channel rides the relay. No wire change; clients of any
+  1.x version fall back immediately.
+
 ## 1.5.0
 
 - **server: `--relay-max-rate <MB/s>` (`RUST_BACKUP_RELAY_MAX_RATE`)** caps the

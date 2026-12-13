@@ -76,13 +76,47 @@ where
 /// of which side reaches the server first.
 pub type UdpRegistry = Arc<DashMap<String, Arc<UdpMatchmaker>>>;
 
-/// Server-wide bounds on relayed traffic, shared by every connection.
+/// Server-wide policy shared by every connection: relay bounds and whether
+/// the direct path is brokered at all.
 #[derive(Clone)]
-struct RelayLimits {
+struct ServerPolicy {
     /// `--max-conns`: concurrently relayed substreams.
     conns: Arc<Semaphore>,
     /// `--relay-max-rate`: aggregate relayed bytes/second (`None` = unlimited).
     rate: Option<Arc<RelayRateLimiter>>,
+    /// `--udp`: broker the UDP/QUIC direct path. When false every peer is told
+    /// `UdpUnavailable` at once and every channel rides the relay — whatever
+    /// the clients ask for.
+    udp: bool,
+}
+
+impl ServerPolicy {
+    /// The matchmaker a channel's peers broker through: the shared one when
+    /// UDP brokering is on, a closed one (immediate `UdpUnavailable`) when off.
+    fn matchmaker(
+        &self,
+        udp_registry: &UdpRegistry,
+        id: &str,
+        provider: bool,
+    ) -> Arc<UdpMatchmaker> {
+        if !self.udp {
+            return Arc::new(UdpMatchmaker::closed());
+        }
+        if provider {
+            // Only the provider installs (and later removes) the matchmaker.
+            return udp_registry
+                .entry(id.to_string())
+                .or_insert_with(|| Arc::new(UdpMatchmaker::default()))
+                .clone();
+        }
+        // A consumer that inserted one after the provider left would leave it
+        // behind for the next source registering this channel id, stale offer
+        // included.
+        udp_registry
+            .get(id)
+            .map(|entry| Arc::clone(entry.value()))
+            .unwrap_or_else(|| Arc::new(UdpMatchmaker::closed()))
+    }
 }
 
 /// Cross-task rendezvous that exchanges the two peers' UDP hole-punch candidates.
@@ -388,11 +422,17 @@ pub async fn run_server(cfg: &ServerConfig) -> Result<()> {
     info!(addr, "rb-transport server listening");
 
     let registry = Arc::new(DashMap::new());
-    let relay_limits = RelayLimits {
+    let policy = ServerPolicy {
         conns: Arc::new(Semaphore::new(cfg.max_conns)),
         rate: cfg.relay_max_rate.and_then(RelayRateLimiter::new),
+        udp: cfg.udp,
     };
-    match &relay_limits.rate {
+    if !policy.udp {
+        info!(
+            "UDP/QUIC direct-path brokering disabled (--udp=false): every channel uses the relay"
+        );
+    }
+    match &policy.rate {
         Some(limiter) => info!(
             relay_max_rate_mb = limiter.rate() as f64 / BYTES_PER_MB as f64,
             "relay rate limit active (aggregate across all relayed streams; direct path unaffected)"
@@ -423,7 +463,7 @@ pub async fn run_server(cfg: &ServerConfig) -> Result<()> {
             Ok((socket, peer)) => {
                 tune_tcp(&socket);
                 let registry = Arc::clone(&registry);
-                let relay_limits = relay_limits.clone();
+                let policy = policy.clone();
                 let udp_registry = Arc::clone(&udp_registry);
                 let auth_opt = auth.clone();
                 let tls = tls.clone();
@@ -435,7 +475,7 @@ pub async fn run_server(cfg: &ServerConfig) -> Result<()> {
                             tls,
                             peer,
                             registry,
-                            relay_limits,
+                            policy,
                             udp_registry,
                             auth_opt,
                         )
@@ -461,7 +501,7 @@ async fn handle_accepted_conn(
     tls: Option<TlsAcceptor>,
     peer: SocketAddr,
     registry: Registry,
-    relay_limits: RelayLimits,
+    policy: ServerPolicy,
     udp_registry: UdpRegistry,
     auth: Option<Authenticator>,
 ) -> Result<()> {
@@ -472,9 +512,9 @@ async fn handle_accepted_conn(
             .await
             .context("timed out during TLS handshake")?
             .context("TLS handshake failed")?;
-        handle_conn(stream, peer, registry, relay_limits, udp_registry, auth).await
+        handle_conn(stream, peer, registry, policy, udp_registry, auth).await
     } else {
-        handle_conn(socket, peer, registry, relay_limits, udp_registry, auth).await
+        handle_conn(socket, peer, registry, policy, udp_registry, auth).await
     }
 }
 
@@ -482,7 +522,7 @@ async fn handle_conn<S: mux::Transport>(
     socket: S,
     peer: SocketAddr,
     registry: Registry,
-    relay_limits: RelayLimits,
+    policy: ServerPolicy,
     udp_registry: UdpRegistry,
     auth: Option<Authenticator>,
 ) -> Result<()> {
@@ -513,7 +553,16 @@ async fn handle_conn<S: mux::Transport>(
 
     match first {
         Some(ClientMsg::Register { channel }) => {
-            serve_provider(control, opener, registry, udp_registry, channel, peer).await
+            serve_provider(
+                control,
+                opener,
+                registry,
+                udp_registry,
+                channel,
+                peer,
+                &policy,
+            )
+            .await
         }
         Some(ClientMsg::Connect { channel }) => {
             serve_consumer(
@@ -523,7 +572,7 @@ async fn handle_conn<S: mux::Transport>(
                 udp_registry,
                 channel,
                 peer,
-                relay_limits,
+                policy,
             )
             .await
         }
@@ -545,6 +594,7 @@ async fn serve_provider(
     udp_registry: UdpRegistry,
     id: String,
     _peer: SocketAddr,
+    policy: &ServerPolicy,
 ) -> Result<()> {
     // Claim the channel id ATOMICALLY. A `contains_key` probe followed by an
     // `insert` lets two sources that register at the same moment both pass the
@@ -573,10 +623,7 @@ async fn serve_provider(
     // (created by whichever side arrives first); the relay path is unaffected.
     // It is taken before the guard so the guard can remove exactly the one this
     // provider used.
-    let matchmaker = udp_registry
-        .entry(id.clone())
-        .or_insert_with(|| Arc::new(UdpMatchmaker::default()))
-        .clone();
+    let matchmaker = policy.matchmaker(&udp_registry, &id, true);
     // When this returns, `_guard` drops and removes the registry entries — so a
     // reaped/disconnected provider releases its channel id.
     let _guard = DropGuard {
@@ -607,7 +654,7 @@ async fn serve_consumer(
     udp_registry: UdpRegistry,
     id: String,
     _peer: SocketAddr,
-    relay_limits: RelayLimits,
+    policy: ServerPolicy,
 ) -> Result<()> {
     match wait_for_provider(&mut control, &registry, &id, PEER_REGISTRATION_TIMEOUT).await? {
         ProviderWait::Available => {}
@@ -648,17 +695,11 @@ async fn serve_consumer(
 
     // The shared control loop (heartbeat, UDP broker, reaper) runs alongside the
     // consumer-specific relay-accept loop; whichever ends first ends the task.
-    // Only the provider installs (and later removes) the matchmaker. A consumer
-    // that inserted one after the provider left would leave it behind for the
-    // next source registering this channel id, stale offer included.
-    let matchmaker = udp_registry
-        .get(&id)
-        .map(|entry| Arc::clone(entry.value()))
-        .unwrap_or_else(|| Arc::new(UdpMatchmaker::closed()));
+    let matchmaker = policy.matchmaker(&udp_registry, &id, false);
 
     tokio::select! {
         r = serve_control(&mut control, &matchmaker, BrokerSide::Consumer, &id, SECRET_CTRL_TIMEOUT) => r,
-        r = accept_relays(&mut acceptor, &registry, &id, &relay_limits) => r,
+        r = accept_relays(&mut acceptor, &registry, &id, &policy) => r,
     }
 }
 
@@ -669,13 +710,13 @@ async fn accept_relays(
     acceptor: &mut mux::Acceptor,
     registry: &Registry,
     id: &str,
-    relay_limits: &RelayLimits,
+    policy: &ServerPolicy,
 ) -> Result<()> {
     loop {
         let Some(consumer_stream) = acceptor.accept().await else {
             return Ok(());
         };
-        let permit = match Arc::clone(&relay_limits.conns).try_acquire_owned() {
+        let permit = match Arc::clone(&policy.conns).try_acquire_owned() {
             Ok(permit) => permit,
             Err(_) => {
                 warn!(%id, "too many active connections, dropping");
@@ -684,7 +725,7 @@ async fn accept_relays(
         };
         let registry = Arc::clone(registry);
         let id = id.to_string();
-        let rate = relay_limits.rate.clone();
+        let rate = policy.rate.clone();
         tokio::spawn(
             async move {
                 let _permit = permit;
@@ -974,9 +1015,10 @@ mod tests {
             server_side,
             "127.0.0.1:1".parse().expect("address"),
             Arc::new(DashMap::new()),
-            RelayLimits {
+            ServerPolicy {
                 conns: Arc::new(Semaphore::new(1)),
                 rate: None,
+                udp: true,
             },
             Arc::new(DashMap::new()),
             None,
