@@ -54,6 +54,16 @@ registry entry that outlived the handshake. Each relayed substream then takes a
 permit of its own for the length of its splice. A pairing uses two client
 connections, so the flag permits `--max-conns / 2` concurrent transfers.
 
+`--relay-max-rate <MB/s>` (`RUST_BACKUP_RELAY_MAX_RATE`, decimal MB, `0` =
+unlimited) caps the payload the server relays. One token bucket
+(`rb_transport::ratelimit::RelayRateLimiter`) is shared by every spliced
+substream, every channel and both directions, so the cap is the server's total
+relay throughput. It throttles *reads* (`Throttled`): the bytes stay in the
+yamux window and the sending peer stalls, so nothing is buffered (I-BANDWIDTH).
+Only the splice is paced — readiness markers and control substreams
+(heartbeats, UDP brokering) are not, so liveness never depends on the limit. The
+direct UDP/QUIC path never traverses the server and is never limited.
+
 A channel pairs exactly **one** source with **one** destination. The channel id
 is claimed atomically, so two sources that register at the same moment cannot
 both believe they own it and the loser can never evict the winner. A second

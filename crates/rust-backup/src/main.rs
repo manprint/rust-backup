@@ -38,6 +38,30 @@ fn boolish() -> clap::builder::BoolishValueParser {
     clap::builder::BoolishValueParser::new()
 }
 
+/// Parse `--relay-max-rate`: decimal megabytes per second (1 MB = 1 000 000
+/// bytes), fractions allowed, `0` = unlimited. Returns bytes/second.
+fn parse_relay_max_rate(raw: &str) -> std::result::Result<u64, String> {
+    let mb: f64 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("'{raw}' is not a number of MB/s (e.g. 50 or 2.5)"))?;
+    if !mb.is_finite() || mb < 0.0 {
+        return Err(format!(
+            "'{raw}' must be a finite, non-negative number of MB/s"
+        ));
+    }
+    let bytes = (mb * rb_transport::ratelimit::BYTES_PER_MB as f64).round();
+    if bytes > u64::MAX as f64 {
+        return Err(format!("'{raw}' MB/s is out of range"));
+    }
+    if mb > 0.0 && bytes < 1.0 {
+        return Err(format!(
+            "'{raw}' MB/s is below 1 byte/s; use 0 for unlimited"
+        ));
+    }
+    Ok(bytes as u64)
+}
+
 #[derive(Parser)]
 #[command(
     name = "rust-backup",
@@ -109,6 +133,9 @@ struct ServerArgs {
         value_parser = boolish()
     )]
     udp: bool,
+    /// Global cap on relayed traffic in MB/s (decimal, 1 MB = 1 000 000 bytes; fractions allowed). Aggregate across every relayed stream, channel and direction; the direct UDP/QUIC path is never limited. 0 or unset = unlimited.
+    #[arg(long = "relay-max-rate", env = "RUST_BACKUP_RELAY_MAX_RATE", value_name = "MB/s", value_parser = parse_relay_max_rate)]
+    relay_max_rate: Option<u64>,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -672,6 +699,7 @@ async fn dispatch(cmd: Cmd, registry: &ModuleRegistry) -> anyhow::Result<()> {
                 tls_key: a.tls_key,
                 max_conns: a.max_conns,
                 udp: a.udp,
+                relay_max_rate: a.relay_max_rate.filter(|rate| *rate > 0),
             };
             rb_transport::run_server(&cfg)
                 .await
@@ -1626,6 +1654,30 @@ targets:
             panic!("expected server subcommand")
         };
         assert!(!disabled.udp);
+    }
+
+    #[test]
+    fn relay_max_rate_is_decimal_megabytes_per_second() {
+        assert_eq!(parse_relay_max_rate("5"), Ok(5_000_000));
+        assert_eq!(parse_relay_max_rate(" 2.5 "), Ok(2_500_000));
+        assert_eq!(parse_relay_max_rate("0.000001"), Ok(1));
+        assert_eq!(parse_relay_max_rate("0"), Ok(0));
+        for bad in ["-1", "abc", "", "NaN", "inf", "0.0000001", "5MB", "1e300"] {
+            assert!(
+                parse_relay_max_rate(bad).is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
+
+        let Cmd::Server(server) = parse(&["rust-backup", "server", "--relay-max-rate", "12.5"]).cmd
+        else {
+            panic!("expected server subcommand")
+        };
+        assert_eq!(server.relay_max_rate, Some(12_500_000));
+        assert!(
+            Cli::try_parse_from(["rust-backup", "server", "--relay-max-rate", "-3"]).is_err(),
+            "a negative rate must be refused at parse time"
+        );
     }
 
     #[tokio::test]

@@ -20,6 +20,7 @@ pub mod mux;
 pub mod pair_cache;
 pub mod pool;
 pub mod proto;
+pub mod ratelimit;
 pub mod server;
 pub mod shared;
 pub mod transport;

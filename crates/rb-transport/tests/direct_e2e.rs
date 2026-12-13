@@ -33,6 +33,7 @@ async fn round_trip(channel: &str, destination_delay: std::time::Duration, desti
         tls_key: None,
         max_conns: 256,
         udp: true,
+        relay_max_rate: None,
     };
     tokio::spawn(async move {
         let _ = rb_transport::run_server(&server_cfg).await;
@@ -108,4 +109,69 @@ async fn a_source_that_waited_past_the_broker_window_still_goes_direct() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_relay_only_destination_is_served_while_the_source_still_negotiates() {
     round_trip("direct-e2e-relay", std::time::Duration::from_secs(1), false).await;
+}
+
+/// `--relay-max-rate` caps only what the server relays: a stream that rides the
+/// direct path never traverses the server and must not be slowed by it. 4 MB
+/// under a 0.1 MB/s relay cap would take ~40 s on the relay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_relay_rate_limit_does_not_touch_the_direct_path() {
+    let port = free_port();
+    let addr = format!("127.0.0.1:{port}");
+    let server_cfg = ServerConfig {
+        bind_addr: "127.0.0.1".to_string(),
+        control_port: port,
+        secret: None,
+        tls_cert: None,
+        tls_key: None,
+        max_conns: 256,
+        udp: true,
+        relay_max_rate: Some(100_000),
+    };
+    tokio::spawn(async move {
+        let _ = rb_transport::run_server(&server_cfg).await;
+    });
+    tokio::time::sleep(tokio::time::Duration::from_millis(150)).await;
+
+    let cfg = TransportConfig {
+        to: addr,
+        channel: "direct-e2e-rate".to_string(),
+        secret: None,
+        carriers: 1,
+        udp: true,
+        insecure: true,
+        max_rate: None,
+    };
+    let src_cfg = cfg.clone();
+    const TOTAL: usize = 4_000_000;
+    let source = tokio::spawn(async move {
+        let channel = rb_transport::connect_source(&src_cfg)
+            .await
+            .expect("source connect");
+        let mut s = channel.accept_stream().await.expect("accept");
+        let mut buf = Vec::with_capacity(TOTAL);
+        s.read_to_end(&mut buf).await.expect("read");
+        (buf.len(), channel.is_direct().await)
+    });
+
+    let dest_channel = rb_transport::connect_destination(&cfg)
+        .await
+        .expect("dest connect");
+    assert!(dest_channel.is_direct().await, "test needs the direct path");
+    let started = std::time::Instant::now();
+    let mut out = dest_channel.open_stream().await.expect("open");
+    out.write_all(&vec![9u8; TOTAL]).await.expect("write");
+    out.shutdown().await.expect("shutdown");
+
+    let (got, source_direct) = tokio::time::timeout(std::time::Duration::from_secs(15), source)
+        .await
+        .expect("the direct path must not be paced by --relay-max-rate")
+        .expect("source join");
+    assert!(source_direct, "source must be on the direct path");
+    assert_eq!(got, TOTAL);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(15),
+        "direct transfer took {:?}",
+        started.elapsed()
+    );
 }

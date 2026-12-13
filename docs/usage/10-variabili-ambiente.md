@@ -61,6 +61,7 @@ commentata nel file `--env-file`).
 | `RUST_BACKUP_TLS_CERT` | `--tls-cert` | nessuno |
 | `RUST_BACKUP_TLS_KEY` | `--tls-key` | nessuno |
 | `RUST_BACKUP_MAX_CONNS` | `--max-conns` | `256` |
+| `RUST_BACKUP_RELAY_MAX_RATE` | `--relay-max-rate` | illimitato |
 | `RUST_BACKUP_UDP` | `--udp` | `true` |
 
 ## Sessioni (`run`)

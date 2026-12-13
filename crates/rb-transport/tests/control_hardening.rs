@@ -27,6 +27,7 @@ async fn start_server_with_max_conns(port: u16, max_conns: usize) {
         tls_key: None,
         max_conns,
         udp: false,
+        relay_max_rate: None,
     };
     tokio::spawn(async move {
         let _ = rb_transport::run_server(&cfg).await;

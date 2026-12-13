@@ -20,6 +20,7 @@ use crate::auth::Authenticator;
 use crate::mux;
 use crate::pool::CarrierPool;
 use crate::proto::{ClientMsg, Delimited, ServerMsg, UdpCandidate, HANDSHAKE_TIMEOUT};
+use crate::ratelimit::{RelayRateLimiter, Throttled, BYTES_PER_MB};
 use crate::shared::{proxy_buffer_size, tune_tcp};
 use crate::transport::load_server_tls;
 
@@ -74,6 +75,15 @@ where
 /// and the consumer task `or_insert` the same matchmaker, so it exists regardless
 /// of which side reaches the server first.
 pub type UdpRegistry = Arc<DashMap<String, Arc<UdpMatchmaker>>>;
+
+/// Server-wide bounds on relayed traffic, shared by every connection.
+#[derive(Clone)]
+struct RelayLimits {
+    /// `--max-conns`: concurrently relayed substreams.
+    conns: Arc<Semaphore>,
+    /// `--relay-max-rate`: aggregate relayed bytes/second (`None` = unlimited).
+    rate: Option<Arc<RelayRateLimiter>>,
+}
 
 /// Cross-task rendezvous that exchanges the two peers' UDP hole-punch candidates.
 ///
@@ -378,7 +388,17 @@ pub async fn run_server(cfg: &ServerConfig) -> Result<()> {
     info!(addr, "rb-transport server listening");
 
     let registry = Arc::new(DashMap::new());
-    let max_conns = Arc::new(Semaphore::new(cfg.max_conns));
+    let relay_limits = RelayLimits {
+        conns: Arc::new(Semaphore::new(cfg.max_conns)),
+        rate: cfg.relay_max_rate.and_then(RelayRateLimiter::new),
+    };
+    match &relay_limits.rate {
+        Some(limiter) => info!(
+            relay_max_rate_mb = limiter.rate() as f64 / BYTES_PER_MB as f64,
+            "relay rate limit active (aggregate across all relayed streams; direct path unaffected)"
+        ),
+        None => debug!("relay rate limit: unlimited"),
+    }
     let udp_registry = Arc::new(DashMap::new());
     let auth = cfg.secret.as_deref().map(Authenticator::new).transpose()?;
     let tls = match (&cfg.tls_cert, &cfg.tls_key) {
@@ -403,7 +423,7 @@ pub async fn run_server(cfg: &ServerConfig) -> Result<()> {
             Ok((socket, peer)) => {
                 tune_tcp(&socket);
                 let registry = Arc::clone(&registry);
-                let max_conns = Arc::clone(&max_conns);
+                let relay_limits = relay_limits.clone();
                 let udp_registry = Arc::clone(&udp_registry);
                 let auth_opt = auth.clone();
                 let tls = tls.clone();
@@ -415,7 +435,7 @@ pub async fn run_server(cfg: &ServerConfig) -> Result<()> {
                             tls,
                             peer,
                             registry,
-                            max_conns,
+                            relay_limits,
                             udp_registry,
                             auth_opt,
                         )
@@ -441,7 +461,7 @@ async fn handle_accepted_conn(
     tls: Option<TlsAcceptor>,
     peer: SocketAddr,
     registry: Registry,
-    max_conns: Arc<Semaphore>,
+    relay_limits: RelayLimits,
     udp_registry: UdpRegistry,
     auth: Option<Authenticator>,
 ) -> Result<()> {
@@ -452,9 +472,9 @@ async fn handle_accepted_conn(
             .await
             .context("timed out during TLS handshake")?
             .context("TLS handshake failed")?;
-        handle_conn(stream, peer, registry, max_conns, udp_registry, auth).await
+        handle_conn(stream, peer, registry, relay_limits, udp_registry, auth).await
     } else {
-        handle_conn(socket, peer, registry, max_conns, udp_registry, auth).await
+        handle_conn(socket, peer, registry, relay_limits, udp_registry, auth).await
     }
 }
 
@@ -462,7 +482,7 @@ async fn handle_conn<S: mux::Transport>(
     socket: S,
     peer: SocketAddr,
     registry: Registry,
-    max_conns: Arc<Semaphore>,
+    relay_limits: RelayLimits,
     udp_registry: UdpRegistry,
     auth: Option<Authenticator>,
 ) -> Result<()> {
@@ -503,7 +523,7 @@ async fn handle_conn<S: mux::Transport>(
                 udp_registry,
                 channel,
                 peer,
-                max_conns,
+                relay_limits,
             )
             .await
         }
@@ -587,7 +607,7 @@ async fn serve_consumer(
     udp_registry: UdpRegistry,
     id: String,
     _peer: SocketAddr,
-    max_conns: Arc<Semaphore>,
+    relay_limits: RelayLimits,
 ) -> Result<()> {
     match wait_for_provider(&mut control, &registry, &id, PEER_REGISTRATION_TIMEOUT).await? {
         ProviderWait::Available => {}
@@ -638,23 +658,24 @@ async fn serve_consumer(
 
     tokio::select! {
         r = serve_control(&mut control, &matchmaker, BrokerSide::Consumer, &id, SECRET_CTRL_TIMEOUT) => r,
-        r = accept_relays(&mut acceptor, &registry, &id, &max_conns) => r,
+        r = accept_relays(&mut acceptor, &registry, &id, &relay_limits) => r,
     }
 }
 
 /// Consumer-specific loop: accept each relayed substream and splice it to a live
-/// provider carrier under the `max_conns` semaphore.
+/// provider carrier under the `max_conns` semaphore and the global relay rate
+/// limit.
 async fn accept_relays(
     acceptor: &mut mux::Acceptor,
     registry: &Registry,
     id: &str,
-    max_conns: &Arc<Semaphore>,
+    relay_limits: &RelayLimits,
 ) -> Result<()> {
     loop {
         let Some(consumer_stream) = acceptor.accept().await else {
             return Ok(());
         };
-        let permit = match Arc::clone(max_conns).try_acquire_owned() {
+        let permit = match Arc::clone(&relay_limits.conns).try_acquire_owned() {
             Ok(permit) => permit,
             Err(_) => {
                 warn!(%id, "too many active connections, dropping");
@@ -663,10 +684,11 @@ async fn accept_relays(
         };
         let registry = Arc::clone(registry);
         let id = id.to_string();
+        let rate = relay_limits.rate.clone();
         tokio::spawn(
             async move {
                 let _permit = permit;
-                if let Err(err) = relay(consumer_stream, registry, &id).await {
+                if let Err(err) = relay(consumer_stream, registry, &id, rate).await {
                     // The peers only see a closed stream; the reason lives here.
                     warn!(%id, "relayed stream ended: {err:#}");
                 }
@@ -678,8 +700,13 @@ async fn accept_relays(
 
 /// Relay one consumer substream to the provider that was present when the
 /// consumer control connection was acknowledged.
-async fn relay(consumer: mux::Stream, registry: Registry, id: &str) -> Result<()> {
-    relay_with_timeout(consumer, registry, id, STREAM_READY_TIMEOUT).await
+async fn relay(
+    consumer: mux::Stream,
+    registry: Registry,
+    id: &str,
+    rate: Option<Arc<RelayRateLimiter>>,
+) -> Result<()> {
+    relay_with_timeout(consumer, registry, id, STREAM_READY_TIMEOUT, rate).await
 }
 
 /// As [`relay`], generic over the consumer stream and with the readiness
@@ -689,6 +716,7 @@ async fn relay_with_timeout<S: mux::Transport>(
     registry: Registry,
     id: &str,
     ready_timeout: Duration,
+    rate: Option<Arc<RelayRateLimiter>>,
 ) -> Result<()> {
     // The readiness marker is owed as soon as the substream opens. This read runs
     // while holding a `max_conns` permit, so a consumer that opens substreams and
@@ -707,6 +735,13 @@ async fn relay_with_timeout<S: mux::Transport>(
     let mut provider = opener.open().await.context("provider unavailable")?;
     provider.write_all(&[mux::STREAM_READY]).await?;
 
+    // Only the spliced payload is paced — the readiness markers above and every
+    // control substream (heartbeats, brokering) stay unthrottled, so liveness
+    // never depends on the limit. Both directions draw from the one global
+    // bucket; throttled reads leave bytes in the yamux window, which stalls the
+    // sending peer instead of buffering here (I-BANDWIDTH).
+    let mut consumer = Throttled::new(consumer, rate.clone());
+    let mut provider = Throttled::new(provider, rate);
     let buf = proxy_buffer_size();
     tokio::io::copy_bidirectional_with_sizes(&mut consumer, &mut provider, buf, buf).await?;
     Ok(())
@@ -843,10 +878,15 @@ mod tests {
         let (_silent_peer, consumer_stream) = duplex(8192);
 
         let registry: Registry = Arc::new(DashMap::new());
-        let error =
-            relay_with_timeout(consumer_stream, registry, "chan", Duration::from_millis(50))
-                .await
-                .expect_err("a silent substream must not pin the relay");
+        let error = relay_with_timeout(
+            consumer_stream,
+            registry,
+            "chan",
+            Duration::from_millis(50),
+            None,
+        )
+        .await
+        .expect_err("a silent substream must not pin the relay");
         assert!(
             error.to_string().contains("readiness marker"),
             "unexpected error: {error}"
@@ -934,7 +974,10 @@ mod tests {
             server_side,
             "127.0.0.1:1".parse().expect("address"),
             Arc::new(DashMap::new()),
-            Arc::new(Semaphore::new(1)),
+            RelayLimits {
+                conns: Arc::new(Semaphore::new(1)),
+                rate: None,
+            },
             Arc::new(DashMap::new()),
             None,
         )

@@ -22,6 +22,7 @@ async fn relay_roundtrip() {
         tls_key: None,
         max_conns: 256,
         udp: false,
+        relay_max_rate: None,
     };
 
     tokio::spawn(async move {
@@ -90,6 +91,7 @@ async fn authenticated_relay_accepts_matching_and_rejects_invalid_secrets() {
         tls_key: None,
         max_conns: 256,
         udp: false,
+        relay_max_rate: None,
     };
     let server = tokio::spawn(async move { rb_transport::run_server(&cfg).await });
     tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
@@ -165,6 +167,7 @@ async fn destination_can_arrive_before_provider_registration() {
         tls_key: None,
         max_conns: 256,
         udp: false,
+        relay_max_rate: None,
     };
     let server = tokio::spawn(async move { rb_transport::run_server(&cfg).await });
     tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
@@ -215,4 +218,75 @@ async fn destination_can_arrive_before_provider_registration() {
     source_stream.read_to_end(&mut received).await.unwrap();
     assert_eq!(received, b"consumer-first");
     server.abort();
+}
+
+/// `--relay-max-rate` paces relayed payload server-side: 2.5 MB through a
+/// 1 MB/s relay cap cannot complete in less than ~2.4 s (2.5 MB minus the
+/// 0.1 s initial burst), and arrives byte-exact.
+#[tokio::test]
+async fn relay_max_rate_paces_relayed_streams() {
+    let port = free_port();
+    let addr = format!("127.0.0.1:{port}");
+    let cfg = rb_core::config::ServerConfig {
+        bind_addr: "127.0.0.1".to_string(),
+        control_port: port,
+        secret: None,
+        tls_cert: None,
+        tls_key: None,
+        max_conns: 256,
+        udp: false,
+        relay_max_rate: Some(1_000_000),
+    };
+    tokio::spawn(async move {
+        let _ = rb_transport::run_server(&cfg).await;
+    });
+    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+
+    let transport = TransportConfig {
+        to: addr,
+        channel: "rate-limited".to_string(),
+        secret: None,
+        carriers: 1,
+        udp: false,
+        insecure: true,
+        max_rate: None,
+    };
+    let source_channel = rb_transport::connect_source(&transport)
+        .await
+        .expect("source connect failed");
+    let dest_channel = rb_transport::connect_destination(&transport)
+        .await
+        .expect("destination connect failed");
+
+    const TOTAL: usize = 2_500_000;
+    let payload: Vec<u8> = (0..TOTAL).map(|i| (i % 251) as u8).collect();
+    let expected = payload.clone();
+    let started = std::time::Instant::now();
+    let reader = tokio::spawn(async move {
+        let mut s = source_channel
+            .accept_stream()
+            .await
+            .expect("accept stream failed");
+        let mut buf = Vec::with_capacity(TOTAL);
+        s.read_to_end(&mut buf).await.expect("read failed");
+        buf
+    });
+    let mut out = dest_channel
+        .open_stream()
+        .await
+        .expect("open stream failed");
+    out.write_all(&payload).await.expect("write failed");
+    out.shutdown().await.expect("shutdown failed");
+    let got = reader.await.expect("reader join");
+    let elapsed = started.elapsed();
+
+    assert!(got == expected, "relayed payload must be byte-exact");
+    assert!(
+        elapsed >= std::time::Duration::from_millis(2_200),
+        "2.5 MB at 1 MB/s finished in {elapsed:?}"
+    );
+    assert!(
+        elapsed <= std::time::Duration::from_secs(10),
+        "limit far too strict: {elapsed:?}"
+    );
 }

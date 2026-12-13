@@ -142,6 +142,12 @@ pub struct ServerConfig {
     /// Enable the UDP/QUIC direct path brokering.
     #[serde(default = "default_udp")]
     pub udp: bool,
+    /// Aggregate cap on relayed payload, in bytes/second, across every relayed
+    /// stream and both directions (`--relay-max-rate`, given in decimal MB/s on
+    /// the CLI). `None` or zero means unlimited. The direct path is never
+    /// limited: it does not traverse the server.
+    #[serde(default)]
+    pub relay_max_rate: Option<u64>,
 }
 
 impl fmt::Debug for ServerConfig {
@@ -154,6 +160,7 @@ impl fmt::Debug for ServerConfig {
             .field("tls_key", &self.tls_key)
             .field("max_conns", &self.max_conns)
             .field("udp", &self.udp)
+            .field("relay_max_rate", &self.relay_max_rate)
             .finish()
     }
 }
@@ -178,6 +185,7 @@ impl Default for ServerConfig {
             tls_key: None,
             max_conns: default_max_conns(),
             udp: default_udp(),
+            relay_max_rate: None,
         }
     }
 }

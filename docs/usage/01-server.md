@@ -45,6 +45,7 @@ rust-backup server \
 | `--tls-cert <FILE.pem>` | `RUST_BACKUP_TLS_CERT` | nessuno → TLS disattivo | catena di certificati PEM: la sua presenza abilita TLS sulla porta di controllo |
 | `--tls-key <FILE.pem>` | `RUST_BACKUP_TLS_KEY` | nessuno | chiave privata PEM corrispondente. Obbligatoria insieme a `--tls-cert` |
 | `--max-conns <N>` | `RUST_BACKUP_MAX_CONNS` | `256` | limite reale applicato due volte: al massimo N connessioni client accettate contemporaneamente **e** al massimo N substream inoltrati contemporaneamente. Un accoppiamento consuma due connessioni (sorgente + destinazione). Le connessioni di controllo in eccesso restano nel backlog del kernel, non vengono chiuse. Un substream inoltrato oltre il limite viene invece **scartato** (`too many active connections, dropping` nel log del coordinatore). Vedi [Dimensionamento](#dimensionamento) |
+| `--relay-max-rate <MB/s>` | `RUST_BACKUP_RELAY_MAX_RATE` | illimitato | tetto **globale** al traffico che il server inoltra in relay, in **MB/s decimali** (1 MB = 1 000 000 byte; ammessi decimali, es. `2.5`). È aggregato: somma di tutti i substream inoltrati, di tutti i canali e di entrambe le direzioni. Il percorso diretto UDP/QUIC **non** è mai limitato (non passa dal server). `0` o assente = nessun limite. Vedi [Limite di banda del relay](#limite-di-banda-del-relay) |
 | `--udp[=true\|false]` | `RUST_BACKUP_UDP` | `true` | abilita il brokering del percorso diretto UDP/QUIC. `--udp=false` forza il solo relay TCP: utile in ambienti dove UDP è filtrato o in test deterministici |
 | `-v`, `-vv` | — | `info` | alza la verbosità dei log (`debug`, `trace`) |
 | `-h`, `--help` | — | — | stampa l'elenco dei flag |
@@ -202,5 +203,35 @@ di lunga durata, non un target di sessione.
 - La banda del relay è quella del server; se sorgente e destinazione riescono a
   stabilire il percorso diretto QUIC, i dati **non** passano più dal server e il
   suo carico resta trascurabile.
+- La banda totale che il relay può consumare si limita con `--relay-max-rate`
+  (vedi sotto).
 - La dimensione del buffer di splice del relay si regola con
   `BORE_PROXY_BUFFER_SIZE` (default 256 KiB, valori accettati da 4 KiB a 16 MiB).
+
+## Limite di banda del relay
+
+```bash
+rust-backup server --secret-file /etc/rust-backup/coordination.secret --relay-max-rate 50
+# oppure
+RUST_BACKUP_RELAY_MAX_RATE=12.5 rust-backup server --secret-file /etc/rust-backup/coordination.secret
+```
+
+- Unità: **MB/s decimali**, 1 MB = 1 000 000 byte; sono ammessi decimali
+  (`0.5`, `12.5`). `0` o assente = nessun limite. Un valore negativo, non
+  numerico o sotto 1 byte/s è un errore di configurazione (uscita `2`).
+- È un tetto **globale e aggregato**: un unico budget condiviso da tutti i
+  substream inoltrati, da tutti i canali e da entrambe le direzioni. Con
+  `--relay-max-rate 50` il server non inoltra più di 50 MB/s in totale,
+  qualunque sia il numero di trasferimenti o di carrier.
+- Vale **solo per il relay**. Un trasferimento che stabilisce il percorso
+  diretto UDP/QUIC non passa dal server e non è rallentato; uno che ricade sul
+  relay lo è.
+- Si limita solo il payload inoltrato. Connessioni di controllo, heartbeat e
+  brokering UDP non sono contati, quindi la liveness non dipende dal limite.
+- Nessun buffering: il server legge più lentamente, la finestra yamux si
+  riempie e la sorgente rallenta di conseguenza (stessa backpressure di un
+  destinatario lento).
+- Si combina con `--max-rate` dei client (byte/s, per sessione, su relay e
+  diretto): un trasferimento sul relay va al più lento dei due limiti.
+- All'avvio il log del coordinatore riporta `relay rate limit active` con il
+  valore in MB/s.

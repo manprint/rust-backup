@@ -14,6 +14,8 @@ services:
       - /run/tls/tls.key
       - --max-conns
       - ${RUST_BACKUP_MAX_CONNS:-256}
+      - --relay-max-rate
+      - ${RUST_BACKUP_RELAY_MAX_RATE:-0}
       - --udp
       - ${RUST_BACKUP_UDP:-true}
     volumes:

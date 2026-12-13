@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.5.0
+
+- **server: `--relay-max-rate <MB/s>` (`RUST_BACKUP_RELAY_MAX_RATE`)** caps the
+  coordination server's total relayed throughput in decimal MB/s (fractions
+  allowed, `0` = unlimited). The limit is global — shared by every relayed
+  stream, channel and direction — paces reads so peers are backpressured rather
+  than buffered, and never applies to the direct UDP/QUIC path.
+
 ## 1.4.1
 
 - PostgreSQL destinations can opt in to `matview_count_mismatch: warn` to keep

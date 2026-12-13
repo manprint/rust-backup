@@ -263,6 +263,7 @@ Every variable `compose.yml` reads, and what it actually changes:
 | `RUST_BACKUP_CONTROL_PORT` | `7835` | **published host TCP port only.** The server inside the container always listens on 7835 — the compose `command` passes `--control-port 7835` literally. Clients still connect to the host port you publish here |
 | `RUST_BACKUP_UDP_PORT` | `7835` | published host UDP port, same mapping-only meaning |
 | `RUST_BACKUP_MAX_CONNS` | `256` | passed through as `--max-conns`; this one does change the server |
+| `RUST_BACKUP_RELAY_MAX_RATE` | `0` | passed through as `--relay-max-rate` (MB/s, decimal; `0` = unlimited): global cap on relayed traffic, the direct path is never limited |
 | `RUST_BACKUP_UDP` | `true` | passed through as `--udp` |
 | `RUST_BACKUP_SECRET_FILE` | `./deploy/coordination/coordination.secret` | host path mounted as the `coordination_secret` docker secret |
 | `RUST_BACKUP_VERSION` | `dev` | build arg stamped into the image (`docker compose build` only) |

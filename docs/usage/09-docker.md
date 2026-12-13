@@ -72,6 +72,7 @@ Variabili lette da `compose.yml`:
 | `RUST_BACKUP_CONTROL_PORT` | `7835` | **solo la porta TCP pubblicata sull'host.** Dentro il container il server ascolta sempre su 7835, perché il `command` passa `--control-port 7835` letterale. I client si collegano alla porta pubblicata |
 | `RUST_BACKUP_UDP_PORT` | `7835` | porta UDP pubblicata sull'host, stesso significato di sola mappatura |
 | `RUST_BACKUP_MAX_CONNS` | `256` | passata come `--max-conns`: questa cambia davvero il comportamento del server |
+| `RUST_BACKUP_RELAY_MAX_RATE` | `0` | passata come `--relay-max-rate` (MB/s decimali, `0` = illimitato): tetto globale al traffico relayato; il percorso diretto non è mai limitato |
 | `RUST_BACKUP_UDP` | `true` | passata come `--udp` |
 | `RUST_BACKUP_SECRET_FILE` | `./deploy/coordination/coordination.secret` | percorso host del file montato come Docker secret |
 | `RUST_BACKUP_VERSION` | `dev` | build arg inciso nell'immagine (solo con `docker compose build`) |
