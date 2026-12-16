@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.5.3
+
+- **postgres: the source never asks for temporary disk space.** Every table was
+  streamed `ORDER BY (ROW(cols)::text) COLLATE "C"` so the destination
+  read-back could compare bytes. That sort is blocking and spills the whole
+  table to the source's `base/pgsql_tmp` — on a table of documents (`bytea`
+  rendered as hex text, about twice its size) it filled the source disk after
+  ~30 min at 0 B/s and failed with `No space left on device`. Tables now stream
+  in heap order (no `ORDER BY`), the first byte leaves at once, and the
+  read-back compares an order-independent row commitment (BLAKE3 per binary
+  `COPY` tuple, folded by wrapping addition; `rb-postgres/src/rowset.rs`)
+  against the one taken from the bytes that arrived.
+- **postgres: driver errors say what the server said.** `[Transfer] copy_out:
+  db error` now carries severity, SQLSTATE, message, detail and hint.
+- **Peers must run the same release:** `catalog_rendering` is now `2`, so a
+  1.5.2 peer is refused at preflight instead of failing the read-back after the
+  whole transfer.
+
 ## 1.5.2
 
 - **mongodb: a collection between 1 GiB and 1 TiB no longer reads as 0 bytes

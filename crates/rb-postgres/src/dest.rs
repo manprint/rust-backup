@@ -9,7 +9,7 @@
 //! Free-disk space is intentionally NOT a hard check: a SQL connection cannot see
 //! the destination host's filesystem, so the size is reported informationally.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::pin::Pin;
 
 use bytes::Bytes;
@@ -24,6 +24,7 @@ use rb_core::progress::Stage;
 
 use crate::ddl::{build_cluster_ddl, create_database, quote_ident, quote_qualified};
 use crate::model::PgPlanPayload;
+use crate::rowset::{RowSet, RowSetHasher};
 use crate::source::{ItemMeta, DATA_ITEM_KINDS};
 use crate::{ExtensionVersionPolicy, MatviewCountMismatch, PgConnection, PostgresParams};
 
@@ -389,6 +390,9 @@ pub struct RestoredRows {
     /// Databases this run created, in the order of the plan. Empty when every
     /// target database was already there.
     pub created_databases: Vec<String>,
+    /// Per item, the order-independent commitment over the rows that arrived
+    /// — byte-for-byte what the source sent. The read-back must reproduce it.
+    pub(crate) row_sets: BTreeMap<u32, RowSet>,
 }
 
 /// Steps 2–4 of the restore. Split out of [`stream_in`] so every `?` funnels
@@ -419,7 +423,7 @@ async fn restore_databases(
     // 3. Bulk data: one linear pass over the chunk stream, each item routed to a
     //    COPY … FROM STDIN on its database connection.
     let metas = item_metas(plan)?;
-    let table_rows = apply_data(&conns, &metas, src).await?;
+    let (table_rows, row_sets) = apply_data(&conns, &metas, src).await?;
 
     // 4. Per-database post_data. Index builds and constraint validation run
     //    here, after the last byte arrived, and can take longer than the load
@@ -458,6 +462,7 @@ async fn restore_databases(
         derived_rows,
         matview_deviations,
         created_databases: Vec::new(),
+        row_sets,
     })
 }
 
@@ -1978,9 +1983,12 @@ async fn apply_data(
     conns: &HashMap<String, PgConnection>,
     metas: &HashMap<u32, ItemMeta>,
     src: &mut dyn ChunkSource,
-) -> Result<u64> {
+) -> Result<(u64, BTreeMap<u32, RowSet>)> {
     // The open COPY sink for the item currently being loaded.
     let mut current: Option<ActiveCopy> = None;
+    // Row commitments of the items being received, sealed at their `ItemEnd`.
+    let mut hashing: HashMap<u32, RowSetHasher> = HashMap::new();
+    let mut row_sets: BTreeMap<u32, RowSet> = BTreeMap::new();
     let mut rows_total: u64 = 0;
     // An older plan carries no counts. That is not a failure, but the operator
     // must know the restore was not row-verified.
@@ -2038,6 +2046,7 @@ async fn apply_data(
                     })?;
                     current = Some((item_id, 0, Box::pin(sink)));
                 }
+                hashing.entry(item_id).or_default().update(&data)?;
                 if let Some((_, received, sink)) = &mut current {
                     *received += data.len() as u64;
                     sink.send(Bytes::from(data))
@@ -2055,6 +2064,8 @@ async fn apply_data(
                 if *open_id != item_id || *received != total {
                     return Err(item_end_mismatch(item_id, *open_id, *received));
                 }
+                let set = hashing.remove(&item_id).unwrap_or_default().finish()?;
+                row_sets.insert(item_id, set);
                 close_and_check!();
             }
             // A PostgreSQL source reads one snapshot and never gives up a
@@ -2074,7 +2085,7 @@ async fn apply_data(
     if unverified {
         tracing::warn!("plan carries no expected_rows; row-count verification skipped");
     }
-    Ok(rows_total)
+    Ok((rows_total, row_sets))
 }
 
 type ActiveCopy = (u32, u64, Pin<Box<CopyInSink<Bytes>>>);

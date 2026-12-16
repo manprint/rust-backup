@@ -20,7 +20,7 @@ use rb_core::error::{BackupError, Phase, Result};
 use rb_core::plan::BackupPlan;
 use rb_core::wire::CHUNK_SIZE;
 
-use crate::connect::SourcePool;
+use crate::connect::{describe_pg_error, SourcePool};
 use crate::ddl::{quote_ident, quote_qualified};
 
 /// The per-item COPY descriptor carried in `PlanItem::meta` (set by `build_plan`,
@@ -92,6 +92,13 @@ pub async fn stream_out(
         let stream = conn.client.copy_out(&copy_sql).await.map_err(|e| {
             BackupError::phase_src(Phase::Transfer, format!("copy_out {}", item.name), e)
         })?;
+        // `tokio_postgres::Error` displays a server error as the bare words
+        // "db error": the SQLSTATE and message ("No space left on device")
+        // are only reachable through `as_db_error`.
+        let name = item.name.clone();
+        let stream = futures_util::TryStreamExt::map_err(stream, move |e| {
+            format!("{name}: {}", describe_pg_error(&e))
+        });
         copy_stream_to_sink(item.id, stream, sink).await?;
     }
     Ok(())
@@ -136,13 +143,12 @@ fn copy_out_sql(meta: &ItemMeta) -> String {
         // `ONLY` for an inheritance parent; never for a partitioned one, whose
         // rows live entirely in its partitions.
         let only = if meta.only { "ONLY " } else { "" };
-        // Heap order is not a database contract. Sort by the C-collated record
-        // representation so source streaming and destination read-back produce
-        // the same commitment independently of physical row placement. Equal
-        // rows have equal COPY bytes, so duplicate ordering is irrelevant.
-        format!(
-            "COPY (SELECT {cols} FROM {only}{qual} ORDER BY (ROW({cols})::text) COLLATE \"C\") TO STDOUT (FORMAT binary)"
-        )
+        // No `ORDER BY`: rows leave in heap order. A sort would be a blocking
+        // operation that spills the whole table to the source's `pgsql_tmp`
+        // before the first byte — on a table of documents that is a full disk.
+        // The destination read-back compares an order-independent commitment
+        // over the rows (`rowset.rs`), not the streamed bytes.
+        format!("COPY (SELECT {cols} FROM {only}{qual}) TO STDOUT (FORMAT binary)")
     }
 }
 
@@ -231,7 +237,7 @@ mod tests {
         };
         assert_eq!(
             copy_out_sql(&m),
-            "COPY (SELECT \"id\", \"email\" FROM \"app\".\"accounts\" ORDER BY (ROW(\"id\", \"email\")::text) COLLATE \"C\") TO STDOUT (FORMAT binary)"
+            "COPY (SELECT \"id\", \"email\" FROM \"app\".\"accounts\") TO STDOUT (FORMAT binary)"
         );
         let m2 = ItemMeta {
             columns: vec![],
@@ -310,7 +316,7 @@ mod tests {
         };
         assert_eq!(
             copy_out_sql(&m),
-            "COPY (SELECT \"id\" FROM ONLY \"app\".\"log\" ORDER BY (ROW(\"id\")::text) COLLATE \"C\") TO STDOUT (FORMAT binary)"
+            "COPY (SELECT \"id\" FROM ONLY \"app\".\"log\") TO STDOUT (FORMAT binary)"
         );
     }
 

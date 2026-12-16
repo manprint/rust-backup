@@ -136,8 +136,9 @@ definition text disagree.
 
 The destination then reconnects after apply, re-introspects the complete
 restorable catalog, and compares it with the normalized source plan. It reads
-every table through deterministic binary `COPY` and must reproduce every item and
-the whole-payload BLAKE3. Only after this proof and the source's full post-run
+every table through binary `COPY` and must reproduce, for every item, the
+order-independent row commitment of what arrived (rows, bytes and digest — see
+§ "Determinism of the read-back"), and the whole-payload BLAKE3. Only after this proof and the source's full post-run
 catalog/data fingerprint audit do both commands exit successfully. A database
 that merely accepted DDL or rows cannot produce `RESTORE VERIFIED`.
 
@@ -357,14 +358,26 @@ PostgreSQL cannot share a snapshot between databases.
 
 ## Determinism of the read-back
 
-Table items are streamed ordered by the C-collated text of the whole row, and the
-destination read-back re-runs that same query on the restored data. That is only
-sound if both servers render values identically, so every source and read-back
-connection pins `extra_float_digits`, `DateStyle`, `IntervalStyle`, `TimeZone`,
-`bytea_output` and `lc_monetary`. PostgreSQL 10 defaults `extra_float_digits` to
-0 (printing `1.0000000000000002` and `1.0000000000000004` both as `1`, tying the
-sort key) while 12+ defaults to 1; unpinned, a byte-perfect 10 → 16 restore could
-be reported as corrupt.
+Table items are streamed in heap order — `COPY (SELECT cols FROM t) TO STDOUT
+(FORMAT binary)`, no `ORDER BY` — so PostgreSQL never sorts a table and never
+spills it to the source's `pgsql_tmp`. Heap order is not a database contract:
+the restored table is read back in its own order, and the two byte streams
+differ. What the read-back compares is therefore the **multiset of rows**
+(`rowset.rs`). The destination parses the binary `COPY` framing of the stream it
+received — byte-for-byte the source's, as the transport's per-item BLAKE3
+proved — hashes every tuple (field count, each field length, each field byte)
+with BLAKE3 and folds the per-row digests by wrapping addition into two 128-bit
+lanes: commutative, so independent of order, and still counting duplicates. The
+read-back folds the restored table the same way, and rows, bytes and digest
+must all match. A verified item is recorded under its transport digest, so the
+payload BLAKE3 both peers print is still the transport's. The parser holds only
+a few header bytes; a row with a 1 GiB `bytea` is hashed as it streams.
+
+Every source and read-back connection still pins `extra_float_digits`,
+`DateStyle`, `IntervalStyle`, `TimeZone`, `bytea_output` and `lc_monetary`: the
+fingerprint renders rows as text (`md5(ROW(t.*)::text)`), and PostgreSQL 10
+defaults `extra_float_digits` to 0 (printing `1.0000000000000002` and
+`1.0000000000000004` both as `1`) while 12+ defaults to 1.
 
 ## Settings are data, not SQL
 
@@ -682,25 +695,16 @@ previous contents must survive a failed attempt.
   verifying and `verify-ca` skips the hostname check: a self-signed or
   wrong-hostname server certificate is refused here in every mode. It fails
   closed, never open.
-- Table items are streamed ordered by the C-collated text of the whole row so
-  that the source stream and the destination read-back agree independently of
-  physical row placement — a partitioned parent, in particular, is read in a
-  different physical order on the two sides. `ORDER BY` over an expression is a
-  blocking sort: no `COPY` byte leaves the source until the table is sorted, and
-  a table larger than `work_mem` spills to the source's `pgsql_tmp`. That is the
-  one place where a run touches source disk, and it is server-side temporary
-  space rather than a staged copy of the payload — but it does mean the first
-  byte of a very large table is not immediate, and that the source needs free
-  temporary space of the order of the largest table's row text (the sort keeps
-  the text key next to each row). It is removed when the `COPY` ends. To keep
-  it off the data volume, point the backup role's `temp_tablespaces` at
-  another one (`ALTER ROLE rb_ro SET temp_tablespaces = 'scratch'`); to cap it,
-  set `temp_file_limit` (superuser-only) — a run that hits the cap fails
-  instead of filling the disk. The **fingerprint** no longer
-  sorts (it folds an order-independent commitment, below), so this is now the
-  data stream alone; removing it too would require the destination read-back to
-  compare a commitment instead of the streamed bytes, which the transport's
-  per-item digest does not do today.
+- Table items are streamed in heap order, with no `ORDER BY`: the first byte of
+  a table leaves as soon as PostgreSQL reads it, and a run never asks the source
+  for temporary space — not for the data stream, not for the fingerprint. An
+  earlier release sorted every table by the C-collated text of the whole row so
+  that the read-back could compare bytes; on a table of documents (`bytea`
+  rendered as hex text, about twice its size) that sort filled the source's
+  disk with `pgsql_tmp` files before a byte was sent (`No space left on
+  device`). The read-back now compares an order-independent row commitment
+  instead (§ "Determinism of the read-back"). `CATALOG_RENDERING` went to `2`
+  with that change, so a peer from an earlier release is refused at preflight.
 - Live version-matrix verification requires Docker: `e2e/postgres_matrix.sh
   10 11 12 13 14 15 16 17 18 19`. Cross-major syntax is `source:destination`, for
   example `e2e/postgres_matrix.sh 10:18 12:16 14:17 16:18 10:19 18:19`; destinations older

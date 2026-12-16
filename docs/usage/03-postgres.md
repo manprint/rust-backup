@@ -492,6 +492,22 @@ ALTER ROLE backup_readonly SET search_path = pg_catalog;
 proprietà e privilegi: in pratica `CREATEROLE` + `CREATEDB`, e superutente se si
 devono ripristinare ACL a livello di database.
 
+## Spazio su disco della sorgente
+
+La corsa non chiede alla sorgente **nessuno spazio temporaneo**: le tabelle
+escono in ordine fisico (`COPY (SELECT … FROM t) TO STDOUT`, senza `ORDER BY`),
+quindi PostgreSQL non ordina e non scrive file in `base/pgsql_tmp`, e il primo
+byte di una tabella grande parte subito. La rilettura della destinazione non
+confronta i byte (l'ordine delle righe sui due lati è diverso) ma un'impronta
+delle righe indipendente dall'ordine: stesse righe, stessi byte, stessa
+impronta.
+
+Una release precedente ordinava ogni tabella sul testo dell'intera riga: su una
+tabella di documenti (`bytea`) l'ordinamento riempiva il disco della sorgente
+prima di inviare un byte (`could not write to file
+"base/pgsql_tmp/…": No space left on device`). Le due release non si
+riconoscono a vicenda: il preflight lo dice (`catalog_rendering`).
+
 ## `--overwrite`: cosa distrugge e quando
 
 Con `--overwrite` la destinazione, **prima** che arrivi il primo byte di

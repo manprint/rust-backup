@@ -302,10 +302,32 @@ impl ReadOnlyClient {
 /// what `pg_dump` does. `READ ONLY` makes the transaction unable to write.
 const BEGIN_READ_ONLY_SNAPSHOT: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY";
 
+/// Render a driver error with what the server actually said. The driver's own
+/// `Display` prints a server error as the bare words "db error"; the
+/// SQLSTATE, message, detail and hint sit behind `as_db_error`, and an I/O or
+/// protocol error behind `source()`.
+pub(crate) fn describe_pg_error(e: &tokio_postgres::Error) -> String {
+    if let Some(db) = e.as_db_error() {
+        let mut out = format!("{} {}: {}", db.severity(), db.code().code(), db.message());
+        if let Some(detail) = db.detail() {
+            out.push_str(&format!(" (detail: {detail})"));
+        }
+        if let Some(hint) = db.hint() {
+            out.push_str(&format!(" (hint: {hint})"));
+        }
+        return out;
+    }
+    match std::error::Error::source(e) {
+        Some(source) => format!("{e}: {source}"),
+        None => e.to_string(),
+    }
+}
+
 /// Wrap a driver error without inventing a phase: every call site knows the
 /// phase and the operation, and adds both with `BackupError::phase_src`.
 fn driver_error(e: tokio_postgres::Error) -> BackupError {
-    BackupError::Other(anyhow::Error::new(e))
+    let described = describe_pg_error(&e);
+    BackupError::Other(anyhow::Error::new(e).context(described))
 }
 
 /// Statements a source session must never send. Whole words, matched on the

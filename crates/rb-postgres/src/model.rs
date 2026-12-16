@@ -19,7 +19,13 @@ use serde::{Deserialize, Serialize};
 /// read-back the same way, so a plan rendered otherwise — by a source that
 /// predates the pin, or postdates this build — could never verify; preflight
 /// refuses it before anything is dropped or copied.
-pub const CATALOG_RENDERING: u32 = 1;
+///
+/// `2`: table rows stream in heap order (no `ORDER BY`) and the read-back is
+/// held against an order-independent row commitment (`rowset.rs`). A release
+/// at `1` sorts its read-back and compares bytes, so the two can never verify
+/// each other's runs; the bump makes that a preflight refusal instead of a
+/// read-back mismatch after the whole transfer.
+pub const CATALOG_RENDERING: u32 = 2;
 
 /// Top-level payload describing a PostgreSQL cluster slice for 1:1 restore.
 ///

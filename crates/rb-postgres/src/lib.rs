@@ -16,6 +16,7 @@ mod dest;
 mod immutability;
 mod introspect;
 mod model;
+mod rowset;
 mod source;
 
 use connect::SourcePool;
@@ -32,7 +33,7 @@ use rb_core::channel::{ChunkSink, ChunkSource};
 use rb_core::error::{BackupError, Phase, Result};
 use rb_core::module::{BackupModule, Destination, OverwriteTarget, Source, TargetParams};
 use rb_core::plan::{BackupMode, BackupPlan, Preflight};
-use rb_core::verification::{RestoreEvidence, VerificationReport, VerificationSink};
+use rb_core::verification::{RestoreEvidence, VerificationReport};
 
 /// What to install when the destination cannot provide the exact version of an
 /// extension the source has.
@@ -239,6 +240,7 @@ impl BackupModule for Module {
             table_rows: AtomicU64::new(0),
             derived_rows: AtomicU64::new(0),
             matview_deviations: std::sync::Mutex::new(Vec::new()),
+            row_sets: std::sync::Mutex::new(std::collections::BTreeMap::new()),
         }))
     }
 }
@@ -329,6 +331,9 @@ struct PostgresDestination {
     table_rows: AtomicU64,
     derived_rows: AtomicU64,
     matview_deviations: std::sync::Mutex<Vec<String>>,
+    /// Per item, the row commitment of what arrived, taken while applying and
+    /// held against the read-back in `verify`.
+    row_sets: std::sync::Mutex<std::collections::BTreeMap<u32, rowset::RowSet>>,
 }
 
 #[async_trait]
@@ -354,6 +359,12 @@ impl Destination for PostgresDestination {
     async fn stream_in(&self, plan: &BackupPlan, src: &mut dyn ChunkSource) -> Result<()> {
         let rows = dest::stream_in(&self.params, plan, src).await?;
         self.table_rows.store(rows.table_rows, Ordering::Relaxed);
+        // Poisoning would mean a panic elsewhere; the verifier then finds no
+        // commitment and fails closed, so the value is taken either way.
+        *self
+            .row_sets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = rows.row_sets.clone();
         self.derived_rows
             .store(rows.derived_rows, Ordering::Relaxed);
         *self
@@ -400,7 +411,15 @@ impl Destination for PostgresDestination {
         if let Some(progress) = &progress {
             progress.set_detail("reading the restored tables back");
         }
-        let mut verifier = VerificationSink::new(evidence);
+        // Rows leave the source in heap order and the restored table is read
+        // in its own, so the read-back is held against the row commitment of
+        // what arrived, not against the bytes (`rowset.rs`).
+        let expected = self
+            .row_sets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let mut verifier = rowset::RowSetVerifier::new(evidence, expected);
         // The read-back runs the source path against the destination, on its
         // own read-only pool — it can never reach the source host.
         let read_back = SourcePool::read_back(self.params.clone());
