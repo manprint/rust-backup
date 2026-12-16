@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.5.2
+
+- **mongodb: a collection between 1 GiB and 1 TiB no longer reads as 0 bytes
+  in the plan.** A 4.x server spells `collStats.size` in that range as a
+  `double`; the source read only `int32`/`int64`, so the plan total, progress
+  and ETA left such a collection out and the audit read it with one reader
+  instead of splitting it into `_id` ranges. Every document was still copied
+  and verified — only the estimate was wrong. No wire or plan format change.
+
 ## 1.5.1
 
 - **server: `--udp=false` (`RUST_BACKUP_UDP=false`) now actually forces the

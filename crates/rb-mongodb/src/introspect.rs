@@ -389,17 +389,32 @@ fn first_batch(reply: &Document, what: &str) -> Result<Vec<Document>> {
         .collect())
 }
 
-/// Best-effort on-disk size via `collStats`; `0` when unavailable (e.g. the
-/// command is restricted). Size is informational only (estimate/progress).
+/// Best-effort data size via `collStats`; `0` when unavailable (e.g. the
+/// command is restricted). Size is informational only (estimate/progress, and
+/// how many `_id` ranges the audit splits a collection into).
 async fn coll_size_bytes(db: &ReadOnlyDatabase, coll_name: &str) -> u64 {
     match db.run_command(doc! { "collStats": coll_name }).await {
-        Ok(stats) => stats
-            .get_i64("size")
-            .ok()
-            .or_else(|| stats.get_i32("size").ok().map(i64::from))
-            .map(|v| v.max(0) as u64)
-            .unwrap_or(0),
+        Ok(stats) => stats.get("size").and_then(bson_byte_count).unwrap_or(0),
         Err(_) => 0,
+    }
+}
+
+/// A non-negative byte count from a server reply, whatever numeric type the
+/// server spelled it in.
+///
+/// The server does not keep one type for a size: `appendNumber` (4.x and
+/// older) writes a value below 2^30 as `int32`, one below 2^40 as a `double`,
+/// and only a larger one as `int64`. Reading `int32`/`int64` alone therefore
+/// lost every collection between 1 GiB and 1 TiB — its size read as `0`, and
+/// the plan under-reported the restore by exactly that collection.
+fn bson_byte_count(value: &mongodb::bson::Bson) -> Option<u64> {
+    use mongodb::bson::Bson;
+    match *value {
+        Bson::Int32(v) => Some(u64::try_from(v).unwrap_or(0)),
+        Bson::Int64(v) => Some(u64::try_from(v).unwrap_or(0)),
+        // `as` saturates: NaN → 0, negative → 0, beyond u64 → u64::MAX.
+        Bson::Double(v) if v.is_finite() => Some(v.max(0.0) as u64),
+        _ => None,
     }
 }
 
@@ -517,6 +532,26 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 mod tests {
     use super::*;
     use mongodb::bson::{doc, spec::BinarySubtype, Binary, Bson};
+
+    /// `collStats.size` arrives as `int32`, `double` or `int64` depending on
+    /// its magnitude (a 4.4 server spells 1 GiB..1 TiB as a double). Each must
+    /// read as the same count — a 15 GiB collection once read as `0`.
+    #[test]
+    fn byte_count_reads_every_numeric_spelling_of_collstats_size() {
+        assert_eq!(bson_byte_count(&Bson::Int32(43_651_072)), Some(43_651_072));
+        assert_eq!(
+            bson_byte_count(&Bson::Double(16_590_166_016.0)),
+            Some(16_590_166_016)
+        );
+        assert_eq!(
+            bson_byte_count(&Bson::Int64(2_000_000_000_000)),
+            Some(2_000_000_000_000)
+        );
+        assert_eq!(bson_byte_count(&Bson::Int32(-1)), Some(0));
+        assert_eq!(bson_byte_count(&Bson::Double(-5.0)), Some(0));
+        assert_eq!(bson_byte_count(&Bson::Double(f64::NAN)), None);
+        assert_eq!(bson_byte_count(&Bson::String("1".into())), None);
+    }
 
     /// A key the driver's typed options do not model must reach the plan, or
     /// the destination drops it and the read-back cannot tell.

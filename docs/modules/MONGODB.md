@@ -7,7 +7,11 @@ streaming; it never calls `mongodump`.
 
 The plan captures databases, ordinary collections, collection options, index
 definitions, document/size estimates, and user/role metadata for visibility and
-immutability checks. Restore creates collections, streams BSON documents in
+immutability checks. The size estimate is `collStats.size` (uncompressed data),
+read whatever numeric type the server spells it in — a 4.x server sends a size
+between 1 GiB and 1 TiB as a `double`. It drives the plan total, progress and
+how many `_id` ranges the audit reads in parallel; it never limits what is
+copied. Restore creates collections, streams BSON documents in
 bounded batches, then creates indexes.
 
 Documents travel **raw**: the source forwards each one exactly as the server
