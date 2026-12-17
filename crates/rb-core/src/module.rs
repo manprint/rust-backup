@@ -95,6 +95,35 @@ pub struct SegmentLayout {
     pub bytes: u64,
 }
 
+/// How a progressive source starts its run ([`Source::begin_progressive`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgressiveStart {
+    /// The source fits one plan: the run is the single plan of
+    /// [`Source::analyze`], which every destination understands.
+    Single,
+    /// The source is larger: its segments follow, from
+    /// [`Source::next_segment`], while it is still being listed.
+    Segmented,
+}
+
+/// One segment a progressive source has cut ([`Source::next_segment`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SegmentCut {
+    /// 0-based; the segments of a run come in order, from `0`.
+    pub index: u32,
+    /// The source's listing ended with this segment.
+    pub last: bool,
+    /// Items of the source through this segment, as listed (progress only):
+    /// on the last segment, the whole run's.
+    pub items_through: u64,
+    /// Payload bytes of the source through this segment, likewise.
+    pub bytes_through: u64,
+    /// The run-level fingerprint of every segment up to and including this
+    /// one, measured by the read that cut them — on the last segment, the
+    /// whole run's. [`Source::run_fingerprint_through`] measures it again.
+    pub fingerprint_through: String,
+}
+
 /// Opaque per-target parameter bag (merged from CLI/env/yaml). Each module
 /// deserializes it into its own typed params struct.
 #[derive(Clone, Debug, Default)]
@@ -214,6 +243,56 @@ pub trait Source: Send + Sync {
         Err(BackupError::phase(
             crate::error::Phase::Analyze,
             "this source is not segmented",
+        ))
+    }
+
+    /// Start a progressive run: the source lists itself once, in the
+    /// background, and cuts segments as the listing goes, so the first one
+    /// can be transferred while the rest is still being listed.
+    ///
+    /// The session calls this first, before anything else touches the source,
+    /// and falls back to [`Source::segment_layout`] on `Ok(None)` — the
+    /// default: the source is not progressive. [`ProgressiveStart::Single`]:
+    /// the listing ended within one plan, and the run is the single plan of
+    /// [`Source::analyze`]. [`ProgressiveStart::Segmented`]: the session takes
+    /// the segments from [`Source::next_segment`] and runs each as a segment
+    /// of a laid-out run is run — [`Source::segment_fingerprint`],
+    /// [`Source::analyze_segment`], [`Source::stream_out`] and
+    /// [`Source::segment_fingerprint`] again — preparing the next segment
+    /// while the current one is transferred, so the source must take these
+    /// calls for two segments at once. That preparation runs beside the
+    /// current segment's stages, so it must not report to the run's progress
+    /// line ([`crate::progress::current`]) as a stage of its own.
+    ///
+    /// The segments must partition the source exactly as a layout's do: every
+    /// item in exactly one of them, the last open-ended, whatever the source
+    /// holds when a segment is read. MUST NOT mutate the source.
+    async fn begin_progressive(&self) -> Result<Option<ProgressiveStart>> {
+        Ok(None)
+    }
+
+    /// The next segment of a progressive run, waiting for the listing to cut
+    /// it; `None` once the segment marked [`SegmentCut::last`] was returned.
+    /// The listing runs at most a segment or two ahead of the run, so memory
+    /// stays bounded whatever the source's size. Read-only.
+    async fn next_segment(&self) -> Result<Option<SegmentCut>> {
+        Err(BackupError::phase(
+            crate::error::Phase::Analyze,
+            "this source is not progressive",
+        ))
+    }
+
+    /// The run-level fingerprint of segments `0..=index` of a progressive run,
+    /// the same measurement as [`SegmentCut::fingerprint_through`]: through
+    /// the last segment, the whole source. It may be cheaper than the segment
+    /// fingerprints — each segment's content is audited by
+    /// [`Source::segment_fingerprint`] — but must change with any write to the
+    /// part of the source it covers. Read-only.
+    async fn run_fingerprint_through(&self, index: u32) -> Result<String> {
+        let _ = index;
+        Err(BackupError::phase(
+            crate::error::Phase::Analyze,
+            "this source is not progressive",
         ))
     }
 }
@@ -370,14 +449,24 @@ impl OverwriteTarget {
             crate::plan::human_bytes(plan.estimated_bytes),
             printable(&plan.created_at)
         ));
-        if let Some(segment) = &plan.segment {
-            out.push_str(&format!(
-                "    segment {} of one run: {} item(s), about {} in the whole run; this \
-                 confirmation covers every segment\n",
-                segment.position(),
-                segment.run_items,
-                crate::plan::human_bytes(segment.run_bytes)
-            ));
+        match &plan.segment {
+            Some(segment) if segment.is_progressive() && !segment.last => {
+                out.push_str(&format!(
+                    "    segment {} of one run, whose size the source is still listing; this \
+                     confirmation covers every segment\n",
+                    segment.position(),
+                ));
+            }
+            Some(segment) => {
+                out.push_str(&format!(
+                    "    segment {} of one run: {} item(s), about {} in the whole run; this \
+                     confirmation covers every segment\n",
+                    segment.position(),
+                    segment.run_items,
+                    crate::plan::human_bytes(segment.run_bytes)
+                ));
+            }
+            None => {}
         }
         out.push_str("\n  FOUND ON THE DESTINATION  (preflight)\n");
         for check in preflight.checks.iter().take(CONFIRMATION_CHECKS) {

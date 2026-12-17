@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use futures_util::future::{BoxFuture, Either};
 use futures_util::FutureExt;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::watch;
@@ -23,7 +24,7 @@ use crate::channel::{
 };
 use crate::error::{BackupError, Phase, Result};
 use crate::interrupt;
-use crate::module::{Destination, OverwriteTarget, Source};
+use crate::module::{Destination, OverwriteTarget, ProgressiveStart, SegmentCut, Source};
 use crate::plan::{BackupMode, BackupPlan, PlanSegment, Preflight};
 use crate::progress::{self, Progress, Stage};
 use crate::verification::{RestoreEvidence, VerificationReport};
@@ -302,8 +303,18 @@ enum Audit<'a> {
     Segment {
         index: u32,
         baseline: &'a str,
-        run: Option<&'a str>,
+        run: Option<RunCheck<'a>>,
     },
+}
+
+/// The run-level half of a segment's audit, after the last segment.
+#[derive(Clone, Copy)]
+struct RunCheck<'a> {
+    baseline: &'a str,
+    /// `None`: a laid-out run, measured by [`Source::run_fingerprint`].
+    /// `Some(last)`: a progressive run, measured through its last segment by
+    /// [`Source::run_fingerprint_through`].
+    through: Option<u32>,
 }
 
 impl Audit<'_> {
@@ -328,7 +339,14 @@ async fn audit_now(source: &dyn Source, audit: Audit<'_>) -> Result<()> {
                 Some(index),
             )?;
             match run {
-                Some(run) => same_fingerprint(run, source.run_fingerprint().await, None),
+                Some(RunCheck {
+                    baseline,
+                    through: None,
+                }) => same_fingerprint(baseline, source.run_fingerprint().await, None),
+                Some(RunCheck {
+                    baseline,
+                    through: Some(last),
+                }) => same_fingerprint(baseline, source.run_fingerprint_through(last).await, None),
                 None => Ok(()),
             }
         }
@@ -466,9 +484,20 @@ async fn run_source_scoped(
     } else {
         Stage::Auditing
     });
-    if let Some(layout) = source.segment_layout().await? {
-        if layout.segments > 1 {
-            return run_segmented_source(source, channel, progress, max_rate, layout).await;
+    // A progressive source cuts its segments while it lists itself, so the
+    // first can be transferred before the listing ends; any other source that
+    // may be segmented lays the whole run out first.
+    match source.begin_progressive().await? {
+        Some(ProgressiveStart::Segmented) => {
+            return run_progressive_source(source, channel, progress, max_rate).await;
+        }
+        Some(ProgressiveStart::Single) => {}
+        None => {
+            if let Some(layout) = source.segment_layout().await? {
+                if layout.segments > 1 {
+                    return run_segmented_source(source, channel, progress, max_rate, layout).await;
+                }
+            }
         }
     }
     let fp_before = if hot {
@@ -683,6 +712,7 @@ async fn segmented_source_run(
             count: layout.segments,
             run_items: layout.items,
             run_bytes: layout.bytes,
+            last: false,
         };
         progress.set_segment(Some((index, layout.segments)));
         // The destination is already waiting for the plan: its stream is
@@ -764,7 +794,10 @@ async fn segmented_source_run(
             Some(baseline) => Audit::Segment {
                 index,
                 baseline,
-                run: segment.is_last().then_some(layout.fingerprint.as_str()),
+                run: segment.is_last().then_some(RunCheck {
+                    baseline: layout.fingerprint.as_str(),
+                    through: None,
+                }),
             },
             None => Audit::None,
         };
@@ -810,12 +843,343 @@ async fn segmented_source_run(
     })
 }
 
+/// The source side of a progressive run: segments come from the source's
+/// listing as it goes ([`Source::next_segment`]), each audited, planned,
+/// streamed, verified by the destination and audited again, while the next is
+/// prepared; the whole run is measured again after the last segment.
+///
+/// On a failure path the run-level audit covers every segment the run took
+/// from the source, through the one it failed in: the part of the source the
+/// listing had not handed over yet was never read by the transfer, and there
+/// is no baseline for it.
+async fn run_progressive_source(
+    source: &dyn Source,
+    channel: &dyn DataChannel,
+    progress: &Progress,
+    max_rate: Option<u64>,
+) -> Result<SourceOutcome> {
+    info!(
+        per_segment = crate::module::segment_items(),
+        "the source is larger than one plan: the run is cut into segments of at most {} items \
+         while the source is still being listed, each planned, transferred and verified in turn",
+        crate::module::segment_items()
+    );
+    let mut taken: Option<(u32, String)> = None;
+    let outcome = AssertUnwindSafe(progressive_source_run(
+        source, channel, progress, max_rate, &mut taken,
+    ))
+    .catch_unwind()
+    .await
+    .unwrap_or_else(|payload| Err(panicked(payload)));
+    progress.set_segment(None);
+    let segments =
+        |outcome: &SourceOutcome| outcome.plan.segment.as_ref().map(|segment| segment.count);
+    if source.hot_backup() {
+        // Not audited, on success or failure alike: the source is online.
+        return outcome.inspect(|outcome| {
+            progress.complete();
+            log_hot_backup_verified(&outcome.verification, segments(outcome));
+        });
+    }
+    match outcome {
+        Ok(outcome) => {
+            progress.complete();
+            info!(
+                items = outcome.verification.items_verified,
+                bytes = outcome.verification.bytes_verified,
+                blake3 = %outcome.verification.payload_blake3,
+                detail = %outcome.verification.detail,
+                completion = verification_completion(&outcome.verification),
+                segments = segments(&outcome),
+                "BACKUP VERIFIED: source unchanged; destination read-back matches"
+            );
+            Ok(outcome)
+        }
+        Err(run_error) => {
+            let Some((through, baseline)) = taken else {
+                warn!(
+                    error = %run_error,
+                    "source run failed before its first segment was cut; nothing was \
+                     transferred and there is no baseline to audit against"
+                );
+                return Err(run_error);
+            };
+            let failed_stage = progress.stage();
+            progress.set_stage(Stage::Auditing);
+            let audited = source.run_fingerprint_through(through).await;
+            progress.set_stage(failed_stage);
+            match audited {
+                Ok(fp_after) if fp_after != baseline => Err(BackupError::SourceMutated(format!(
+                    "source fingerprint of segments 1..={} changed during backup ({baseline} \
+                     -> {fp_after})",
+                    u64::from(through) + 1
+                ))),
+                Ok(_) => {
+                    info!(
+                        segments = u64::from(through) + 1,
+                        "source run failed; source verified unchanged through segment {} (the \
+                         part of the source not yet listed was not read by this run)",
+                        u64::from(through) + 1
+                    );
+                    Err(run_error)
+                }
+                Err(audit_error) => {
+                    warn!(
+                        error = %audit_error,
+                        "source run failed and the failure-path immutability audit could not \
+                         run; the source is NOT verified unchanged"
+                    );
+                    Err(run_error)
+                }
+            }
+        }
+    }
+}
+
+/// A segment of a progressive run, cut and prepared: its audit baseline, or
+/// — a hot backup — its plan.
+struct Ready {
+    cut: SegmentCut,
+    prepared: Prepared,
+}
+
+/// The next segment of a progressive run: already prepared, or still being
+/// prepared while the current one is transferred.
+enum Upcoming<'a> {
+    Ready(Result<Ready>),
+    Pending(BoxFuture<'a, Result<Ready>>),
+}
+
+/// Take the next segment from the source and prepare it as
+/// [`segmented_source_run`] prepares a segment: its baseline, or — a hot
+/// backup, which has none — its plan.
+async fn next_ready(source: &dyn Source, hot: bool) -> Result<Ready> {
+    let cut = source.next_segment().await?.ok_or_else(|| {
+        BackupError::phase(
+            Phase::Analyze,
+            "the source's listing ended before the segment it marked last",
+        )
+    })?;
+    let prepared = if hot {
+        Prepared::Plan(Box::new(source.analyze_segment(cut.index).await?))
+    } else {
+        Prepared::Baseline(source.segment_fingerprint(cut.index).await?)
+    };
+    Ok(Ready { cut, prepared })
+}
+
+async fn progressive_source_run(
+    source: &dyn Source,
+    channel: &dyn DataChannel,
+    progress: &Progress,
+    max_rate: Option<u64>,
+    taken: &mut Option<(u32, String)>,
+) -> Result<SourceOutcome> {
+    let run_id = run_id("progressive");
+    let hot = source.hot_backup();
+    if hot {
+        warn!(
+            "hot backup: the source stays online and is not audited for immutability; every \
+             item is copied as it is when it is read, and one found changed or removed by then \
+             is skipped"
+        );
+    }
+    let mut reports = Vec::new();
+    let mut bytes_sent = 0_u64;
+    let mut upcoming = Upcoming::Pending(next_ready(source, hot).boxed());
+    let mut index = 0_u32;
+    loop {
+        progress.set_segment(Some((index, 0)));
+        // As in a laid-out run, the destination waits on its plan stream while
+        // the segment is prepared; here it may also wait for the listing to
+        // reach the segment.
+        progress.begin_work(
+            Stage::Handshake,
+            &format!(
+                "segment {} is cut from the source as it is listed; waiting for the destination \
+                 to connect to the channel and open its plan stream",
+                crate::plan::position(index, 0)
+            ),
+            0,
+            0,
+        );
+        if index == 0 {
+            info!(
+                timeout_secs = plan_exchange_timeout().as_secs(),
+                "waiting for the destination to open the plan stream (start it now; \
+                 RUST_BACKUP_PLAN_TIMEOUT bounds the wait)"
+            );
+        }
+        let awaited = format!(
+            "the destination to open the plan stream of segment {} (is the destination running, \
+             on the same channel and coordinator?)",
+            crate::plan::position(index, 0)
+        );
+        let accept = Box::pin(exchange_timeout(&awaited, channel.accept_stream()));
+        // The segment keeps being prepared while the destination is awaited.
+        let (control, now) = match upcoming {
+            Upcoming::Ready(ready) => (accept.await?, Upcoming::Ready(ready)),
+            Upcoming::Pending(pending) => {
+                match futures_util::future::select(accept, pending).await {
+                    Either::Left((control, pending)) => (control?, Upcoming::Pending(pending)),
+                    Either::Right((ready, accept)) => (accept.await?, Upcoming::Ready(ready)),
+                }
+            }
+        };
+        let mut keepalive = Some({
+            let (read, write) = tokio::io::split(control);
+            (
+                read,
+                PeerProgressForwarder::start(write, progress.clone(), true),
+            )
+        });
+        let ready = match now {
+            Upcoming::Ready(ready) => ready,
+            Upcoming::Pending(pending) => {
+                progress.set_stage(if hot {
+                    Stage::Analyzing
+                } else {
+                    Stage::Auditing
+                });
+                progress.set_detail(&format!(
+                    "waiting for the source listing to cut segment {}",
+                    crate::plan::position(index, 0)
+                ));
+                pending.await
+            }
+        };
+        let control = match keepalive.take() {
+            Some((read, forwarder)) => Some(read.unsplit(forwarder.stop().await?)),
+            None => None,
+        };
+        let ready = ready.and_then(|ready| {
+            if ready.cut.index == index {
+                Ok(ready)
+            } else {
+                Err(BackupError::phase(
+                    Phase::Analyze,
+                    format!(
+                        "the source cut segment {} where segment {} was due",
+                        u64::from(ready.cut.index) + 1,
+                        u64::from(index) + 1
+                    ),
+                ))
+            }
+        });
+        let Ready { cut, prepared } = match ready {
+            Ok(ready) => ready,
+            Err(error) => {
+                if let Some(mut control) = control {
+                    let _ = channel::abort_plan(&mut control, &error.to_string()).await;
+                }
+                return Err(error);
+            }
+        };
+        *taken = Some((cut.index, cut.fingerprint_through.clone()));
+        let count = if cut.last { index.saturating_add(1) } else { 0 };
+        let segment = PlanSegment {
+            run_id: run_id.clone(),
+            index,
+            count,
+            run_items: if cut.last { cut.items_through } else { 0 },
+            run_bytes: if cut.last { cut.bytes_through } else { 0 },
+            last: cut.last,
+        };
+        progress.set_segment(Some((index, count)));
+        let (baseline, analyzed) = match prepared {
+            Prepared::Baseline(baseline) => (Some(baseline), None),
+            Prepared::Plan(plan) => (None, Some(*plan)),
+        };
+        let audit = match baseline.as_deref() {
+            Some(baseline) => Audit::Segment {
+                index,
+                baseline,
+                run: cut.last.then_some(RunCheck {
+                    baseline: cut.fingerprint_through.as_str(),
+                    through: Some(index),
+                }),
+            },
+            None => Audit::None,
+        };
+        let run = source_run(
+            source,
+            channel,
+            progress,
+            max_rate,
+            RunPart {
+                audit,
+                segment: Some(&segment),
+                control,
+                analyzed,
+            },
+        );
+        // The next segment is prepared while this one streams, so the
+        // destination finds its plan ready — or nearly — as soon as it asks.
+        // A failure of this segment drops the preparation; a failed
+        // preparation lets this segment finish and is reported in its turn.
+        let (outcome, next) = if cut.last {
+            (run.await, None)
+        } else {
+            match futures_util::future::select(Box::pin(run), next_ready(source, hot).boxed()).await
+            {
+                Either::Left((outcome, pending)) => (outcome, Some(Upcoming::Pending(pending))),
+                Either::Right((ready, run)) => (run.await, Some(Upcoming::Ready(ready))),
+            }
+        };
+        let outcome = outcome?;
+        if hot {
+            info!(
+                items = outcome.verification.items_verified,
+                bytes = outcome.verification.bytes_verified,
+                skipped = outcome.verification.items_skipped,
+                listed = cut.items_through,
+                "segment {} verified by the destination (hot backup)",
+                segment.position()
+            );
+        } else {
+            info!(
+                items = outcome.verification.items_verified,
+                bytes = outcome.verification.bytes_verified,
+                listed = cut.items_through,
+                "segment {} verified by the destination; segment source unchanged",
+                segment.position()
+            );
+        }
+        bytes_sent = bytes_sent.saturating_add(outcome.bytes_sent);
+        reports.push(outcome.verification);
+        let Some(next) = next else {
+            return Ok(SourceOutcome {
+                plan: outcome.plan,
+                bytes_sent,
+                verification: crate::verification::run_report(&reports),
+            });
+        };
+        upcoming = next;
+        index = index.checked_add(1).ok_or_else(|| {
+            BackupError::phase(Phase::Analyze, "progressive run has too many segments")
+        })?;
+    }
+}
+
 /// A destination that predates segmented runs refuses the first segment —
 /// 1.1 answers `unsupported plan format_version 2`, and a build that does not
 /// skip progress frames on the plan stream `expected Plan frame` — with a
 /// reason that does not say why; this says it.
 fn older_destination_hint(error: BackupError, plan: &BackupPlan) -> BackupError {
     match error {
+        // Checked first: a destination from 1.2 to 1.6 knows segments, but
+        // not a progressive run's, and answers as an older one would.
+        BackupError::PlanRejected(reason)
+            if plan.format_version == crate::plan::PROGRESSIVE_PLAN_FORMAT_VERSION
+                && plan.segment.is_some()
+                && reason.contains("unsupported plan format_version") =>
+        {
+            BackupError::PlanRejected(format!(
+                "{reason} — the destination predates progressive segmented runs: a source \
+                 larger than one plan is segmented while it is listed, which needs rust-backup \
+                 1.7.0 or later on both peers"
+            ))
+        }
         BackupError::PlanRejected(reason)
             if plan.segment.is_some()
                 && (reason.contains("expected Plan frame")
@@ -913,7 +1277,7 @@ async fn source_run(
                 None => source.analyze_segment(segment.index).await,
             };
             plan.map(|mut plan| {
-                plan.format_version = crate::plan::SEGMENTED_PLAN_FORMAT_VERSION;
+                plan.format_version = segment.format_version();
                 plan.segment = Some(segment.clone());
                 plan
             })
@@ -964,6 +1328,10 @@ async fn source_run(
         return Err(error);
     }
     match &plan.segment {
+        // A progressive run's size is known only from its last segment.
+        Some(segment) if segment.is_progressive() && !segment.last => {
+            progress.open_totals(plan.items.len(), plan.estimated_bytes)
+        }
         Some(segment) => progress.set_totals(
             usize::try_from(segment.run_items).unwrap_or(usize::MAX),
             segment.run_bytes,
@@ -1745,9 +2113,8 @@ fn segment_refusal(
             None
         }
         (Some(previous), _) => Some(format!(
-            "expected segment {}/{} of run {} after segment {}, got {}",
-            u64::from(previous.segment.index) + 2,
-            previous.segment.count,
+            "expected segment {} of run {} after segment {}, got {}",
+            previous.segment.next_position(),
             previous.segment.run_id,
             previous.segment.position(),
             match &plan.segment {
@@ -1798,15 +2165,21 @@ where
             .await
         }
         Some(previous) => {
-            let next = format!(
-                "{}/{}",
-                u64::from(previous.segment.index) + 2,
-                previous.segment.count
-            );
-            progress.set_segment(Some((previous.segment.index + 1, previous.segment.count)));
+            let next = previous.segment.next_position();
+            progress.set_segment(Some((
+                previous.segment.index.saturating_add(1),
+                previous.segment.count,
+            )));
             progress.begin_work(
                 Stage::Handshake,
-                &format!("waiting for segment {next}: the source audits and analyzes it"),
+                &if previous.segment.is_progressive() {
+                    format!(
+                        "waiting for segment {next}: the source cuts it from its listing, \
+                         audits and analyzes it"
+                    )
+                } else {
+                    format!("waiting for segment {next}: the source audits and analyzes it")
+                },
                 0,
                 0,
             );
@@ -1847,6 +2220,10 @@ where
     // The control stream carries progress only when it carries no payload.
     let peer_progress = peer_progress && separate_data_streams;
     match &plan.segment {
+        Some(segment) if segment.is_progressive() && !segment.last => {
+            progress.set_segment(Some((segment.index, 0)));
+            progress.open_totals(plan.items.len(), plan.estimated_bytes);
+        }
         Some(segment) => {
             progress.set_segment(Some((segment.index, segment.count)));
             progress.set_totals(
@@ -2877,6 +3254,7 @@ mod segment_hint_tests {
             count: 3,
             run_items: 3,
             run_bytes: 3,
+            last: false,
         };
         let old = || {
             BackupError::PlanRejected(
@@ -2893,5 +3271,30 @@ mod segment_hint_tests {
             &plan(None),
         );
         assert_eq!(other.to_string(), "plan rejected: operator said no");
+    }
+
+    /// A 1.2..=1.6 destination refuses a progressive run's first segment as an
+    /// unknown format; the hint names the release that restores one.
+    #[test]
+    fn a_progressive_runs_refusal_names_1_7_0() {
+        let segment = PlanSegment {
+            run_id: "run".into(),
+            index: 0,
+            count: 0,
+            run_items: 0,
+            run_bytes: 0,
+            last: false,
+        };
+        let mut progressive = plan(Some(segment));
+        progressive.format_version = crate::plan::PROGRESSIVE_PLAN_FORMAT_VERSION;
+        // As 1.6.1 words it.
+        let refusal = BackupError::PlanRejected(
+            "unsupported plan format_version 3 for a segmented plan (this build understands 1 \
+             for a single plan and 2 for a segment of a segmented run)"
+                .into(),
+        );
+        let hinted = older_destination_hint(refusal, &progressive).to_string();
+        assert!(hinted.contains("1.7.0 or later on both peers"), "{hinted}");
+        assert!(!hinted.contains("1.2.0"), "{hinted}");
     }
 }

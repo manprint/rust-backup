@@ -3,14 +3,14 @@
 //! one after the other, and the run is audited as a whole at the end.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use rb_core::channel::{ChunkEvent, ChunkSink, ChunkSource, DataChannel, DuplexStream};
 use rb_core::error::{BackupError, Phase, Result};
-use rb_core::module::{Destination, SegmentLayout, Source};
+use rb_core::module::{Destination, ProgressiveStart, SegmentCut, SegmentLayout, Source};
 use rb_core::plan::{BackupMode, BackupPlan, IntegritySpec, PlanItem, Preflight};
 use rb_core::progress::Progress;
 use rb_core::session;
@@ -83,6 +83,16 @@ struct SegSource {
     /// Items the source gives up (changed while read); an odd id after one
     /// chunk of it has been sent.
     skip: BTreeSet<u32>,
+    /// Cut the run progressively ([`Source::begin_progressive`]).
+    progressive: bool,
+    /// The next segment a progressive listing cuts.
+    cut_next: AtomicU32,
+    /// The progressive listing fails where it would cut this segment.
+    failing_cut: Option<u32>,
+    /// The segments each run fingerprint through a segment was read for.
+    through_reads: Mutex<Vec<u32>>,
+    /// Every segment fingerprint, in order, as `fp<index>#<read>`.
+    events: Mutex<Vec<String>>,
 }
 
 impl SegSource {
@@ -98,7 +108,23 @@ impl SegSource {
             slow: Duration::ZERO,
             hot: false,
             skip: BTreeSet::new(),
+            progressive: false,
+            cut_next: AtomicU32::new(0),
+            failing_cut: None,
+            through_reads: Mutex::new(Vec::new()),
+            events: Mutex::new(Vec::new()),
         }
+    }
+
+    fn progressive(items: u32, per_segment: u32) -> Self {
+        Self {
+            progressive: true,
+            ..Self::new(items, per_segment)
+        }
+    }
+
+    fn bytes_through(&self, last_id: u32) -> u64 {
+        (1..=last_id).map(|id| item_bytes(id).len() as u64).sum()
     }
 
     fn segments(&self) -> u32 {
@@ -196,6 +222,10 @@ impl Source for SegSource {
         let mut reads = self.reads.lock().unwrap();
         let count = reads.entry(index).or_default();
         *count += 1;
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("fp{index}#{count}"));
         Ok(if self.drifting_segment == Some(index) && *count > 1 {
             format!("seg-{index}-changed")
         } else {
@@ -213,6 +243,46 @@ impl Source for SegSource {
         let first = index * self.per_segment + 1;
         let last = ((index + 1) * self.per_segment).min(self.items);
         Ok(self.plan(first..=last))
+    }
+
+    async fn begin_progressive(&self) -> Result<Option<ProgressiveStart>> {
+        Ok(match (self.progressive, self.items <= self.per_segment) {
+            (false, _) => None,
+            (true, true) => Some(ProgressiveStart::Single),
+            (true, false) => Some(ProgressiveStart::Segmented),
+        })
+    }
+
+    async fn next_segment(&self) -> Result<Option<SegmentCut>> {
+        let index = self.cut_next.fetch_add(1, Ordering::SeqCst);
+        if index >= self.segments() {
+            return Ok(None);
+        }
+        if self.failing_cut == Some(index) {
+            return Err(BackupError::phase(
+                Phase::Analyze,
+                format!("listing broke before segment {index}"),
+            ));
+        }
+        let last_id = ((index + 1) * self.per_segment).min(self.items);
+        Ok(Some(SegmentCut {
+            index,
+            last: index + 1 == self.segments(),
+            items_through: u64::from(last_id),
+            bytes_through: self.bytes_through(last_id),
+            fingerprint_through: format!("through-{index}"),
+        }))
+    }
+
+    async fn run_fingerprint_through(&self, index: u32) -> Result<String> {
+        assert!(!self.hot, "a hot backup is never fingerprinted");
+        self.through_reads.lock().unwrap().push(index);
+        self.run_reads.fetch_add(1, Ordering::SeqCst);
+        Ok(if self.drifting_run {
+            format!("through-{index}-changed")
+        } else {
+            format!("through-{index}")
+        })
     }
 }
 
@@ -599,4 +669,224 @@ async fn a_hot_segmented_run_needs_the_destinations_consent() {
         "{restored:?}"
     );
     assert!(dest.received.lock().unwrap().is_empty());
+}
+
+/// A progressive run: the segments come from the source's listing as it goes,
+/// so none but the last knows the run's size. Each is planned in format 3,
+/// in order, the last one closing the run with its count and totals; every
+/// item is restored once, and the whole run is measured again after the last
+/// segment, through it.
+#[tokio::test]
+async fn a_progressive_run_restores_every_segment_in_order() {
+    for carriers in [1, 4] {
+        let source = Arc::new(SegSource::progressive(7, 3));
+        let dest = Arc::new(SegDest::default());
+        let channel = PairingChannel::new(carriers);
+        let (source_channel, source_view) = (Arc::clone(&channel), Arc::clone(&source));
+        let source_task = tokio::spawn(async move {
+            session::run_source(&*source_view, &*source_channel, &Progress::default()).await
+        });
+        let restored =
+            session::run_destination(&*dest, &*channel, &Progress::default(), &mut |_| true).await;
+        let outcome = source_task
+            .await
+            .unwrap()
+            .expect("the progressive run succeeds");
+        let last = restored.expect("the destination restores every segment");
+
+        let plans = dest.plans.lock().unwrap().clone();
+        assert_eq!(plans.len(), 3, "carriers={carriers}");
+        let run_id = plans[0].segment.as_ref().unwrap().run_id.clone();
+        for (index, plan) in plans.iter().enumerate() {
+            let segment = plan.segment.as_ref().expect("every plan is a segment");
+            assert_eq!(segment.index as usize, index);
+            assert_eq!(segment.run_id, run_id);
+            assert_eq!(
+                plan.format_version,
+                rb_core::plan::PROGRESSIVE_PLAN_FORMAT_VERSION
+            );
+            if index < 2 {
+                assert!(!segment.last);
+                assert_eq!(
+                    (segment.count, segment.run_items, segment.run_bytes),
+                    (0, 0, 0)
+                );
+            } else {
+                assert!(segment.last);
+                assert_eq!(segment.count, 3);
+                assert_eq!(segment.run_items, 7);
+                assert_eq!(segment.run_bytes, source.bytes_through(7));
+            }
+        }
+        assert!(last.segment.as_ref().unwrap().last);
+        assert_eq!(dest.received.lock().unwrap().len(), 7);
+        assert_eq!(outcome.verification.items_verified, 7);
+        assert_eq!(outcome.bytes_sent, source.bytes_through(7));
+        assert!(outcome.verification.detail.starts_with("3 segments"));
+        // Measured as a run once, after the last segment, through it.
+        assert_eq!(*source.through_reads.lock().unwrap(), vec![2]);
+        // Every segment fingerprinted before and after its transfer.
+        let reads = source.reads.lock().unwrap().clone();
+        assert_eq!(reads, BTreeMap::from([(0, 2), (1, 2), (2, 2)]));
+    }
+}
+
+/// The next segment is cut and audited while the current one is transferred:
+/// its baseline is read before the current segment's closing audit.
+#[tokio::test]
+async fn a_progressive_run_prepares_the_next_segment_ahead() {
+    let source = SegSource::progressive(7, 3);
+    let source = Arc::new(source);
+    let dest = Arc::new(SegDest::default());
+    let channel = PairingChannel::new(1);
+    let (source_channel, source_view) = (Arc::clone(&channel), Arc::clone(&source));
+    let source_task = tokio::spawn(async move {
+        session::run_source(&*source_view, &*source_channel, &Progress::default()).await
+    });
+    session::run_destination(&*dest, &*channel, &Progress::default(), &mut |_| true)
+        .await
+        .expect("restored");
+    source_task.await.unwrap().expect("the run succeeds");
+    let events = source.events.lock().unwrap().clone();
+    let at = |event: &str| {
+        events
+            .iter()
+            .position(|seen| seen == event)
+            .unwrap_or_else(|| panic!("{event} missing from {events:?}"))
+    };
+    assert!(at("fp1#1") < at("fp0#2"), "{events:?}");
+    assert!(at("fp2#1") < at("fp1#2"), "{events:?}");
+}
+
+/// A progressive run fits one plan when the listing ends within it: an
+/// ordinary single plan every destination takes.
+#[tokio::test]
+async fn a_progressive_run_that_fits_one_plan_is_a_single_plan() {
+    let dest = Arc::new(SegDest::default());
+    let (source, restored) = run(SegSource::progressive(3, 5), Arc::clone(&dest), 1).await;
+    source.expect("the run succeeds");
+    let plan = restored.expect("the destination restores it");
+    assert!(plan.segment.is_none());
+    assert_eq!(plan.format_version, rb_core::plan::PLAN_FORMAT_VERSION);
+}
+
+/// A write anywhere in the source, found by the run's measure through its
+/// last segment, fails a progressive run as a source mutation.
+#[tokio::test]
+async fn a_progressive_run_that_changed_is_a_source_mutation() {
+    let mut source = SegSource::progressive(7, 3);
+    source.drifting_run = true;
+    let dest = Arc::new(SegDest::default());
+    let (source, restored) = run(source, Arc::clone(&dest), 4).await;
+    assert!(
+        matches!(source, Err(BackupError::SourceMutated(_))),
+        "{source:?}"
+    );
+    restored.expect_err("the destination does not certify the run");
+}
+
+/// A segment that changed while streamed fails a progressive run too, and
+/// the failure-path audit measures the run through the segments it took.
+#[tokio::test]
+async fn a_progressive_segment_that_changes_is_a_source_mutation() {
+    let mut source = SegSource::progressive(7, 3);
+    source.drifting_segment = Some(1);
+    let source = Arc::new(source);
+    let dest = Arc::new(SegDest::default());
+    let channel = PairingChannel::new(1);
+    let (source_channel, source_view) = (Arc::clone(&channel), Arc::clone(&source));
+    let source_task = tokio::spawn(async move {
+        session::run_source(&*source_view, &*source_channel, &Progress::default()).await
+    });
+    let restored =
+        session::run_destination(&*dest, &*channel, &Progress::default(), &mut |_| true).await;
+    let outcome = source_task.await.unwrap();
+    assert!(
+        matches!(outcome, Err(BackupError::SourceMutated(_))),
+        "{outcome:?}"
+    );
+    restored.expect_err("the destination does not certify the run");
+    assert_eq!(
+        dest.plans.lock().unwrap().len(),
+        2,
+        "segment 3 never planned"
+    );
+    assert_eq!(*source.through_reads.lock().unwrap(), vec![1]);
+}
+
+/// A listing that fails part-way ends the run with its reason on both peers;
+/// what was taken from the source is still audited, and nothing past it.
+#[tokio::test]
+async fn a_progressive_listing_that_fails_midway_ends_the_run_with_its_reason() {
+    let mut source = SegSource::progressive(10, 3);
+    source.failing_cut = Some(2);
+    let source = Arc::new(source);
+    let dest = Arc::new(SegDest::default());
+    let channel = PairingChannel::new(1);
+    let (source_channel, source_view) = (Arc::clone(&channel), Arc::clone(&source));
+    let source_task = tokio::spawn(async move {
+        session::run_source(&*source_view, &*source_channel, &Progress::default()).await
+    });
+    let restored =
+        session::run_destination(&*dest, &*channel, &Progress::default(), &mut |_| true).await;
+    let error = source_task.await.unwrap().expect_err("the source fails");
+    assert!(
+        error.to_string().contains("listing broke before segment 2"),
+        "{error}"
+    );
+    let dest_error = restored.expect_err("the destination fails");
+    assert!(
+        dest_error
+            .to_string()
+            .contains("listing broke before segment 2"),
+        "{dest_error}"
+    );
+    assert_eq!(dest.plans.lock().unwrap().len(), 2);
+    assert_eq!(*source.through_reads.lock().unwrap(), vec![1]);
+}
+
+/// A hot progressive run is never fingerprinted, and skips what changed.
+#[tokio::test]
+async fn a_hot_progressive_run_is_never_audited() {
+    let mut source = hot_source(7, 3, &[5]);
+    source.progressive = true;
+    let source = Arc::new(source);
+    let dest = hot_dest();
+    let channel = PairingChannel::new(4);
+    let (source_channel, source_view) = (Arc::clone(&channel), Arc::clone(&source));
+    let source_task = tokio::spawn(async move {
+        session::run_source(&*source_view, &*source_channel, &Progress::default()).await
+    });
+    let restored =
+        session::run_destination(&*dest, &*channel, &Progress::default(), &mut |_| true).await;
+    let outcome = source_task.await.unwrap().expect("the hot run succeeds");
+    let plan = restored.expect("restored");
+    assert_eq!(plan.mode, BackupMode::HotSnapshot);
+    assert!(source.reads.lock().unwrap().is_empty());
+    assert_eq!(source.run_reads.load(Ordering::SeqCst), 0);
+    assert_eq!(outcome.verification.items_skipped, 1);
+    assert_eq!(outcome.verification.items_verified, 6);
+}
+
+/// While the run's size is unknown the progress line says so: `k/?`.
+#[tokio::test]
+async fn a_progressive_run_shows_an_open_segment_count() {
+    let source = SegSource::progressive(7, 3);
+    let channel = PairingChannel::new(1);
+    let progress = Progress::default();
+    let watched = progress.clone();
+    let task =
+        tokio::spawn(async move { session::run_source(&source, &*channel, &progress).await });
+    let mut waited = Duration::ZERO;
+    while watched.stage() != rb_core::progress::Stage::Handshake {
+        assert!(
+            waited < Duration::from_secs(5),
+            "never reached the handshake"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        waited += Duration::from_millis(10);
+    }
+    let line = watched.snapshot().render(0, 1.0);
+    assert!(line.starts_with("[segment 1/?] handshake"), "{line}");
+    task.abort();
 }

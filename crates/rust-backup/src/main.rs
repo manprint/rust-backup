@@ -818,7 +818,51 @@ async fn print_plan(reg: &ModuleRegistry, a: &PlanArgs) -> anyhow::Result<()> {
     refuse_unsupported_hot_backup(&m, &params)?;
     let src = m.open_source(&params).await.map_err(anyhow::Error::new)?;
     // A source larger than one plan is shown as the run would cut it: every
-    // segment's plan, each refused exactly as the run would refuse it.
+    // segment's plan, each refused exactly as the run would refuse it. A
+    // progressive source prints each segment as its listing cuts it.
+    match src.begin_progressive().await.map_err(anyhow::Error::new)? {
+        Some(rb_core::module::ProgressiveStart::Segmented) => {
+            println!(
+                "Segmented run: segments of at most {} items, cut while the source is listed, \
+                 each planned, transferred and verified in turn\n",
+                rb_core::module::segment_items()
+            );
+            while let Some(cut) = src.next_segment().await.map_err(anyhow::Error::new)? {
+                let plan = src
+                    .analyze_segment(cut.index)
+                    .await
+                    .map_err(anyhow::Error::new)?;
+                rb_core::channel::validate_plan_bounds(&plan).map_err(anyhow::Error::new)?;
+                let count = if cut.last {
+                    cut.index.saturating_add(1)
+                } else {
+                    0
+                };
+                println!(
+                    "Segment {} ({} items listed so far)\n{}",
+                    rb_core::plan::position(cut.index, count),
+                    cut.items_through,
+                    plan.render()
+                );
+                if cut.last {
+                    println!(
+                        "Segmented run: {} items, {} in {} segments",
+                        cut.items_through,
+                        rb_core::plan::human_bytes(cut.bytes_through),
+                        count
+                    );
+                }
+            }
+            return Ok(());
+        }
+        Some(rb_core::module::ProgressiveStart::Single) => {
+            let plan = src.analyze().await.map_err(anyhow::Error::new)?;
+            rb_core::channel::validate_plan_bounds(&plan).map_err(anyhow::Error::new)?;
+            println!("{}", plan.render());
+            return Ok(());
+        }
+        None => {}
+    }
     let layout = src.segment_layout().await.map_err(anyhow::Error::new)?;
     if let Some(layout) = layout.filter(|layout| layout.segments > 1) {
         println!(

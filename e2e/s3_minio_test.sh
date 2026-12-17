@@ -18,7 +18,7 @@ dst_pid=
 cleanup() {
   status=$?
   if [[ $status -ne 0 ]]; then
-    for log in server source destination overwrite-source overwrite-destination abort-source abort-destination lp-source lp-destination seg-source seg-destination lo-source lo-destination loseg-source loseg-destination lotag-source lotag-destination; do
+    for log in server source destination overwrite-source overwrite-destination abort-source abort-destination lp-source lp-destination seg-source seg-destination lo-source lo-destination loseg-source loseg-destination lotag-source lotag-destination oldpeer-source oldpeer-destination; do
       printf -- '--- %s log ---\n' "$log" >&2
       sed -n '1,240p' "$work/$log.log" >&2 2>/dev/null || true
     done
@@ -229,7 +229,10 @@ dst_pid=$!
 wait "$source_pid"
 wait "$dst_pid"
 rb_assert_formal_verification "$work/seg-source.log" "$work/seg-destination.log"
-grep -Eq 'the run is cut into [0-9]+ segments' "$work/seg-source.log"
+# Progressive (1.7.0): the segments are cut while the bucket is listed, and
+# the first one is under way before the listing ends.
+grep -q 'the run is cut into segments of at most 2 items while the source is still being listed' "$work/seg-source.log"
+grep -q 'S3 segment 1/? cut from the listing' "$work/seg-source.log"
 grep -q 'segments, each verified' "$work/seg-destination.log"
 mc diff --quiet src/source/in/ dst/destination/seg/
 after_seg=$(mc ls --recursive --json src/source | sort)
@@ -307,7 +310,9 @@ dst_pid=$!
 wait "$source_pid"
 wait "$dst_pid"
 rb_assert_formal_verification "$work/loseg-source.log" "$work/loseg-destination.log"
-grep -Eq 'the run is cut into [0-9]+ segments' "$work/loseg-source.log"
+grep -q 'the run is cut into segments of at most 2 items while the source is still being listed' "$work/loseg-source.log"
+# A segment's plan and baseline come from the listing that cut it.
+grep -q 'S3 catalog taken from the listing' "$work/loseg-source.log"
 mc diff --quiet src/source/in/ dst/destination/loseg/
 mc stat --json dst/destination/loseg/nested/hello.txt | grep -q 'rust-backup-e2e'
 after_loseg=$(mc ls --recursive --json src/source | sort)
@@ -337,4 +342,39 @@ if grep -q 'RESTORE VERIFIED' "$work/lotag-destination.log"; then
 fi
 printf 'PASS T-S3-LISTING-REFUSE\n'
 
-printf 'S3 MinIO e2e passed (metadata/policy/key-set read-back, SSE-S3 preserved, overwrite cleanup, multipart abort cleanup, source immutability, least-privilege run with server-side trace, segmented run, listing-only plan with in-stream headers)\n'
+# T-S3-PROGRESSIVE-OLD-PEER: a progressive segmented run (plan format 3) meets
+# a 1.6.1 destination, which knows segments but not a progressive run's. It
+# refuses the first segment at its preflight, writes nothing, and the source
+# names the release both peers need. RB_E2E_OLD_IMAGE overrides the image; an
+# image that cannot be pulled skips the test rather than failing it.
+old_image=${RB_E2E_OLD_IMAGE:-ghcr.io/manprint/rust-backup:1.6.1}
+if docker pull -q "$old_image" >/dev/null 2>&1; then
+  source_pid='' dst_pid=''
+  (
+    export RUST_BACKUP_ACCESS_KEY=rb-ro RUST_BACKUP_SECRET_KEY="$RB_RO_SECRET"
+    export RUST_BACKUP_TEST_SEGMENT_ITEMS=2
+    exec "$RB_E2E_BIN" s3 source --to 127.0.0.1:7840 --channel minio-oldpeer --no-udp --bucket source --prefix in/ --endpoint http://127.0.0.1:19000 --path-style >"$work/oldpeer-source.log" 2>&1
+  ) &
+  source_pid=$!
+  sleep 1
+  old_peer=rb-s3-oldpeer-$$
+  containers+=("$old_peer")
+  set +e
+  docker run --name "$old_peer" --network host "$old_image" s3 destination --to 127.0.0.1:7840 --channel minio-oldpeer --no-udp --yes --bucket destination --prefix oldpeer/ --endpoint http://127.0.0.1:19001 --access-key minioadmin --secret-key minioadmin --path-style >"$work/oldpeer-destination.log" 2>&1
+  oldpeer_destination_rc=$?
+  wait "$source_pid"; oldpeer_source_rc=$?
+  set -e
+  source_pid=''
+  [[ $oldpeer_source_rc -ne 0 && $oldpeer_destination_rc -ne 0 ]]
+  grep -q 'unsupported plan format_version 3' "$work/oldpeer-destination.log"
+  grep -q 'needs rust-backup 1.7.0 or later on both peers' "$work/oldpeer-source.log"
+  if [[ -n $(mc ls --recursive dst/destination/oldpeer/ 2>/dev/null) ]]; then
+    echo 'a 1.6.1 destination wrote part of a progressive run' >&2
+    exit 1
+  fi
+  printf 'PASS T-S3-PROGRESSIVE-OLD-PEER\n'
+else
+  printf 'SKIP T-S3-PROGRESSIVE-OLD-PEER: %s cannot be pulled\n' "$old_image"
+fi
+
+printf 'S3 MinIO e2e passed (metadata/policy/key-set read-back, SSE-S3 preserved, overwrite cleanup, multipart abort cleanup, source immutability, least-privilege run with server-side trace, progressive segmented run, listing-only plan with in-stream headers, old-peer refusal)\n'

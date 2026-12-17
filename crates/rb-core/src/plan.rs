@@ -20,6 +20,15 @@ pub const PLAN_FORMAT_VERSION: u16 = 1;
 /// still restores on an older destination.
 pub const SEGMENTED_PLAN_FORMAT_VERSION: u16 = 2;
 
+/// Format version of a plan that is one segment of a *progressive* segmented
+/// run (1.7.0): the source cuts its segments while it is still listing itself,
+/// so a segment does not know how many follow it. Every segment but the last
+/// has `count == 0` and no run totals; the last says it is
+/// ([`PlanSegment::last`]) and carries the count and the totals. A build that
+/// predates progressive runs refuses such a plan at its preflight, before it
+/// writes anything: it would otherwise wait for a segment count it never gets.
+pub const PROGRESSIVE_PLAN_FORMAT_VERSION: u16 = 3;
+
 /// The most segments one run may have: at [`crate::module::SEGMENT_ITEMS`]
 /// items each, five hundred million items. The destination keeps one small
 /// report per segment until the run ends.
@@ -36,6 +45,12 @@ pub const MAX_RUN_ID_BYTES: usize = 128;
 /// channel. The destination restores and verifies each before the next is
 /// sent; the source audits each segment before and after, and the whole run
 /// once more after the last one.
+///
+/// Two shapes. A run laid out up front ([`SEGMENTED_PLAN_FORMAT_VERSION`])
+/// knows its count and totals from its first segment. A progressive run
+/// ([`PROGRESSIVE_PLAN_FORMAT_VERSION`]) is cut while the source is still
+/// being listed: `count`, `run_items` and `run_bytes` are `0` until the last
+/// segment, which sets [`PlanSegment::last`] and carries all three.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct PlanSegment {
     /// The same for every segment of one run, and different from another
@@ -43,33 +58,82 @@ pub struct PlanSegment {
     pub run_id: String,
     /// 0-based position of this segment.
     pub index: u32,
-    /// How many segments the run has.
+    /// How many segments the run has; `0` on a progressive run's segments
+    /// before the last.
     pub count: u32,
     /// Plan items of the whole run, as the source counted them when it cut the
-    /// segments (progress only; each segment is checked on its own).
+    /// segments (progress only; each segment is checked on its own); `0` on a
+    /// progressive run's segments before the last.
     pub run_items: u64,
     /// Payload bytes of the whole run, likewise.
     pub run_bytes: u64,
+    /// A progressive run's last segment. Never set in a run laid out up front,
+    /// whose `count` says where it ends; omitted from the wire when unset, so
+    /// such a segment serializes as it always did.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub last: bool,
 }
 
 impl PlanSegment {
+    /// Whether this segment belongs to a progressive run.
+    pub fn is_progressive(&self) -> bool {
+        self.last || self.count == 0
+    }
+
+    /// The plan format a segment of this shape travels in.
+    pub fn format_version(&self) -> u16 {
+        if self.is_progressive() {
+            PROGRESSIVE_PLAN_FORMAT_VERSION
+        } else {
+            SEGMENTED_PLAN_FORMAT_VERSION
+        }
+    }
+
     /// Whether this is the run's last segment.
     pub fn is_last(&self) -> bool {
-        self.index.saturating_add(1) == self.count
+        self.last || (self.count != 0 && self.index.saturating_add(1) == self.count)
     }
 
     /// Whether `next` is the segment that follows this one in the same run.
+    ///
+    /// In a run laid out up front every segment repeats the count and totals.
+    /// In a progressive run every segment but the last has none, and only the
+    /// last may carry them.
     pub fn is_followed_by(&self, next: &PlanSegment) -> bool {
-        next.run_id == self.run_id
-            && next.count == self.count
-            && next.run_items == self.run_items
-            && next.run_bytes == self.run_bytes
-            && Some(next.index) == self.index.checked_add(1)
+        if self.is_last()
+            || next.run_id != self.run_id
+            || Some(next.index) != self.index.checked_add(1)
+        {
+            return false;
+        }
+        if self.is_progressive() {
+            next.is_progressive() && (next.last || (next.run_items == 0 && next.run_bytes == 0))
+        } else {
+            !next.is_progressive()
+                && next.count == self.count
+                && next.run_items == self.run_items
+                && next.run_bytes == self.run_bytes
+        }
     }
 
-    /// `k/N`, 1-based, for the operator.
+    /// `k/N`, 1-based, for the operator; `k/?` while a progressive run does
+    /// not know its count yet.
     pub fn position(&self) -> String {
-        format!("{}/{}", u64::from(self.index) + 1, self.count)
+        position(self.index, self.count)
+    }
+
+    /// The position of the segment after this one.
+    pub fn next_position(&self) -> String {
+        position(self.index.saturating_add(1), self.count)
+    }
+}
+
+/// `k/N` for 0-based segment `index` of `count`, `k/?` when `count` is `0`.
+pub fn position(index: u32, count: u32) -> String {
+    if count == 0 {
+        format!("{}/?", u64::from(index) + 1)
+    } else {
+        format!("{}/{count}", u64::from(index) + 1)
     }
 }
 
@@ -186,13 +250,22 @@ impl BackupPlan {
             printable(&self.created_at)
         ));
         out.push_str(&format!("  {}\n", printable(&self.source_summary)));
-        if let Some(segment) = &self.segment {
-            out.push_str(&format!(
-                "  segment {} of one run: {} item(s), about {} in the whole run\n",
-                segment.position(),
-                segment.run_items,
-                human_bytes(segment.run_bytes)
-            ));
+        match &self.segment {
+            Some(segment) if segment.is_progressive() && !segment.last => {
+                out.push_str(&format!(
+                    "  segment {} of one run, cut while the source is still being listed\n",
+                    segment.position(),
+                ));
+            }
+            Some(segment) => {
+                out.push_str(&format!(
+                    "  segment {} of one run: {} item(s), about {} in the whole run\n",
+                    segment.position(),
+                    segment.run_items,
+                    human_bytes(segment.run_bytes)
+                ));
+            }
+            None => {}
         }
         out.push_str(&format!(
             "  items: {}   estimated: {}   integrity: {}\n",

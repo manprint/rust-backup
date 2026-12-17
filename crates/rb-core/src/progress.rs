@@ -111,7 +111,8 @@ struct Inner {
     /// than the run moves on still sees that the plan was ready.
     plan_ready: AtomicBool,
     /// The segment of a segmented run in progress, as `(index + 1, count)`;
-    /// `(0, 0)` outside one.
+    /// `(0, 0)` outside one. `count` is `0` while a progressive run does not
+    /// know it yet.
     segment: Mutex<(u32, u32)>,
 }
 
@@ -131,7 +132,8 @@ pub struct Snapshot {
     pub work_bytes_total: u64,
     pub detail: String,
     pub peer: Option<String>,
-    /// `(k, N)`: the run is in segment `k` of `N` of a segmented run.
+    /// `(k, N)`: the run is in segment `k` of `N` of a segmented run; `N` is
+    /// `0` while a progressive run does not know its count yet.
     pub segment: Option<(u32, u32)>,
 }
 
@@ -152,12 +154,22 @@ impl Snapshot {
     /// caller measured; `stage_secs` is how long the current stage has run.
     pub fn render(&self, rate: u64, stage_secs: f64) -> String {
         match self.segment {
+            Some((index, 0)) => format!(
+                "[segment {index}/?] {}",
+                self.render_stage(rate, stage_secs)
+            ),
             Some((index, count)) => format!(
                 "[segment {index}/{count}] {}",
                 self.render_stage(rate, stage_secs)
             ),
             None => self.render_stage(rate, stage_secs),
         }
+    }
+
+    /// Whether the item and byte totals are only what is known so far: a
+    /// progressive run's segments before the last, whose count is not known.
+    pub fn totals_open(&self) -> bool {
+        matches!(self.segment, Some((_, 0)))
     }
 
     fn render_stage(&self, rate: u64, stage_secs: f64) -> String {
@@ -194,7 +206,12 @@ impl Snapshot {
                 }
             }
             Stage::Analyzing => {
-                format!("analyze: reading the source and building the plan, {since}")
+                let what = if self.detail.is_empty() {
+                    "reading the source and building the plan"
+                } else {
+                    self.detail.as_str()
+                };
+                format!("analyze: {what}, {since}")
             }
             Stage::Handshake => {
                 let what = if self.detail.is_empty() {
@@ -276,6 +293,18 @@ impl Snapshot {
 }
 
 fn transfer_counts(snapshot: &Snapshot, rate: u64, estimate_mark: &str) -> String {
+    if snapshot.totals_open() {
+        // Totals so far: more segments are still being cut from the source,
+        // so a percentage would only measure the segments known yet.
+        return format!(
+            "items {}/{}+  {}/{}+  {}/s",
+            snapshot.items_done,
+            snapshot.items_total,
+            human_bytes(snapshot.bytes_done),
+            human_bytes(snapshot.bytes_total),
+            human_bytes(rate),
+        );
+    }
     format!(
         "items {}/{}  {}/{estimate_mark}{}  ({:.1}%)  {}/s",
         snapshot.items_done,
@@ -325,6 +354,17 @@ impl Progress {
     pub fn set_totals(&self, items_total: usize, bytes_total: u64) {
         self.inner.items_total.store(items_total, Ordering::Relaxed);
         self.inner.bytes_total.store(bytes_total, Ordering::Relaxed);
+    }
+
+    /// Totals for a segment of a progressive run that does not know its size
+    /// yet: what is done so far plus this segment's `items` and `bytes`.
+    pub fn open_totals(&self, items: usize, bytes: u64) {
+        let items_done = self.inner.items_done.load(Ordering::Relaxed);
+        let bytes_done = self.inner.bytes_done.load(Ordering::Relaxed);
+        self.set_totals(
+            items_done.saturating_add(items),
+            bytes_done.saturating_add(bytes),
+        );
     }
 
     /// Record `n` transferred payload bytes.
@@ -433,12 +473,13 @@ impl Progress {
                 .lock()
                 .ok()
                 .map(|segment| *segment)
-                .filter(|(_, count)| *count > 0),
+                .filter(|(index, _)| *index > 0),
         }
     }
 
-    /// Enter segment `index` (0-based) of `count`, or leave segmented mode
-    /// with `None`. Every rendered line then names the segment.
+    /// Enter segment `index` (0-based) of `count` (`0`: not known yet), or
+    /// leave segmented mode with `None`. Every rendered line then names the
+    /// segment.
     pub fn set_segment(&self, segment: Option<(u32, u32)>) {
         if let Ok(mut current) = self.inner.segment.lock() {
             *current = segment.map_or((0, 0), |(index, count)| (index.saturating_add(1), count));

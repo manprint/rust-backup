@@ -36,6 +36,7 @@ use rb_core::wire::CHUNK_SIZE;
 
 mod headed;
 mod listing;
+mod progressive;
 mod source;
 
 use source::S3Source;

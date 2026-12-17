@@ -873,20 +873,46 @@ fn received_plan(frame: Option<ControlFrame>) -> Result<ReceivedPlan> {
 
 /// The plan's `format_version` must be one this build understands, and match
 /// what the plan is: [`crate::plan::PLAN_FORMAT_VERSION`] for a single plan,
-/// [`crate::plan::SEGMENTED_PLAN_FORMAT_VERSION`] for a segment of a segmented
-/// run, whose position must make sense on its own.
+/// [`crate::plan::SEGMENTED_PLAN_FORMAT_VERSION`] for a segment of a run laid
+/// out up front, [`crate::plan::PROGRESSIVE_PLAN_FORMAT_VERSION`] for a segment
+/// of a progressive run; a segment's position must make sense on its own.
 pub fn validate_plan_format(plan: &crate::plan::BackupPlan) -> Result<()> {
     use crate::plan::{
-        MAX_RUN_ID_BYTES, MAX_RUN_SEGMENTS, PLAN_FORMAT_VERSION, SEGMENTED_PLAN_FORMAT_VERSION,
+        MAX_RUN_ID_BYTES, MAX_RUN_SEGMENTS, PLAN_FORMAT_VERSION, PROGRESSIVE_PLAN_FORMAT_VERSION,
+        SEGMENTED_PLAN_FORMAT_VERSION,
+    };
+    let run_id_ok = |segment: &crate::plan::PlanSegment| {
+        !segment.run_id.is_empty() && segment.run_id.len() <= MAX_RUN_ID_BYTES
     };
     match (&plan.segment, plan.format_version) {
         (None, PLAN_FORMAT_VERSION) => Ok(()),
+        (Some(segment), PROGRESSIVE_PLAN_FORMAT_VERSION) => {
+            // Before the last segment nothing is known of the run's size; the
+            // last carries its count (at least two: a run of one segment is a
+            // single plan) and totals.
+            let shape_ok = if segment.last {
+                segment.index >= 1 && segment.index.checked_add(1) == Some(segment.count)
+            } else {
+                segment.count == 0 && segment.run_items == 0 && segment.run_bytes == 0
+            };
+            if !shape_ok || segment.index >= MAX_RUN_SEGMENTS || !run_id_ok(segment) {
+                return Err(BackupError::PlanRejected(format!(
+                    "invalid progressive plan segment {} (last: {}, count {}) of run {:?} (at \
+                     most {MAX_RUN_SEGMENTS} segments, a run id of 1..={MAX_RUN_ID_BYTES} bytes)",
+                    segment.position(),
+                    segment.last,
+                    segment.count,
+                    crate::plan::printable(&segment.run_id)
+                )));
+            }
+            Ok(())
+        }
         (Some(segment), SEGMENTED_PLAN_FORMAT_VERSION) => {
             if segment.count < 2
                 || segment.count > MAX_RUN_SEGMENTS
                 || segment.index >= segment.count
-                || segment.run_id.is_empty()
-                || segment.run_id.len() > MAX_RUN_ID_BYTES
+                || segment.last
+                || !run_id_ok(segment)
             {
                 return Err(BackupError::PlanRejected(format!(
                     "invalid plan segment {}/{} of run {:?} (at most {MAX_RUN_SEGMENTS} segments, \
@@ -900,8 +926,8 @@ pub fn validate_plan_format(plan: &crate::plan::BackupPlan) -> Result<()> {
         }
         (Some(_), version) | (None, version) => Err(BackupError::PlanRejected(format!(
             "unsupported plan format_version {version} for a {} plan (this build understands \
-             {PLAN_FORMAT_VERSION} for a single plan and {SEGMENTED_PLAN_FORMAT_VERSION} for a \
-             segment of a segmented run)",
+             {PLAN_FORMAT_VERSION} for a single plan, and {SEGMENTED_PLAN_FORMAT_VERSION} or \
+             {PROGRESSIVE_PLAN_FORMAT_VERSION} for a segment of a segmented run)",
             if plan.segment.is_some() {
                 "segmented"
             } else {
@@ -1142,6 +1168,92 @@ mod tests {
             payload: serde_json::json!({"objects": [{"key": "a/b+c%20d", "size": 42}]}),
             segment: None,
         }
+    }
+
+    fn segmented(format_version: u16, segment: crate::plan::PlanSegment) -> BackupPlan {
+        BackupPlan {
+            format_version,
+            segment: Some(segment),
+            ..plan()
+        }
+    }
+
+    fn progressive(index: u32, count: u32, last: bool) -> crate::plan::PlanSegment {
+        crate::plan::PlanSegment {
+            run_id: "run".into(),
+            index,
+            count,
+            run_items: if last { 9 } else { 0 },
+            run_bytes: if last { 99 } else { 0 },
+            last,
+        }
+    }
+
+    /// A progressive segment knows nothing of the run's size until its last,
+    /// which closes it with a count that matches its own position.
+    #[test]
+    fn a_progressive_segment_must_be_well_formed() {
+        use crate::plan::{PROGRESSIVE_PLAN_FORMAT_VERSION, SEGMENTED_PLAN_FORMAT_VERSION};
+        let ok =
+            |segment| validate_plan_format(&segmented(PROGRESSIVE_PLAN_FORMAT_VERSION, segment));
+        ok(progressive(0, 0, false)).expect("first");
+        ok(progressive(7, 0, false)).expect("middle");
+        ok(progressive(3, 4, true)).expect("last");
+        // A count before the last segment, a last segment whose count is not
+        // its position, a run of one segment, totals before the last.
+        assert!(ok(progressive(1, 4, false)).is_err());
+        assert!(ok(progressive(3, 5, true)).is_err());
+        assert!(ok(progressive(0, 1, true)).is_err());
+        let mut early_totals = progressive(1, 0, false);
+        early_totals.run_items = 5;
+        assert!(ok(early_totals).is_err());
+        assert!(ok(progressive(crate::plan::MAX_RUN_SEGMENTS, 0, false)).is_err());
+        // Each shape travels in its own format only.
+        assert!(validate_plan_format(&segmented(
+            SEGMENTED_PLAN_FORMAT_VERSION,
+            progressive(0, 0, false)
+        ))
+        .is_err());
+        let mut laid_out = progressive(0, 3, false);
+        laid_out.run_items = 9;
+        assert!(
+            validate_plan_format(&segmented(SEGMENTED_PLAN_FORMAT_VERSION, laid_out.clone()))
+                .is_ok()
+        );
+        assert!(
+            validate_plan_format(&segmented(PROGRESSIVE_PLAN_FORMAT_VERSION, laid_out)).is_err()
+        );
+        // An unset `last` is not on the wire: a laid-out segment serializes as
+        // it did before progressive runs.
+        let wire = serde_json::to_string(&progressive(0, 0, false)).unwrap();
+        assert!(!wire.contains("last"), "{wire}");
+    }
+
+    /// Which segment may follow which.
+    #[test]
+    fn progressive_segments_follow_each_other() {
+        let (first, second, last) = (
+            progressive(0, 0, false),
+            progressive(1, 0, false),
+            progressive(2, 3, true),
+        );
+        assert!(first.is_followed_by(&second));
+        assert!(second.is_followed_by(&last));
+        assert!(!first.is_followed_by(&last), "a segment skipped");
+        assert!(
+            !last.is_followed_by(&progressive(3, 0, false)),
+            "past the last"
+        );
+        let mut other_run = second.clone();
+        other_run.run_id = "other".into();
+        assert!(!first.is_followed_by(&other_run));
+        let mut laid_out = second.clone();
+        laid_out.count = 3;
+        assert!(!first.is_followed_by(&laid_out), "a shape switched mid-run");
+        assert!(last.is_last() && !second.is_last());
+        assert_eq!(second.position(), "2/?");
+        assert_eq!(last.position(), "3/3");
+        assert_eq!(first.next_position(), "2/?");
     }
 
     /// Every peer, old or new, decodes the plan as a `ControlFrame`: the

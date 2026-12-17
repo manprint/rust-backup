@@ -190,8 +190,25 @@ measured as a whole without reading it all three more times:
 
 | Level | Filesystem | S3 | When |
 |-------|------------|----|------|
-| run fingerprint | metadata-only walk of the whole tree: per entry path, kind, size, mode, uid, gid, mtime, link targets, device number, **inode, link count and ctime**; prefix `rust-backup/fs-run-fingerprint/v1` | listing-only pass: per object key, size, ETag and last-modified time, plus the bucket policy; prefix `rust-backup/s3-run-fingerprint/v1` | before the first segment (the layout) and after the last — and on every failure path |
-| segment fingerprint | the single-run fingerprint of the segment's range, contents included, plus the metadata of the directories above it | the single-run fingerprint of the segment's key range (HEAD per object; the listing alone with `listing_only`) | before and after each segment's transfer |
+| run fingerprint | metadata-only walk of the whole tree: per entry path, kind, size, mode, uid, gid, mtime, link targets, device number, **inode, link count and ctime**; prefix `rust-backup/fs-run-fingerprint/v1` | listing-only pass: per object key, size, ETag and last-modified time, plus the bucket policy; prefix `rust-backup/s3-run-fingerprint/v1` | filesystem: before the first segment (the layout) and after the last — and on every failure path. S3 (progressive, 1.7.0): hashed by the one listing that cuts the segments, as it streams past, and measured again after the last segment over the whole bucket; on a failure path, over the keys through the last segment the run took from the listing |
+| segment fingerprint | the single-run fingerprint of the segment's range, contents included, plus the metadata of the directories above it | the single-run fingerprint of the segment's key range (HEAD per object; the listing alone with `listing_only`) | before and after each segment's transfer. S3: the one before is read from the objects the listing cut the segment with (no second listing); the one after lists the range afresh |
+
+**S3: progressive runs (1.7.0).** The segments are cut while the bucket is
+listed (`rb_core::session::run_progressive_source`, `rb-s3/src/progressive.rs`),
+so the baseline the audits compare against is the listing itself, taken before
+any byte of the segment moves: a write between that listing and the segment's
+transfer fails the segment's closing audit, exactly like a write during it.
+The run fingerprint each segment is handed with covers the keys up to that
+segment's bound (`after < key <= upto`), and `run_fingerprint_through` lists
+exactly that range again, so the two measure the same set of keys whatever
+was written beyond it. After the last segment that range is the whole prefix:
+the closing run audit is the same full listing as before 1.7.0. A run that
+fails part-way audits the keys through the last segment it took from the
+listing: the part of the bucket not listed yet was never read by the transfer,
+and there is no baseline to compare it with. The next segment is prepared —
+its baseline read — while the current one is transferred; both reads are
+read-only (`ReadOnlyS3`) and touch different key ranges (T-SEG*:
+`a_progressive_*` in `segment_test.rs`; e2e HOT-S3-02, HOT-S3-04).
 
 **S3 `listing_only`.** The listing-based fingerprint is as strong as the
 HEAD-based one for what either hashes: the metadata a HEAD shows can only be

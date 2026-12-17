@@ -2120,6 +2120,7 @@ mod tests {
                 count: layout.segments,
                 run_items: layout.items,
                 run_bytes: layout.bytes,
+                last: false,
             });
             let preflight = destination.validate(&plan).await?;
             assert!(preflight.ok, "segment {index}: {preflight:?}");
@@ -2238,6 +2239,7 @@ mod tests {
             count: layout.segments,
             run_items: layout.items,
             run_bytes: layout.bytes,
+            last: false,
         });
         let preflight = destination.validate(&plan).await.unwrap();
         assert!(!preflight.ok);
@@ -2767,6 +2769,7 @@ mod tests {
                 count: layout.segments,
                 run_items: layout.items,
                 run_bytes: layout.bytes,
+                last: false,
             });
             let preflight = destination.validate(&plan).await.unwrap();
             assert!(preflight.ok, "segment {index}: {preflight:?}");

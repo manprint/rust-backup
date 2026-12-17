@@ -1,5 +1,46 @@
 # Changelog
 
+## 1.7.0
+
+- **s3: a segmented run is cut while the bucket is listed (progressive
+  segmentation). Breaking: both peers must be 1.7.0 or later for a bucket
+  larger than one plan.** A segmented run used to list the whole bucket to
+  lay the run out, then list each segment again to plan and audit it: the
+  first byte waited for the full listing, and every segment paid a second
+  one. Now one listing runs in the background (`rb-s3/src/progressive.rs`)
+  and hands each segment over, with its objects, as soon as it passes the
+  segment's last key; the first segment is transferred while the rest of the
+  bucket is still being listed. A segment's plan and pre-transfer audit are
+  built from those objects, not from a second listing; the next segment is
+  taken and its baseline read while the current one is transferred; the
+  listing waits on a channel of one segment, so memory stays bounded. The
+  cut rules are unchanged (at most 50 000 objects or 64 MiB of plan per
+  segment; a bucket that fits one plan is still one format-1 plan). Measured
+  with `plan --listing-only` on a 331 464-object Odoo filestore (27 GB,
+  remote MinIO, 22 ms): first segment after 17 s instead of after the full
+  listing (about 4 minutes), whole plan 1 min 51 s instead of 6 min 55 s.
+- **core: plan format 3 and `Source::begin_progressive`.** A progressive
+  segment does not know how many follow it: `PlanSegment` gains `last`
+  (omitted from the wire when unset), and `count`, `run_items` and
+  `run_bytes` are `0` on every segment but the last, which carries them
+  (`PROGRESSIVE_PLAN_FORMAT_VERSION`). A 1.2..=1.6 destination refuses the
+  first segment at preflight, before writing anything, and the source says
+  the run `needs rust-backup 1.7.0 or later on both peers`. New opt-in
+  `Source` methods `begin_progressive`, `next_segment` and
+  `run_fingerprint_through`; a source that does not implement them is laid
+  out up front as before (the filesystem module, for now). The progress line
+  shows `[segment k/?]` and totals marked `+` until the last segment.
+- **Immutability (cold runs).** The baseline of each S3 segment is the
+  listing that cut it, taken before any of its bytes move; the closing audit
+  of each segment and the full listing after the last are unchanged. A run
+  that fails part-way audits the keys through the last segment it took from
+  the listing (`docs/IMMUTABILITY.md`).
+- e2e: T-S3-PROGRESSIVE-OLD-PEER runs a 1.7.0 source against the released
+  1.6.1 image and checks the refusal; T-S3-SEG and T-S3-LISTING-SEG check the
+  progressive cut. Unit: `progressive.rs` (cut rules, fingerprints, order,
+  backpressure) and `a_progressive_*` in `segment_test.rs` (order, lookahead,
+  mutations, a listing failing mid-run, hot backup, the `k/?` line).
+
 ## 1.6.1
 
 - **s3: a listing stays parallel past its first 64 directories.** A level

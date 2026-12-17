@@ -8,6 +8,7 @@
 //! seven read operations the source needs and no way to reach the client that
 //! could `PutObject`.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -28,10 +29,12 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use rb_core::channel::{ChunkSink, MAX_PLAN_ITEMS};
 use rb_core::error::{BackupError, Phase, Result};
-use rb_core::module::{segment_items, single_plan_items, SegmentLayout, Source};
+use rb_core::module::{segment_items, single_plan_items, ProgressiveStart, SegmentCut, Source};
 use rb_core::plan::{BackupMode, BackupPlan, IntegritySpec, PlanItem, PLAN_FORMAT_VERSION};
 use rb_core::wire::CHUNK_SIZE;
 
+use crate::listing::Listed;
+use crate::progressive::{close_fingerprint, fingerprint_line, Cut, Feed, RUN_FINGERPRINT_TAG};
 use crate::{
     acl_is_owner_only_full_control, canonical_policy_bytes, client, decode_plan, encode_payload,
     http_status, now_rfc3339, pipeline_permits, read_resuming, sdk_error,
@@ -119,14 +122,22 @@ pub(crate) struct S3Source {
     /// Whether the "bucket policy not readable" warning was already printed:
     /// the policy is read up to three times per run.
     policy_warned: AtomicBool,
-    /// The segments of a segmented run, as cut by the last layout.
+    /// The segments of a segmented run, as the listing cut them so far.
     layout: Mutex<Option<Layout>>,
-    /// The segment whose state its pre-transfer fingerprint read, handed to its
-    /// analysis — the per-segment twin of `baseline`.
-    segment_baseline: Mutex<Option<(u32, BucketState)>>,
+    /// The state each segment's pre-transfer fingerprint read, handed to its
+    /// analysis — the per-segment twin of `baseline`. Keyed by segment: the
+    /// next segment is read while the current one is transferred.
+    segment_baseline: Mutex<BTreeMap<u32, BucketState>>,
     /// The segments analyzed so far: a segment's first fingerprint (before its
     /// transfer) also makes the tag and ACL probes, its second does not.
-    analyzed_segments: Mutex<std::collections::BTreeSet<u32>>,
+    analyzed_segments: Mutex<BTreeSet<u32>>,
+    /// The background listing of a progressive run, once begun.
+    feed: tokio::sync::Mutex<Option<FeedState>>,
+    /// The objects of each segment the listing cut and nobody read yet: a
+    /// segment's first read takes them instead of listing it again.
+    cut_entries: Mutex<BTreeMap<u32, Vec<Listed>>>,
+    /// The listing of a run that fit one plan, taken by its first read.
+    single_listing: Mutex<Option<Vec<Listed>>>,
     /// Whether the listing-only notice was printed (once per run, not per
     /// segment).
     listing_only_announced: AtomicBool,
@@ -143,17 +154,30 @@ const OBJECT_PLAN_COST: u64 = 512;
 /// Segment `i` holds the keys `bounds[i - 1] < key <= bounds[i]`, the first
 /// with no lower bound and the last with no upper one, so the segments cover
 /// every key under the prefix exactly once — including one created after the
-/// layout was read, which the run-level audit then reports.
+/// listing passed, which the run-level audit then reports.
 struct Layout {
     bounds: Vec<String>,
-    /// The bucket policy as the layout read it, carried by every segment.
+    /// The bucket policy as the run read it, carried by every segment.
     policy: Option<String>,
+    /// Whether the last segment was cut. Until it is, the segment after the
+    /// last bound is still being listed and has no range yet.
+    complete: bool,
 }
 
 impl Layout {
     /// The full-key range of segment `index`.
     fn range(&self, index: u32) -> Result<KeyRange> {
         let index = index as usize;
+        if !self.complete && index >= self.bounds.len() {
+            return Err(BackupError::phase(
+                Phase::Analyze,
+                format!(
+                    "S3 segment {} was not cut yet: the listing has cut {}",
+                    index + 1,
+                    self.bounds.len()
+                ),
+            ));
+        }
         if index > self.bounds.len() {
             return Err(BackupError::phase(
                 Phase::Analyze,
@@ -187,6 +211,19 @@ struct BucketState {
     probes: Option<Vec<Option<BackupError>>>,
 }
 
+/// The background listing of a progressive run and where the run stands in
+/// it.
+struct FeedState {
+    feed: tokio::sync::mpsc::Receiver<Result<Feed>>,
+    /// The first segment, taken to learn that the run is segmented.
+    first: Option<Cut>,
+    next_index: u32,
+    /// The last segment was handed out.
+    done: bool,
+    /// The listing task, stopped with the run.
+    _task: AbortOnDrop<()>,
+}
+
 impl S3Source {
     pub(crate) async fn new(params: S3Params) -> Self {
         let s3 = ReadOnlyS3::new(client(&params).await);
@@ -197,8 +234,11 @@ impl S3Source {
             analyzed: AtomicBool::new(false),
             policy_warned: AtomicBool::new(false),
             layout: Mutex::new(None),
-            segment_baseline: Mutex::new(None),
-            analyzed_segments: Mutex::new(std::collections::BTreeSet::new()),
+            segment_baseline: Mutex::new(BTreeMap::new()),
+            analyzed_segments: Mutex::new(BTreeSet::new()),
+            feed: tokio::sync::Mutex::new(None),
+            cut_entries: Mutex::new(BTreeMap::new()),
+            single_listing: Mutex::new(None),
             listing_only_announced: AtomicBool::new(false),
         }
     }
@@ -235,17 +275,31 @@ impl S3Source {
         }
     }
 
-    /// Read the objects of segment `index`, with the probes when the segment
-    /// has not been analyzed yet.
-    async fn read_segment(&self, index: u32, phase: Phase) -> Result<BucketState> {
-        let range = self.segment_range(index)?;
-        let probe = !self
+    /// Whether segment `index` was analyzed.
+    fn segment_analyzed(&self, index: u32, phase: Phase) -> Result<bool> {
+        Ok(self
             .analyzed_segments
             .lock()
             .map_err(|_| BackupError::phase(phase, "S3 segment lock poisoned"))?
-            .contains(&index);
-        let (objects, probes) =
-            list_objects_in(&self.s3, &self.params, phase, probe, Some(&range)).await?;
+            .contains(&index))
+    }
+
+    /// Read the objects of segment `index`, with the probes when the segment
+    /// has not been analyzed yet. Its first read takes the objects the
+    /// listing cut it with; any later read — the audit after its transfer —
+    /// lists its key range again.
+    async fn read_segment(&self, index: u32, phase: Phase) -> Result<BucketState> {
+        let range = self.segment_range(index)?;
+        let probe = !self.segment_analyzed(index, phase)?;
+        let cut = self
+            .cut_entries
+            .lock()
+            .map_err(|_| BackupError::phase(phase, "S3 segment lock poisoned"))?
+            .remove(&index);
+        let (objects, probes) = match cut {
+            Some(listed) => describe_listed(&self.s3, &self.params, phase, probe, listed).await?,
+            None => list_objects_in(&self.s3, &self.params, phase, probe, Some(&range)).await?,
+        };
         Ok(BucketState {
             objects,
             policy: self.layout_policy()?,
@@ -253,101 +307,53 @@ impl S3Source {
         })
     }
 
-    /// One pass over the listing alone — key, size, ETag and last-modified
-    /// time of every object, plus the bucket policy — hashed as it streams
-    /// past; with `cut`, the segment bounds as well. A request per 1 000 keys,
-    /// [`crate::listing::LIST_CONCURRENCY`] at a time, and no per-object
-    /// request: cheap enough to bracket a run of millions of objects. Any write to an object — new content, new metadata (a copy
+    /// One pass over the listing of `range` (full keys; the whole prefix when
+    /// `None`) alone — key, size, ETag and last-modified time of every
+    /// object, plus the bucket policy — hashed as it streams past, as the
+    /// progressive listing hashed it ([`crate::progressive`]). A request per
+    /// 1 000 keys, [`crate::listing::LIST_CONCURRENCY`] at a time, and no
+    /// per-object request: cheap enough to bracket a run of millions of
+    /// objects. Any write to an object — new content, new metadata (a copy
     /// onto itself), a new or removed key — changes its listing entry.
-    ///
-    /// `cut` is `(per_segment, single_plan)`: a listing of at most
-    /// `single_plan` objects whose plan fits the budget is not cut at all, so
-    /// it runs as one ordinary plan.
-    async fn scan_listing(
-        &self,
-        cut: Option<(usize, usize)>,
-    ) -> Result<(String, u64, u64, Layout)> {
+    async fn scan_fingerprint(&self, range: Option<&KeyRange>) -> Result<String> {
         let phase = Phase::Analyze;
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"rust-backup/s3-run-fingerprint/v1\n");
-        let (mut count, mut bytes) = (0_u64, 0_u64);
-        let mut bounds = Vec::new();
-        let (mut in_segment, mut cost, mut total_cost) = (0_usize, 0_u64, 0_u64);
-        let mut pending_bound: Option<String> = None;
-        let mut previous: Option<String> = None;
+        hasher.update(RUN_FINGERPRINT_TAG);
+        let mut count = 0_u64;
         let mut listing = crate::listing::list(
             source_pages(&self.s3, &self.params.bucket, phase),
             self.params.prefix.as_deref(),
-            None,
+            range,
             crate::listing::LIST_CONCURRENCY,
             phase,
         );
-        {
-            while let Some(object) = listing.next().await {
-                let object = object?;
-                let key = object.key.as_str();
-                // The segments are key ranges, so the listing must come in key
-                // order — as S3 and MinIO list a general-purpose bucket.
-                if previous.as_deref().is_some_and(|previous| previous >= key) {
-                    return Err(BackupError::phase(
-                        phase,
-                        format!(
-                            "S3 bucket {:?} lists {key:?} after {:?}: the listing is not in key \
-                             order, which a segmented run depends on",
-                            self.params.bucket,
-                            previous.as_deref().unwrap_or_default()
-                        ),
-                    ));
-                }
-                if let Some(bound) = pending_bound.take() {
-                    bounds.push(bound);
-                }
-                let size = object.size;
-                hasher.update(
-                    format!(
-                        "{key}\t{size}\t{}\t{}\n",
-                        object.e_tag, object.last_modified
-                    )
-                    .as_bytes(),
-                );
-                count += 1;
-                bytes = bytes.saturating_add(size);
-                if let Some((per_segment, _)) = cut {
-                    in_segment += 1;
-                    let object_cost = 2 * key.len() as u64 + OBJECT_PLAN_COST;
-                    cost += object_cost;
-                    total_cost = total_cost.saturating_add(object_cost);
-                    if in_segment >= per_segment || cost >= SEGMENT_PLAN_BUDGET {
-                        pending_bound = Some(key.to_owned());
-                        (in_segment, cost) = (0, 0);
-                    }
-                }
-                previous = Some(key.to_owned());
-                if count.is_multiple_of(PROGRESS_EVERY as u64 * 10) {
-                    tracing::info!(listed = count, "S3 listing in progress");
-                }
-            }
-        }
-        if let Some((_, single_plan)) = cut {
-            if count <= single_plan as u64 && total_cost < SEGMENT_PLAN_BUDGET {
-                bounds.clear();
+        while let Some(object) = listing.next().await {
+            hasher.update(fingerprint_line(&object?).as_bytes());
+            count += 1;
+            if count.is_multiple_of(PROGRESS_EVERY as u64 * 10) {
+                tracing::info!(listed = count, "S3 listing in progress");
             }
         }
         let policy = self.read_policy(phase).await?;
-        hasher.update(b"\npolicy:");
-        hasher.update(&canonical_policy_bytes(policy.as_deref(), phase)?);
-        Ok((
-            hasher.finalize().to_hex().to_string(),
-            count,
-            bytes,
-            Layout { bounds, policy },
+        Ok(close_fingerprint(
+            &hasher,
+            &canonical_policy_bytes(policy.as_deref(), phase)?,
         ))
     }
 
     /// One read of the bucket; with `probe`, every object's tag and ACL probe
-    /// too.
+    /// too. The first read of a run that fit one plan takes the objects its
+    /// progressive listing found instead of listing the bucket again.
     async fn read_bucket(&self, phase: Phase, probe: bool) -> Result<BucketState> {
-        let (objects, probes) = list_objects(&self.s3, &self.params, phase, probe).await?;
+        let listed = self
+            .single_listing
+            .lock()
+            .map_err(|_| BackupError::phase(phase, "S3 listing lock poisoned"))?
+            .take();
+        let (objects, probes) = match listed {
+            Some(listed) => describe_listed(&self.s3, &self.params, phase, probe, listed).await?,
+            None => list_objects(&self.s3, &self.params, phase, probe).await?,
+        };
         let policy = self.read_policy(phase).await?;
         Ok(BucketState {
             objects,
@@ -925,52 +931,185 @@ impl Source for S3Source {
         Ok(hash.finalize().to_hex().to_string())
     }
 
-    async fn segment_layout(&self) -> Result<Option<SegmentLayout>> {
-        let per_segment = segment_items();
-        let (fingerprint, items, bytes, layout) = self
-            .scan_listing(Some((per_segment, single_plan_items())))
-            .await?;
-        let segments = u32::try_from(layout.bounds.len() + 1).map_err(|_| {
-            BackupError::phase(
-                Phase::Analyze,
-                "S3 run has more segments than a run may have",
-            )
-        })?;
-        if segments > rb_core::plan::MAX_RUN_SEGMENTS {
+    async fn begin_progressive(&self) -> Result<Option<ProgressiveStart>> {
+        let phase = Phase::Analyze;
+        let policy = self.read_policy(phase).await?;
+        let policy_bytes = canonical_policy_bytes(policy.as_deref(), phase)?;
+        let listing = crate::listing::list(
+            source_pages(&self.s3, &self.params.bucket, phase),
+            self.params.prefix.as_deref(),
+            None,
+            crate::listing::LIST_CONCURRENCY,
+            phase,
+        );
+        let (sender, mut feed) = tokio::sync::mpsc::channel(1);
+        let task = AbortOnDrop(tokio::spawn(crate::progressive::cut(
+            listing,
+            crate::progressive::Rules {
+                per_segment: segment_items(),
+                single_plan: single_plan_items(),
+                budget: SEGMENT_PLAN_BUDGET,
+                object_cost: OBJECT_PLAN_COST,
+            },
+            policy_bytes,
+            self.params.bucket.clone(),
+            phase,
+            sender,
+        )));
+        tracing::info!(
+            bucket = %self.params.bucket,
+            per_segment = segment_items(),
+            "S3 listing started; a bucket larger than one plan is cut into segments as it is \
+             listed, and the first is transferred while the rest is still being listed"
+        );
+        let first = feed.recv().await.ok_or_else(|| {
+            BackupError::phase(phase, "S3 listing stopped before it handed anything over")
+        })??;
+        match first {
+            Feed::Single(listed) => {
+                *self
+                    .single_listing
+                    .lock()
+                    .map_err(|_| BackupError::phase(phase, "S3 listing lock poisoned"))? =
+                    Some(listed);
+                Ok(Some(ProgressiveStart::Single))
+            }
+            Feed::Segment(cut) => {
+                *self
+                    .layout
+                    .lock()
+                    .map_err(|_| BackupError::phase(phase, "S3 layout lock poisoned"))? =
+                    Some(Layout {
+                        bounds: Vec::new(),
+                        policy,
+                        complete: false,
+                    });
+                *self.feed.lock().await = Some(FeedState {
+                    feed,
+                    first: Some(cut),
+                    next_index: 0,
+                    done: false,
+                    _task: task,
+                });
+                Ok(Some(ProgressiveStart::Segmented))
+            }
+        }
+    }
+
+    async fn next_segment(&self) -> Result<Option<SegmentCut>> {
+        let phase = Phase::Analyze;
+        let mut feed = self.feed.lock().await;
+        let state = feed
+            .as_mut()
+            .ok_or_else(|| BackupError::phase(phase, "S3 run was not cut into segments"))?;
+        if state.done {
+            return Ok(None);
+        }
+        let cut = match state.first.take() {
+            Some(cut) => cut,
+            None => match state.feed.recv().await {
+                Some(Ok(Feed::Segment(cut))) => cut,
+                Some(Ok(Feed::Single(_))) => {
+                    return Err(BackupError::phase(
+                        phase,
+                        "S3 listing handed over a whole run in the middle of a segmented one",
+                    ))
+                }
+                Some(Err(error)) => return Err(error),
+                None => {
+                    return Err(BackupError::phase(
+                        phase,
+                        "S3 listing stopped before it cut the last segment",
+                    ))
+                }
+            },
+        };
+        let index = state.next_index;
+        if index >= rb_core::plan::MAX_RUN_SEGMENTS {
             return Err(BackupError::phase(
-                Phase::Analyze,
+                phase,
                 format!(
-                    "S3 bucket {:?} holds {items} objects under the selected prefix: {segments} \
-                     segments of {per_segment}, more than the {} one run may have; narrow \
-                     --prefix",
+                    "S3 bucket {:?} holds more than {} objects under the selected prefix: more \
+                     than the {} segments of {} one run may have; narrow --prefix",
                     self.params.bucket,
-                    rb_core::plan::MAX_RUN_SEGMENTS
+                    cut.items_through.saturating_sub(cut.entries.len() as u64),
+                    rb_core::plan::MAX_RUN_SEGMENTS,
+                    segment_items()
                 ),
             ));
         }
-        tracing::info!(
-            bucket = %self.params.bucket,
-            objects = items,
-            bytes,
-            segments,
-            "S3 listing complete"
-        );
-        if let Ok(mut current) = self.layout.lock() {
-            *current = Some(layout);
+        {
+            let mut layout = self
+                .layout
+                .lock()
+                .map_err(|_| BackupError::phase(phase, "S3 layout lock poisoned"))?;
+            let layout = layout
+                .as_mut()
+                .ok_or_else(|| BackupError::phase(phase, "S3 run was not cut into segments"))?;
+            if layout.bounds.len() != index as usize || layout.complete {
+                return Err(BackupError::phase(
+                    phase,
+                    format!("S3 segment {} was cut out of order", u64::from(index) + 1),
+                ));
+            }
+            match &cut.upto {
+                Some(upto) if !cut.last => layout.bounds.push(upto.clone()),
+                None if cut.last => layout.complete = true,
+                _ => {
+                    return Err(BackupError::phase(
+                        phase,
+                        format!(
+                            "S3 segment {} was cut without its bound",
+                            u64::from(index) + 1
+                        ),
+                    ))
+                }
+            }
         }
-        Ok(Some(SegmentLayout {
-            fingerprint,
-            segments,
-            items,
-            bytes,
+        state.next_index = index.saturating_add(1);
+        state.done = cut.last;
+        tracing::info!(
+            objects = cut.entries.len(),
+            listed = cut.items_through,
+            last = cut.last,
+            "S3 segment {} cut from the listing",
+            rb_core::plan::position(index, if cut.last { index + 1 } else { 0 })
+        );
+        self.cut_entries
+            .lock()
+            .map_err(|_| BackupError::phase(phase, "S3 segment lock poisoned"))?
+            .insert(index, cut.entries);
+        Ok(Some(SegmentCut {
+            index,
+            last: cut.last,
+            items_through: cut.items_through,
+            bytes_through: cut.bytes_through,
+            fingerprint_through: cut.fingerprint_through,
         }))
     }
 
+    async fn run_fingerprint_through(&self, index: u32) -> Result<String> {
+        let upto = self.segment_range(index)?.upto;
+        match upto {
+            Some(upto) => {
+                self.scan_fingerprint(Some(&KeyRange {
+                    after: None,
+                    upto: Some(upto),
+                }))
+                .await
+            }
+            None => self.scan_fingerprint(None).await,
+        }
+    }
+
     async fn run_fingerprint(&self) -> Result<String> {
-        Ok(self.scan_listing(None).await?.0)
+        self.scan_fingerprint(None).await
     }
 
     async fn segment_fingerprint(&self, index: u32) -> Result<String> {
+        // A segment's first fingerprint comes before its analysis, which takes
+        // the state it read; a later one is an audit, and keeps nothing.
+        let first = !self.segment_analyzed(index, Phase::Analyze)?;
         let state = self.read_segment(index, Phase::Analyze).await?;
         let objects = serde_json::to_vec(&state.objects).map_err(|error| {
             BackupError::phase_src(Phase::Analyze, "serialize S3 segment listing", error)
@@ -979,8 +1118,10 @@ impl Source for S3Source {
         hash.update(b"rust-backup/s3-segment-fingerprint/v1\n");
         hash.update(&index.to_le_bytes());
         hash.update(&objects);
-        if let Ok(mut cached) = self.segment_baseline.lock() {
-            *cached = Some((index, state));
+        if first {
+            if let Ok(mut cached) = self.segment_baseline.lock() {
+                cached.insert(index, state);
+            }
         }
         Ok(hash.finalize().to_hex().to_string())
     }
@@ -990,13 +1131,13 @@ impl Source for S3Source {
             .segment_baseline
             .lock()
             .ok()
-            .and_then(|mut cached| cached.take());
+            .and_then(|mut cached| cached.remove(&index));
         // Read before it counts as analyzed: a segment read here for the first
         // time — a hot backup's, which has no fingerprint before it — makes
         // its tag and ACL probes in the same pass as its headers.
         let state = match cached {
-            Some((cached, state)) if cached == index => state,
-            _ => self.read_segment(index, Phase::Analyze).await?,
+            Some(state) => state,
+            None => self.read_segment(index, Phase::Analyze).await?,
         };
         if let Ok(mut analyzed) = self.analyzed_segments.lock() {
             analyzed.insert(index);
@@ -1225,6 +1366,23 @@ async fn list_objects_in(
     range: Option<&KeyRange>,
 ) -> Result<(Vec<S3Object>, Option<Vec<Option<BackupError>>>)> {
     let listed = list_entries(s3, params, phase, range).await?;
+    tracing::info!(
+        bucket = %params.bucket,
+        objects = listed.len(),
+        "S3 listing complete"
+    );
+    describe_listed(s3, params, phase, probe, listed).await
+}
+
+/// The objects of `listed`, in key order, as a plan describes them; with
+/// `probe`, each object's tag and ACL probe outcome as well.
+async fn describe_listed(
+    s3: &ReadOnlyS3,
+    params: &S3Params,
+    phase: Phase,
+    probe: bool,
+    listed: Vec<Listed>,
+) -> Result<(Vec<S3Object>, Option<Vec<Option<BackupError>>>)> {
     let total = listed.len();
     if params.listing_only {
         // The listing is the catalog: key, size, ETag, storage class and
@@ -1233,7 +1391,8 @@ async fn list_objects_in(
         tracing::info!(
             bucket = %params.bucket,
             objects = total,
-            "S3 listing complete (listing-only: no per-object request before the plan)"
+            "S3 catalog taken from the listing (listing-only: no per-object request before the \
+             plan)"
         );
         return Ok((listed.into_iter().map(listed_object).collect(), None));
     }
@@ -1242,13 +1401,13 @@ async fn list_objects_in(
         tracing::info!(
             bucket = %params.bucket,
             objects = total,
-            "S3 listing complete; reading object headers, tags and ACLs"
+            "reading S3 object headers, tags and ACLs"
         );
     } else {
         tracing::info!(
             bucket = %params.bucket,
             objects = total,
-            "S3 listing complete; reading object headers"
+            "reading S3 object headers"
         );
     }
     // The HEAD per key is not avoidable — `ListObjectsV2` carries neither the
@@ -1307,8 +1466,8 @@ async fn list_entries(
     params: &S3Params,
     phase: Phase,
     range: Option<&KeyRange>,
-) -> Result<Vec<crate::listing::Listed>> {
-    let mut keys: Vec<crate::listing::Listed> = Vec::new();
+) -> Result<Vec<Listed>> {
+    let mut keys: Vec<Listed> = Vec::new();
     let mut listing = crate::listing::list(
         source_pages(s3, &params.bucket, phase),
         params.prefix.as_deref(),
@@ -1368,7 +1527,7 @@ fn source_pages(s3: &ReadOnlyS3, bucket: &str, phase: Phase) -> crate::listing::
 /// A listing-only plan's catalog entry: what `ListObjectsV2` says of the
 /// object. The modification time makes the fingerprints built from it see a
 /// copy of the object onto itself (new metadata, same bytes and ETag).
-fn listed_object(listed: crate::listing::Listed) -> S3Object {
+fn listed_object(listed: Listed) -> S3Object {
     S3Object {
         key: listed.key,
         size: listed.size,

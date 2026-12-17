@@ -111,16 +111,31 @@ una sorgente con più di 100 000 voci viene divisa automaticamente in
 **segmenti** (intervalli contigui di percorsi o di chiavi), ognuno con il
 proprio piano, preflight, trasferimento e verifica, dentro un'unica
 esecuzione e un unico audit di immutabilità complessivo. `plan` mostra allora
-una riga di riepilogo e il piano di ogni segmento:
+una riga di riepilogo e il piano di ogni segmento (filesystem):
 
 ```text
 Segmented run: 1050000 items, 160.15 MiB in 21 segments of at most 50000 items, each planned, transferred and verified in turn
 
 Segment 1/21
+Backup plan  module=filesystem  mode=Copy1to1  created=…
+  …
+```
+
+Per S3 (dalla 1.7.0) i segmenti vengono tagliati mentre il bucket viene
+elencato, quindi `plan` stampa ogni segmento appena l'elenco lo chiude e i
+totali solo alla fine:
+
+```text
+Segmented run: segments of at most 50000 items, cut while the source is listed, each planned, transferred and verified in turn
+
+Segment 1/? (50000 items listed so far)
 Backup plan  module=s3  mode=Copy1to1  created=…
   S3 bucket big
   items: 50000   estimated: 7.62 MiB   integrity: blake3
 …
+Segment 21/21 (1050000 items listed so far)
+…
+Segmented run: 1050000 items, 160.15 MiB in 21 segments
 ```
 
 Dettagli in [05-filesystem.md](05-filesystem.md#alberi-grandi-esecuzione-a-segmenti)
