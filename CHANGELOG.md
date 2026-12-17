@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- **A destination's refusal of a plan it cannot read is no longer lost.** It
+  was sent and the process exited at once, so the source could see the plan
+  stream end without an answer (`expected PlanAck, got None`) instead of the
+  reason; the destination now waits for the source to take it, as every other
+  refusal already did. Against a destination that predates progressive runs
+  (1.2..=1.6, which still exit at once), the source adds to that bare error
+  that both peers need 1.7.0 or later. Seen as a CI flake of
+  T-S3-PROGRESSIVE-OLD-PEER against the 1.6.1 image.
+
 ## 1.7.1
 
 Faster destination finalize and verify for PostgreSQL and S3, and each side now

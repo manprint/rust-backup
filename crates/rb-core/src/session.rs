@@ -1180,6 +1180,30 @@ fn older_destination_hint(error: BackupError, plan: &BackupPlan) -> BackupError 
                  1.7.0 or later on both peers"
             ))
         }
+        // A 1.2..=1.7.0 destination sends its refusal of a plan it cannot
+        // read and exits at once, and the refusal can be lost with the
+        // connection (measured against 1.6.1 in CI): the source sees the plan
+        // stream end without an answer.
+        BackupError::Phase {
+            phase: Phase::Connect,
+            message,
+            source,
+        } if plan.format_version == crate::plan::PROGRESSIVE_PLAN_FORMAT_VERSION
+            && plan.segment.is_some()
+            && message.contains("expected PlanAck, got None") =>
+        {
+            BackupError::Phase {
+                phase: Phase::Connect,
+                message: format!(
+                    "{message}: the destination closed the plan stream without answering. A \
+                     destination that predates progressive segmented runs refuses this plan and \
+                     may close before its refusal arrives: a source larger than one plan is \
+                     segmented while it is listed, which needs rust-backup 1.7.0 or later on \
+                     both peers"
+                ),
+                source,
+            }
+        }
         BackupError::PlanRejected(reason)
             if plan.segment.is_some()
                 && (reason.contains("expected Plan frame")
@@ -2250,10 +2274,19 @@ where
     };
     // An unreadable/unsupported plan is refused on the wire too, so the source
     // fails fast with the reason instead of blocking on a PlanAck that never comes.
+    // Like every other refusal, it waits for the source to take it before
+    // the stream closes: returning at once let the process exit before the
+    // frame left, and the source saw the stream end with no reason.
     let received = match received {
         Ok(received) => received,
         Err(e) => {
             let _ = channel::send_ack(&mut stream, false, &e.to_string(), 1, false, false).await;
+            let _ = tokio::time::timeout(
+                ABORT_ACK_TIMEOUT,
+                wire::recv_frame::<_, ControlFrame>(&mut stream),
+            )
+            .await;
+            let _ = stream.shutdown().await;
             return Err(e);
         }
     };
@@ -3353,5 +3386,18 @@ mod segment_hint_tests {
         let hinted = older_destination_hint(refusal, &progressive).to_string();
         assert!(hinted.contains("1.7.0 or later on both peers"), "{hinted}");
         assert!(!hinted.contains("1.2.0"), "{hinted}");
+
+        // The same refusal lost with the connection.
+        let lost =
+            || BackupError::phase(crate::error::Phase::Connect, "expected PlanAck, got None");
+        let hinted = older_destination_hint(lost(), &progressive).to_string();
+        assert!(hinted.contains("1.7.0 or later on both peers"), "{hinted}");
+        assert!(
+            hinted.starts_with("[Connect] expected PlanAck, got None"),
+            "{hinted}"
+        );
+        // Only for a progressive segment: any other plan keeps the bare error.
+        let single = older_destination_hint(lost(), &plan(None)).to_string();
+        assert_eq!(single, "[Connect] expected PlanAck, got None");
     }
 }

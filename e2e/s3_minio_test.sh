@@ -345,7 +345,9 @@ printf 'PASS T-S3-LISTING-REFUSE\n'
 # T-S3-PROGRESSIVE-OLD-PEER: a progressive segmented run (plan format 3) meets
 # a 1.6.1 destination, which knows segments but not a progressive run's. It
 # refuses the first segment at its preflight, writes nothing, and the source
-# names the release both peers need. RB_E2E_OLD_IMAGE overrides the image; an
+# names the release both peers need — also when the old destination exits
+# before its refusal reaches the source (seen in CI: the source then sees the
+# plan stream end with no answer). RB_E2E_OLD_IMAGE overrides the image; an
 # image that cannot be pulled skips the test rather than failing it.
 old_image=${RB_E2E_OLD_IMAGE:-ghcr.io/manprint/rust-backup:1.6.1}
 if docker pull -q "$old_image" >/dev/null 2>&1; then
