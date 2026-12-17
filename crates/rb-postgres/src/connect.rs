@@ -79,6 +79,9 @@ pub(crate) struct ReadOnlyConnection {
     pub(crate) server_version: String,
     /// Parsed major version.
     pub(crate) server_major: u32,
+    /// The server refuses every temporary file of this session
+    /// (`temp_file_limit = 0`; see [`ReadOnlyClient::forbid_temp_files`]).
+    pub(crate) temp_files_forbidden: bool,
 }
 
 impl ReadOnlyConnection {
@@ -86,10 +89,13 @@ impl ReadOnlyConnection {
     /// streaming, fingerprinting) and for the destination's own read-back.
     pub(crate) async fn connect(params: &PostgresParams, database: &str) -> Result<Self> {
         let (client, server_version, server_major) = connect_inner(params, database, true).await?;
+        let client = ReadOnlyClient::new(client);
+        let temp_files_forbidden = client.forbid_temp_files(server_major).await;
         Ok(Self {
-            client: ReadOnlyClient::new(client),
+            client,
             server_version,
             server_major,
+            temp_files_forbidden,
         })
     }
 }
@@ -114,14 +120,13 @@ async fn connect_inner(
         cfg.password(pw);
     }
     // Pin every GUC that changes how a value is *rendered* as text. The
-    // source streams rows ordered by `ROW(cols)::text` and the destination
-    // read-back re-runs that same query on the restored data, so the two
-    // agree only if both sessions render identically. They did not: PG 10
-    // defaults `extra_float_digits` to 0 (which prints
-    // 1.0000000000000002 and 1.0000000000000004 both as `1`, tying the sort
-    // key) while PG 12+ defaults to 1, and a differing `TimeZone` reorders
-    // timestamps across a DST fold — reporting a byte-perfect restore as
-    // corrupt. The same pins make the source fingerprint's row text stable.
+    // source fingerprint hashes each row's text and the destination
+    // read-back compares catalogs and DDL rendered by the server, so the two
+    // sides agree only if both sessions render identically. They did not: PG
+    // 10 defaults `extra_float_digits` to 0 (which prints
+    // 1.0000000000000002 and 1.0000000000000004 both as `1`) while PG 12+
+    // defaults to 1, and a differing `TimeZone` renders a timestamp
+    // differently — reporting a byte-perfect restore as corrupt.
     //
     // `standard_conforming_strings=on` belongs to the same family: it decides
     // whether a backslash inside '…' is an escape, so it changes how
@@ -196,6 +201,16 @@ async fn connect_inner(
 ///   applies to the backup role fails instead of evaluating the policy — an
 ///   arbitrary expression of the table owner's (`USING (public.f())`) — and
 ///   instead of copying only the rows the policy lets through.
+///
+/// And it keeps the source's disk out of the run: `work_mem` is
+/// [`SOURCE_WORK_MEM`], so the catalog queries — the only statements of a
+/// source session that sort, join or aggregate — never spill to
+/// `base/pgsql_tmp`, whatever the server's own `work_mem`. The data reads
+/// (`COPY` of a table, the fingerprint's row hashes, row counts) are plain
+/// scans that need no temporary file at any `work_mem`; that is the design,
+/// and T-PG-NOTEMP-LARGE checks it with the server at 64 kB. The server is
+/// then also told to refuse any temporary file outright when the role may
+/// say so ([`ReadOnlyClient::forbid_temp_files`]).
 fn session_guard_options(read_only: bool) -> String {
     if read_only {
         // `default_transaction_read_only=on`: every transaction in this session
@@ -208,6 +223,8 @@ fn session_guard_options(read_only: bool) -> String {
             " -c lock_timeout=30s",
             " -c statement_timeout=0",
             " -c idle_in_transaction_session_timeout=0",
+            " -c work_mem=",
+            SOURCE_WORK_MEM,
         ]
         .concat()
     } else {
@@ -294,6 +311,71 @@ impl ReadOnlyClient {
             .map(drop)
             .map_err(driver_error)
     }
+
+    /// Have the server refuse every temporary file of this session, and say
+    /// whether it now does.
+    ///
+    /// The other statement this type sends past [`guard_read_only`], which
+    /// refuses `SET`: the text is the constant [`FORBID_TEMP_FILES`], and it
+    /// only lowers a resource limit of this session, which no other session
+    /// sees and which ends with the connection.
+    ///
+    /// Only a superuser or, from PostgreSQL 15, a role granted `SET ON
+    /// PARAMETER temp_file_limit` may lower it, so the privilege is read first
+    /// and a role without it never sends the `SET` (whose refusal would log an
+    /// `ERROR` on the source at every connection). It runs before anything else
+    /// on the connection, in autocommit and before a hot backup's snapshot
+    /// opens, so even a refusal leaves the session as it was. The limit then still counts when a DBA has set it for
+    /// the role (`ALTER ROLE … SET temp_file_limit = 0`), so it is read back
+    /// rather than assumed.
+    pub(crate) async fn forbid_temp_files(&self, server_major: u32) -> bool {
+        let privilege = if server_major >= 15 {
+            MAY_SET_TEMP_FILE_LIMIT
+        } else {
+            MAY_SET_TEMP_FILE_LIMIT_LEGACY
+        };
+        let may_set = self
+            .query_one(privilege, &[])
+            .await
+            .map(|row| row.get::<_, String>(0) == "on")
+            .unwrap_or(false);
+        if may_set && self.inner.query(FORBID_TEMP_FILES, &[]).await.is_ok() {
+            return true;
+        }
+        self.query_one(CURRENT_TEMP_FILE_LIMIT, &[])
+            .await
+            .is_ok_and(|row| temp_file_limit_forbids(&row.get::<_, String>(0)))
+    }
+}
+
+/// The `work_mem` of a read-only session. Only catalog queries use it — a
+/// catalog of a thousand tables already sorted past 64 kB — and a sort takes
+/// only what it needs, so a generous bound costs nothing on an ordinary
+/// catalog and keeps a large one (tens of thousands of columns) in memory.
+pub(crate) const SOURCE_WORK_MEM: &str = "64MB";
+
+/// Lowers this session's `temp_file_limit` to zero: from then on the server
+/// fails any statement of the session that would write a temporary file,
+/// instead of letting it fill the source's disk.
+const FORBID_TEMP_FILES: &str = "SET temp_file_limit = 0";
+
+/// Whether the role may lower `temp_file_limit`, before PostgreSQL 15: only a
+/// superuser may.
+const MAY_SET_TEMP_FILE_LIMIT_LEGACY: &str = "SELECT pg_catalog.current_setting('is_superuser')";
+
+/// Whether the role may lower `temp_file_limit`, from PostgreSQL 15: a
+/// superuser, or a role granted `SET ON PARAMETER temp_file_limit`.
+const MAY_SET_TEMP_FILE_LIMIT: &str =
+    "SELECT CASE WHEN pg_catalog.has_parameter_privilege('temp_file_limit', 'SET') \
+     THEN 'on' ELSE 'off' END";
+
+/// The session's `temp_file_limit` as the server renders it.
+const CURRENT_TEMP_FILE_LIMIT: &str = "SELECT pg_catalog.current_setting('temp_file_limit')";
+
+/// Whether a `temp_file_limit` value, as `current_setting` renders it,
+/// refuses every temporary file.
+fn temp_file_limit_forbids(value: &str) -> bool {
+    matches!(value.trim(), "0" | "0kB")
 }
 
 /// `REPEATABLE READ` takes the snapshot at the first statement after it and
@@ -314,6 +396,13 @@ pub(crate) fn describe_pg_error(e: &tokio_postgres::Error) -> String {
         }
         if let Some(hint) = db.hint() {
             out.push_str(&format!(" (hint: {hint})"));
+        }
+        if db.message().contains("temp_file_limit (0kB)") {
+            out.push_str(
+                " (rust-backup forbids temporary files on the source: this statement \
+                 would have written one, and the server stopped it instead of letting it \
+                 fill the disk)",
+            );
         }
         return out;
     }
@@ -361,7 +450,7 @@ const DENY_WORDS: [&str; 33] = [
 /// `search_path` is pinned to `pg_catalog` (see [`session_guard_options`]).
 /// Adding a function means adding it here, and
 /// `every_statement_the_source_sends_passes_the_guard` fails until then.
-const ALLOWED_FUNCTIONS: [&str; 29] = [
+const ALLOWED_FUNCTIONS: [&str; 30] = [
     "ARRAY_AGG",
     "COL_DESCRIPTION",
     "COUNT",
@@ -369,6 +458,7 @@ const ALLOWED_FUNCTIONS: [&str; 29] = [
     "CURRENT_SETTING",
     "FORMAT_TYPE",
     "GENERATE_SERIES",
+    "HAS_PARAMETER_PRIVILEGE",
     "HAS_SEQUENCE_PRIVILEGE",
     "LEFT",
     "MAX",
@@ -835,6 +925,25 @@ async fn warn_if_role_can_write(client: &ReadOnlyClient, user: &str) {
     }
 }
 
+/// Say once per run whether the source server refuses this run's temporary
+/// files. Without the refusal nothing changes in what the run asks of the
+/// server — no statement of it needs a temporary file — but a DBA who wants
+/// the guarantee enforced by the server learns how to grant it.
+fn report_temp_file_guard(forbidden: bool, user: &str) {
+    if forbidden {
+        tracing::info!(
+            "source sessions refuse temporary files (temp_file_limit = 0): a statement that \
+             would write one to the source's disk fails instead"
+        );
+    } else {
+        tracing::info!(
+            "source role {user} may not lower temp_file_limit; to have the server refuse \
+             every temporary file of a backup: GRANT SET ON PARAMETER temp_file_limit TO \
+             {user} (PostgreSQL 15+) or ALTER ROLE {user} SET temp_file_limit = 0"
+        );
+    }
+}
+
 /// One read-only connection per database, reused by every phase of a run.
 ///
 /// Before this, a single-database run opened about nine connections — two for
@@ -962,6 +1071,7 @@ impl SourcePool {
             // missing warning — inside the transaction it would abort it.
             if !self.probed.swap(true, Ordering::Relaxed) {
                 warn_if_role_can_write(&conn.client, &self.params.user).await;
+                report_temp_file_guard(conn.temp_files_forbidden, &self.params.user);
             }
             if self.snapshot {
                 conn.client.begin_read_only_snapshot().await.map_err(|e| {
@@ -1237,6 +1347,43 @@ mod tests {
             options.contains("-c idle_in_transaction_session_timeout=0"),
             "{options}"
         );
+    }
+
+    /// A source session's catalog sorts stay in memory whatever the server's
+    /// `work_mem`; the destination keeps the server's own.
+    #[test]
+    fn read_only_options_raise_work_mem_for_the_catalog() {
+        let options = session_guard_options(true);
+        assert!(
+            options.contains(&format!(" -c work_mem={SOURCE_WORK_MEM}")),
+            "{options}"
+        );
+        assert!(!session_guard_options(false).contains("work_mem"));
+    }
+
+    /// The `SET` that forbids temporary files never passes the guard: it is
+    /// sent only by [`ReadOnlyClient::forbid_temp_files`], as a constant
+    /// (`read_only_client_has_no_write_methods` pins that). The privilege and
+    /// read-back probes are ordinary reads.
+    #[test]
+    fn the_temp_file_guard_is_a_refused_set_and_its_probes_are_reads() {
+        assert!(guard_read_only(FORBID_TEMP_FILES).is_err());
+        for probe in [
+            MAY_SET_TEMP_FILE_LIMIT,
+            MAY_SET_TEMP_FILE_LIMIT_LEGACY,
+            CURRENT_TEMP_FILE_LIMIT,
+        ] {
+            assert!(guard_read_only(probe).is_ok(), "{probe}");
+        }
+    }
+
+    #[test]
+    fn temp_file_limit_zero_is_recognised_in_every_rendering() {
+        assert!(temp_file_limit_forbids("0"));
+        assert!(temp_file_limit_forbids("0kB"));
+        assert!(!temp_file_limit_forbids("-1"));
+        assert!(!temp_file_limit_forbids("10GB"));
+        assert!(!temp_file_limit_forbids(""));
     }
 
     #[test]
@@ -1854,8 +2001,9 @@ mod tests {
             "a method takes SQL without calling the guard"
         );
         // The inner client is reached by the guarded methods, by `is_closed`,
-        // and by exactly one unguarded statement: the hot-backup snapshot
-        // `BEGIN`, whose text is a constant.
+        // and by exactly two unguarded statements, each a constant: the
+        // hot-backup snapshot `BEGIN` and the `SET temp_file_limit = 0` that
+        // forbids temporary files.
         assert_eq!(
             block
                 .matches(".query(BEGIN_READ_ONLY_SNAPSHOT, &[])")
@@ -1864,8 +2012,15 @@ mod tests {
             "the snapshot BEGIN must send its constant and nothing else"
         );
         assert_eq!(
+            block
+                .matches("self.inner.query(FORBID_TEMP_FILES, &[])")
+                .count(),
+            1,
+            "the temp-file guard must send its constant and nothing else"
+        );
+        assert_eq!(
             block.matches("self.inner").count(),
-            taking_sql + 2,
+            taking_sql + 3,
             "a new path reaches the inner client"
         );
     }

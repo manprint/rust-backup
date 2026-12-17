@@ -13,6 +13,7 @@ return non-zero on any failure.
 | `postgres_introspect.sh` | T-PG-INTROSPECT | 2.2 | seed a pg, run the gated live introspection test |
 | `postgres_matrix.sh` | T-PG-MATRIX, T-PG-IMMUT, T-IMMUT-PG-LP, T-IMMUT-PG-HIJACK, T-IMMUT-PG-RLS | 2.8, 4.7 | pg 10..19 same/cross-major restore + catalog/data proof + abort immutability + a full run as a read-only role, proven from the server log + a database whose unprivileged owner planted `search_path`-shadowing functions, a row-type cast and an RLS policy: neither peer runs them (overwrite confirmed with `--confirm-overwrite`) |
 | `postgres_large_table.sh` | T-PG-RSS | 3.4 | one 2 GiB table end to end, peak RSS of both peers sampled and capped |
+| `postgres_no_temp_files.sh` | T-PG-NOTEMP-LARGE | — | a 256 MiB `bytea` table and 1000 tables with the source at `work_mem=64kB`: cold and hot backup, `temp_file_limit=0` in every source session, zero temporary files in `pg_stat_database` and the log; control: the 1.5.2 sorted `COPY` is stopped; on 15+ a read-only role without and with `SET ON PARAMETER temp_file_limit` |
 | `postgres_hot_backup.sh` | T-PG-HOT | — | `--hot-backup` under concurrent writes: consistent snapshot restored and verified, no orphan children, no sequence behind its table; cold run still exit 6, no destination consent exit 3 |
 | `hot_backup_test.sh` | T-HOT | — | `--hot-backup` of a filesystem tree, an S3 bucket and a MongoDB database written for the whole (segmented) run: both peers exit 0 with one hot-backup commitment, items changed while read are skipped and counted, every restored file/object is a state the source really held; the same writes under a cold backup still exit 6, no destination consent exit 3; S3 also with `--listing-only` (HOT-S3-03/04) |
 | `mongodb_matrix.sh` | T-MONGO-IMMUT, T-IMMUT-MONGO-LP | 3, 4.7 | mongo 4..9 same/cross-major restore + catalog/BSON proof + abort/overwrite + a full run as a `read`-only user, proven from the mongod command log |
@@ -65,7 +66,7 @@ I-IMMUT evidence from the server's own log. Fixtures live in
 | `rb_pg_oracle_counts <container> <user> <db> <out>` | sorted TSV of `rel` (count and order-independent row digest, read `FROM ONLY`), `seq` (`last_value`, `is_called`), `con` (`convalidated`, definition) and `idx` (definition) |
 | `rb_pg_assert_readonly_log <container> <user> [since]` | fails when any statement logged for `<user>` is not a read (`SELECT`/`WITH`/`SHOW`/`TABLE`/`VALUES`/`COPY ... TO STDOUT`); `since` is an epoch mark limiting the window to one transfer. Continuation lines of a wrapped statement are rejoined first, so a multi-line `COPY … TO STDOUT` is judged whole |
 | `rb_pg_assert_connections <container> <user> <max>` | fails when `<user>` opened more than `<max>` connections |
-| `rb_pg_assert_no_temp_files <container>` | fails when the server logged a `temporary file:` line (I-NOTEMP) |
+| `rb_pg_assert_no_temp_files <container> [since]` | fails when the server logged a `temporary file:` line (I-NOTEMP), printing the statement that wrote it; `since` leaves out the harness's seeding |
 | `rb_mongo_assert_readonly_log <container> [since] [app]` | fails when any command the mongod logged for `appName=<app>` (default `rust-backup`) writes; needs the container started with `--profile 0 --slowms 0`, which logs every command without writing a profile collection. `aggregate` is judged by its pipeline — the driver runs `count_documents` as one — and an empty window is a failure, since silence is not evidence |
 | `rb_minio_readonly_policy <bucket>` | prints the least-privilege MinIO policy for a source bucket: `s3:ListBucket`, `s3:GetBucketPolicy`, `s3:GetBucketVersioning` on the bucket and `s3:GetObject`, `s3:GetObjectTagging` on its objects (on AWS, add `s3:GetObjectAcl`) |
 | `rb_minio_assert_readonly_trace <trace-file>` | fails when any `s3.*` API in a `mc admin trace --json` capture is not a read; an empty capture is a failure too |
@@ -86,8 +87,10 @@ Environment switches the scripts read:
 | `RUST_BACKUP_E2E_KEEP` | `0` | most | keep the temporary work directory and print its path |
 | `RUST_BACKUP_AWS_E2E` | `0` | `s3_aws_test.sh` | opt in to the real-AWS smoke; without it the script prints SKIP |
 | `RB_PG_IMAGE_REPO` | `postgres` | `postgres_matrix.sh` | set to `postgis/postgis` to run the `M-PG-GIS-*` rows; the tag per major is resolved by `postgis_tag` and a major with no such image exits 77 (SKIP) |
-| `RB_PG_NOTEMP_MODE` | `warn` | `postgres_matrix.sh` | `strict` turns the I-NOTEMP row from SKIP into a failure. Since § 3.3 the fingerprint no longer sorts; what still spills is the data stream's `ORDER BY`, which the read-back depends on |
+| `RB_PG_NOTEMP_MODE` | `strict` | `postgres_matrix.sh` | `warn` turns a failed I-NOTEMP row into a SKIP. Nothing of a run sorts data (fingerprint since § 3.3, data stream since 1.5.3), so any temporary file the source logs after the seeding fails the row |
 | `RUST_BACKUP_PG_LARGE_ROWS` | `2000000` | `postgres_large_table.sh` | rows in the single large table (about 1 KiB each) |
+| `RUST_BACKUP_PG_NOTEMP_MB` | `256` | `postgres_no_temp_files.sh` | size of the `bytea` table, in MiB |
+| `RUST_BACKUP_PG_NOTEMP_TABLES` | `1000` | `postgres_no_temp_files.sh` | small tables that make the catalog large |
 | `RUST_BACKUP_RSS_LIMIT_KIB` | `262144` | `postgres_large_table.sh`, `bandwidth_netem.sh` | per-process peak-RSS cap |
 | `RUST_BACKUP_PG_HOT_PARENTS` | `50000` | `postgres_hot_backup.sh` | parent rows seeded (twice as many children) |
 | `RUST_BACKUP_PG_HOT_RATE` | `3000000` | `postgres_hot_backup.sh` | `--max-rate` in bytes/s, so writes land mid-transfer |

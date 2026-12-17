@@ -705,6 +705,25 @@ previous contents must survive a failed attempt.
   device`). The read-back now compares an order-independent row commitment
   instead (§ "Determinism of the read-back"). `CATALOG_RENDERING` went to `2`
   with that change, so a peer from an earlier release is refused at preflight.
+- Two server-side guards back that design up. Every read-only session starts
+  with `work_mem=64MB` (`SOURCE_WORK_MEM`): the catalog queries are the only
+  source statements that sort, join or aggregate, and at a server's default
+  4 MB a catalog of a few thousand tables already spilled. And when the role
+  may lower it — a superuser, or from PostgreSQL 15 a role granted `SET ON
+  PARAMETER temp_file_limit` — the session sends the constant `SET
+  temp_file_limit = 0` (`ReadOnlyClient::forbid_temp_files`), after which the
+  server *fails* any statement of the run that would write a temporary file
+  instead of letting it fill the disk. A role without the privilege never sends
+  the `SET` (its refusal would log an `ERROR` on the source at every
+  connection); the run reads `temp_file_limit` back, so `ALTER ROLE … SET
+  temp_file_limit = 0` by a DBA counts too, and logs once which case holds and
+  how to grant it. The destination's read-back opens the same kind of session,
+  so the same guards apply to it. A statement stopped that way fails with the server's
+  `temporary file size exceeds temp_file_limit (0kB)` and a note that the tool
+  asked for it. Verified live by `e2e/postgres_no_temp_files.sh`
+  (T-PG-NOTEMP-LARGE): a 256 MiB `bytea` table and a thousand tables under
+  `work_mem=64kB`, cold and hot, with zero temporary files in
+  `pg_stat_database`; the 1.5.2 sorted `COPY` is stopped in the same setting.
 - Live version-matrix verification requires Docker: `e2e/postgres_matrix.sh
   10 11 12 13 14 15 16 17 18 19`. Cross-major syntax is `source:destination`, for
   example `e2e/postgres_matrix.sh 10:18 12:16 14:17 16:18 10:19 18:19`; destinations older

@@ -604,9 +604,16 @@ rb_pg_oracle_schema() { # dump_container host port user db out_file
 # and index. Relations are read with FROM ONLY so an inherited or partitioned
 # parent never counts its children's rows twice, and the row digest is
 # order-independent (md5 of the sorted per-row md5s).
+#
+# That sort is the harness's, not the tool's, and it runs on the source: with
+# the server's 4 MB `work_mem` it spilled the larger fixture tables to
+# `pgsql_tmp`, and the NOTEMP row — which counts every temporary file of the
+# source container — charged it to the tool. The session gets enough memory to
+# sort in place, as a startup option: a `SET` would be logged as a statement of
+# the same role, which IMMUT-READONLY-LOG would then read as the tool's.
 rb_pg_oracle_counts() { # container user db out_file
   local container=$1 user=$2 database=$3 out=$4
-  if ! docker exec -i "$container" psql -X -q -v ON_ERROR_STOP=1 \
+  if ! docker exec -i -e PGOPTIONS='-c work_mem=512MB' "$container" psql -X -q -v ON_ERROR_STOP=1 \
       -U "$user" -d "$database" >"$out.raw" 2>"$out.err" <<'SQL'
 \pset tuples_only on
 \pset format unaligned
@@ -683,8 +690,11 @@ rb_pg_assert_readonly_log() { # container user [since]
   [[ -n $since ]] && log_args+=(--since "$since")
   while IFS= read -r statement; do
     checked=$((checked + 1))
+    # `SET temp_file_limit = 0`, exactly, is the one non-read the source sends:
+    # it tightens a resource limit of its own session so the server refuses any
+    # temporary file of the run (ReadOnlyClient::forbid_temp_files).
     if ! printf '%s\n' "$statement" | grep -Eq \
-        '^(SELECT|WITH|SHOW|TABLE|VALUES)\b|^COPY[[:space:]]*\(?.*\)?[[:space:]]+TO[[:space:]]+STDOUT'; then
+        '^(SELECT|WITH|SHOW|TABLE|VALUES)\b|^COPY[[:space:]]*\(?.*\)?[[:space:]]+TO[[:space:]]+STDOUT|^SET temp_file_limit = 0$'; then
       echo "FAIL: non-read statement from $user: $statement" >&2
       offenders=$((offenders + 1))
     fi
@@ -903,12 +913,20 @@ print("mongod commands checked: %d, all reads" % checked)
 ' "$app"
 }
 
-rb_pg_assert_no_temp_files() { # container
-  local container=$1 hits
-  hits=$(docker logs "$container" 2>&1 | grep -c 'temporary file:' || true)
+# I-NOTEMP evidence: the server logged no temporary file (`log_temp_files=0`).
+# `since` (as for rb_pg_assert_readonly_log) leaves out the harness's own
+# seeding: a fixture's `INSERT … SELECT … FROM generate_series(1, 100000)`
+# materializes the series and spills it on its own.
+rb_pg_assert_no_temp_files() { # container [since]
+  local container=$1 since=${2:-} hits
+  local -a log_args=()
+  [[ -n $since ]] && log_args+=(--since "$since")
+  hits=$(docker logs "${log_args[@]}" "$container" 2>&1 | grep -c 'temporary file:' || true)
   if (( hits > 0 )); then
-    echo "FAIL: the source spilled $hits temporary files (I-NOTEMP)" >&2
-    docker logs "$container" 2>&1 | grep 'temporary file:' | head -5 >&2
+    echo "FAIL: the source spilled $hits temporary files (I-NOTEMP)${since:+ since $since}" >&2
+    # The server logs the statement that wrote the file on the next line.
+    docker logs -t "${log_args[@]}" "$container" 2>&1 | grep -A1 'temporary file:' | head -10 |
+      cut -c1-400 >&2
     return 1
   fi
   echo "temporary files on the source: none"

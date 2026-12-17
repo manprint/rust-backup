@@ -508,6 +508,44 @@ prima di inviare un byte (`could not write to file
 "base/pgsql_tmp/…": No space left on device`). Le due release non si
 riconoscono a vicenda: il preflight lo dice (`catalog_rendering`).
 
+Due protezioni in più non dipendono dal fatto che le query del tool siano
+scritte bene:
+
+- **`work_mem=64MB`** nelle sessioni di sorgente. Le sole query che ordinano o
+  aggregano sono quelle sul catalogo di sistema; con il `work_mem` del server
+  (spesso 4 MB) un catalogo di migliaia di tabelle finiva già su disco. Un
+  ordinamento prende solo la memoria che gli serve, quindi su un catalogo
+  normale il valore non costa nulla.
+- **`temp_file_limit=0`** nelle sessioni di sorgente, quando il ruolo può
+  impostarlo: da quel momento il server **rifiuta** qualunque istruzione del
+  backup che scriverebbe anche un solo byte di file temporaneo, invece di
+  lasciarle riempire il disco. Il log della sorgente dice quale dei due casi
+  vale:
+
+  ```
+  source sessions refuse temporary files (temp_file_limit = 0): ...
+  source role rb_reader may not lower temp_file_limit; to have the server refuse every temporary file of a backup: ...
+  ```
+
+  Solo un superutente può abbassare `temp_file_limit`; da PostgreSQL 15 anche
+  un ruolo che ne ha il permesso. Per un ruolo di sola lettura:
+
+  ```sql
+  GRANT SET ON PARAMETER temp_file_limit TO rb_reader;   -- PostgreSQL 15+
+  ALTER ROLE rb_reader SET temp_file_limit = 0;           -- qualunque versione
+  ```
+
+  Il ruolo senza permesso non invia mai il `SET` (nessun `ERROR` nel log del
+  server a ogni connessione). Il backup funziona comunque, perché nessuna sua
+  istruzione ha bisogno di file temporanei; il permesso serve ad avere la
+  garanzia applicata dal server.
+
+`e2e/postgres_no_temp_files.sh` (T-PG-NOTEMP-LARGE) lo verifica dal vivo: una
+tabella `bytea` da 256 MiB e mille tabelle, con `work_mem=64kB` sul server, un
+backup a freddo e uno a caldo, e zero file temporanei contati da
+`pg_stat_database`. La query ordinata della 1.5.2, nella stessa situazione,
+viene fermata da `temp_file_limit`.
+
 ## `--overwrite`: cosa distrugge e quando
 
 Con `--overwrite` la destinazione, **prima** che arrivi il primo byte di
@@ -638,6 +676,7 @@ Schema completo in [07 — Sessioni YAML](07-sessioni-yaml.md).
 | analisi rifiutata per `default privileges (ALTER DEFAULT PRIVILEGES)` | regole sui privilegi degli oggetti *futuri*, quelli esistenti sono copiati: vedi [Caso frequente: `ALTER DEFAULT PRIVILEGES`](#caso-frequente-alter-default-privileges) |
 | exit `6` | la sorgente è cambiata durante l'esecuzione: fermare la scrittura sul cluster di origine e ripetere, oppure — se la sorgente deve restare in linea — usare [`--hot-backup`](#backup-a-caldo---hot-backup) su entrambi i lati |
 | exit `3`, `pass --hot-backup to the destination` | la sorgente ha fatto un backup a caldo: aggiungere `--hot-backup` anche alla destinazione |
+| `temporary file size exceeds temp_file_limit (0kB)` (`rust-backup forbids temporary files on the source`) | un'istruzione del backup avrebbe scritto un file temporaneo sulla sorgente e il server l'ha fermata invece di riempire il disco (vedi [Spazio su disco della sorgente](#spazio-su-disco-della-sorgente)). Con le query attuali può succedere solo con un catalogo enorme, oltre i 64 MB di `work_mem` per una query sul catalogo: segnalarlo, con il messaggio completo |
 | exit `5` | la rilettura della destinazione non coincide: **il ripristino non è valido**, non usarlo |
 | exit `5`, `views[…].definition differs at character N` | la vista restaurata non si rende come la destinazione rende il testo della sorgente (ogni definizione viene ridisegnata sulla destinazione con una vista temporanea prima del confronto); il messaggio mostra le due parti attorno al primo carattere diverso e una riga `note:` elenca, con il motivo, ogni vista che non è stato possibile ridisegnare |
 | exit `5`, `constraints[…].definition` o `indexes[…].definition differs at character N` | un vincolo `CHECK`/`EXCLUDE` o un indice restaurato non si rende come la destinazione rende il testo della sorgente. La differenza di sola resa (`ARRAY['a'::character varying]::text[]` contro `'a'::character varying::text`, tipica di Odoo) è assorbita dalla 1.3.6 con una tabella temporanea di prova; se l'errore resta, la riga `note:` dice se la prova è fallita e perché |

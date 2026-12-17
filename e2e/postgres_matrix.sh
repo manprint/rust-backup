@@ -910,6 +910,11 @@ for CASE in "${CASES[@]}"; do
   start_pg "$DST" "$DESTINATION_IMAGE" "$DST_PORT"
   bash "$FIXTURES/71_rbtest_extension.sh" "$DST" >/dev/null
   seed_source "$SRC" "$SOURCE_MAJOR"
+  # NOTEMP counts from here: the seeding spills on its own (see
+  # rb_pg_assert_no_temp_files). One second apart, so no seeding line shares
+  # the mark's second.
+  sleep 1
+  NOTEMP_MARK=$(date +%s)
 
   # Source fingerprint before any transfer (external immutability baseline).
   fp_before=$(data_checksum "$SRC" "$DATABASE")
@@ -1053,17 +1058,18 @@ for CASE in "${CASES[@]}"; do
     fail_row "CONSTR-LINE" "the destination printed no 'constraints:' line"
   fi
 
-  # I-NOTEMP (test ID T-PG-FP2): the source must not spill. Since § 3.3 the fingerprint folds an
-  # order-independent commitment and no longer sorts, so what remains is the
-  # data stream's `ORDER BY`, which the destination read-back depends on (see
-  # the Limits bullet in docs/modules/POSTGRES.md). The check therefore still
-  # reports rather than fails (`RB_PG_NOTEMP_MODE=strict` to enforce).
-  if rb_pg_assert_no_temp_files "$SRC"; then
+  # I-NOTEMP (test ID T-PG-FP2): the source must not spill. Nothing of a run
+  # sorts data any more — the fingerprint since § 3.3, the data stream since
+  # 1.5.3 — the catalog queries run with `work_mem=64MB`, and the backup role
+  # here is a superuser, so its sessions also have `temp_file_limit=0`. Every
+  # temporary file the source logs from the end of the seeding on (the oracle's
+  # sort included) fails the row. `RB_PG_NOTEMP_MODE=warn` reports instead.
+  if rb_pg_assert_no_temp_files "$SRC" "$NOTEMP_MARK"; then
     pass_row "NOTEMP"
-  elif [[ ${RB_PG_NOTEMP_MODE:-warn} == "strict" ]]; then
+  elif [[ ${RB_PG_NOTEMP_MODE:-strict} == "strict" ]]; then
     fail_row "NOTEMP" "the source spilled a temporary file"
   else
-    skip_row "NOTEMP" "the data stream still sorts; the fingerprint no longer does (§ 3.3)"
+    skip_row "NOTEMP" "the source spilled a temporary file (RB_PG_NOTEMP_MODE=warn)"
   fi
 
   # 4) External oracles.

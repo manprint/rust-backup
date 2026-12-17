@@ -18,6 +18,27 @@
   it is reached instead of before the plan. Source-side option; the
   destination follows the plan. A listing-only plan needs a 1.6.0 destination:
   an older one refuses it at preflight. Plans without the option are unchanged.
+- **postgres: the source server refuses temporary files itself.** 1.5.3 removed
+  the sort that filled a source disk; nothing stopped the next query that
+  might spill. Source sessions now start with `work_mem=64MB` (the catalog
+  queries are the only ones that sort; at a server's 4 MB a catalog of a few
+  thousand tables spilled), and when the role may lower it — a superuser, or
+  from PostgreSQL 15 `GRANT SET ON PARAMETER temp_file_limit` — every source
+  session sets `temp_file_limit = 0`, so a statement that would write a
+  temporary file fails (`temporary file size exceeds temp_file_limit (0kB)`)
+  instead of filling the disk. A role without the privilege never sends the
+  `SET`; the run logs which case holds and how to grant it (or `ALTER ROLE …
+  SET temp_file_limit = 0`). New live test `e2e/postgres_no_temp_files.sh`
+  (T-PG-NOTEMP-LARGE): a 256 MiB `bytea` table and a thousand tables under
+  `work_mem=64kB`, cold and hot, zero temporary files on the source; the 1.5.2
+  sorted `COPY` is stopped in the same setting.
+- **e2e: the matrix's NOTEMP row is enforced** (`RB_PG_NOTEMP_MODE` now
+  defaults to `strict`). Its remaining spills were the harness's own: the
+  external data oracle sorted every table on the source at the server's 4 MB
+  `work_mem` (now `PGOPTIONS='-c work_mem=512MB'`), and a fixture's
+  `generate_series(1, 100000)` spilled during seeding (the row now counts from
+  the end of the seeding). A failing row prints the statement that wrote the
+  file.
 
 ## 1.5.3
 
