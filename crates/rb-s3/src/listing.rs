@@ -15,14 +15,16 @@
 //! keys that sort between `C` and the entry after it, so splicing each level's
 //! listing in place of its common prefix rebuilds the flat listing, key for
 //! key. A level runs ahead of the consumer by at most a few pages, and at most
-//! [`LIST_CONCURRENCY`] upcoming levels are started ahead of it, so memory
-//! stays bounded whatever the bucket's size.
+//! twice [`LIST_CONCURRENCY`] upcoming levels are started ahead of it — the
+//! others start, in key order, as those are consumed — so memory stays bounded
+//! whatever the bucket's size and the listing stays parallel however wide a
+//! level is.
 //!
 //! Every request is a `ListObjectsV2`: the module issues them through the
 //! [`PageFn`] its side provides (the source's read-only handle, or the
 //! destination's client).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use futures_util::future::BoxFuture;
 use futures_util::stream::{self, BoxStream, StreamExt};
@@ -134,9 +136,23 @@ enum Entry {
     Object(Listed),
     /// A common prefix whose level is already being listed.
     Started(Level),
-    /// A common prefix left to the consumer: no slot was free when it was
-    /// seen, and blocking for one could wait on the consumer itself.
-    Deferred(String),
+    /// A common prefix seen while every slot was taken. Its page's starter
+    /// task starts it as soon as a slot frees ([`start_when_free`]); the
+    /// consumer starts it itself, without a slot, if it gets there first.
+    Pending(Arc<Pending>),
+}
+
+/// A common prefix waiting for a slot, shared by the consumer and the starter
+/// task of its page.
+struct Pending {
+    state: Mutex<PendingState>,
+}
+
+enum PendingState {
+    Waiting(String),
+    Started(Level),
+    /// The consumer has taken it.
+    Claimed,
 }
 
 /// Every object under `prefix` — limited to `range` (full keys) when given —
@@ -181,16 +197,35 @@ fn flatten(ctx: Ctx, level: Level) -> BoxStream<'static, Result<Listed>> {
     .boxed()
 }
 
-/// An entry as the consumer reads it. A deferred level is started only now,
-/// without a slot: nothing comes before it any more, so it is the next thing
-/// the consumer waits for.
+/// An entry as the consumer reads it. A pending level its starter has not
+/// reached yet is started now, without a slot: nothing comes before it any
+/// more, so it is the next thing the consumer waits for, and waiting for a
+/// slot could wait on the consumer itself.
 fn entry_stream(ctx: &Ctx, entry: Entry) -> BoxStream<'static, Result<Listed>> {
     match entry {
         Entry::Object(object) => stream::once(async move { Ok(object) }).boxed(),
         Entry::Started(level) => flatten(ctx.clone(), level),
-        Entry::Deferred(prefix) => {
-            let level = spawn_level(ctx.clone(), prefix, None);
-            flatten(ctx.clone(), level)
+        Entry::Pending(pending) => {
+            let state = std::mem::replace(
+                &mut *pending.state.lock().unwrap_or_else(PoisonError::into_inner),
+                PendingState::Claimed,
+            );
+            match state {
+                PendingState::Started(level) => flatten(ctx.clone(), level),
+                PendingState::Waiting(prefix) => {
+                    flatten(ctx.clone(), spawn_level(ctx.clone(), prefix, None))
+                }
+                PendingState::Claimed => {
+                    let phase = ctx.phase;
+                    stream::once(async move {
+                        Err(BackupError::phase(
+                            phase,
+                            "S3 listing: a common prefix was consumed twice",
+                        ))
+                    })
+                    .boxed()
+                }
+            }
         }
     }
 }
@@ -209,12 +244,50 @@ fn spawn_level(ctx: Ctx, prefix: String, slot: Option<OwnedSemaphorePermit>) -> 
 }
 
 /// Start the level of a common prefix now if a slot is free; otherwise leave
-/// it to be started when the consumer reaches it.
+/// it pending, for its page's starter or the consumer.
 fn start(ctx: &Ctx, prefix: String) -> Entry {
     match Arc::clone(&ctx.slots).try_acquire_owned() {
         Ok(slot) => Entry::Started(spawn_level(ctx.clone(), prefix, Some(slot))),
-        Err(_) => Entry::Deferred(prefix),
+        Err(_) => Entry::Pending(Arc::new(Pending {
+            state: Mutex::new(PendingState::Waiting(prefix)),
+        })),
     }
+}
+
+/// Start a page's pending levels, in key order, each as soon as a slot frees.
+///
+/// Without this a page with more common prefixes than free slots — an Odoo
+/// filestore's 256 `filestore/xx/` directories in one page, against 64 slots —
+/// left the rest to the consumer, which starts a level only when it reaches
+/// it: past the first 64 directories the listing ran one request at a time,
+/// 22 minutes for 331 000 objects on a MinIO that lists a range of 50 000 in
+/// 30 seconds.
+///
+/// The starter holds the pending levels weakly and never blocks the consumer:
+/// one the consumer reaches first is started by the consumer, and the slot the
+/// starter then gets for it goes to the next. A listing that is dropped drops
+/// its levels and their slots, so a waiting starter wakes, finds nothing left
+/// and ends.
+fn start_when_free(ctx: Ctx, pending: Vec<Weak<Pending>>) {
+    tokio::spawn(async move {
+        for weak in pending {
+            if weak.strong_count() == 0 {
+                continue;
+            }
+            let Ok(slot) = Arc::clone(&ctx.slots).acquire_owned().await else {
+                return;
+            };
+            let Some(pending) = weak.upgrade() else {
+                continue;
+            };
+            let mut state = pending.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if let PendingState::Waiting(prefix) =
+                std::mem::replace(&mut *state, PendingState::Claimed)
+            {
+                *state = PendingState::Started(spawn_level(ctx.clone(), prefix, Some(slot)));
+            }
+        }
+    });
 }
 
 async fn list_level(ctx: &Ctx, prefix: &str, tx: &mpsc::Sender<Result<Vec<Entry>>>) -> Result<()> {
@@ -244,6 +317,16 @@ async fn list_level(ctx: &Ctx, prefix: &str, tx: &mpsc::Sender<Result<Vec<Entry>
                 Name::Prefix(prefix) => start(ctx, prefix),
             })
             .collect();
+        let pending: Vec<Weak<Pending>> = entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Pending(pending) => Some(Arc::downgrade(pending)),
+                _ => None,
+            })
+            .collect();
+        if !pending.is_empty() {
+            start_when_free(ctx.clone(), pending);
+        }
         if tx.send(Ok(entries)).await.is_err() {
             return Ok(());
         }
@@ -545,6 +628,79 @@ mod tests {
             started.elapsed() < std::time::Duration::from_millis(20 * requests as u64 / 2),
             "{requests} requests took {:?}",
             started.elapsed()
+        );
+    }
+
+    /// A level with more common prefixes than slots — an Odoo filestore's 256
+    /// directories in one page — is listed in parallel to its end, not one
+    /// directory at a time once the first slots are spent.
+    #[tokio::test]
+    async fn a_wide_level_stays_parallel_past_the_slots() {
+        let owned: Vec<String> = (0..300)
+            .flat_map(|dir| (0..3).map(move |file| format!("filestore/{dir:03x}/{file}")))
+            .collect();
+        let keys: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let (requests, in_flight, peak) = (
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let delay = std::time::Duration::from_millis(20);
+        let pages = server(
+            &keys,
+            1000,
+            Arc::clone(&requests),
+            in_flight,
+            Arc::clone(&peak),
+            delay,
+        );
+        let started = std::time::Instant::now();
+        let listed: Vec<String> = list(pages, Some("filestore/"), None, 4, Phase::Analyze)
+            .map(|listed| listed.unwrap().key)
+            .collect()
+            .await;
+        let elapsed = started.elapsed();
+        let mut sorted = owned.clone();
+        sorted.sort();
+        assert_eq!(listed, sorted);
+        let requests = requests.load(Ordering::SeqCst);
+        assert_eq!(requests, 301);
+        assert_eq!(peak.load(Ordering::SeqCst), 4);
+        // Four at a time: about a quarter of the serial time. One directory at
+        // a time past the first eight would take nearly all of it.
+        assert!(
+            elapsed < delay * (requests as u32) / 2,
+            "{requests} requests took {elapsed:?}"
+        );
+    }
+
+    /// A listing dropped while levels still wait for a slot ends cleanly: its
+    /// starter tasks find nothing left to start.
+    #[tokio::test]
+    async fn a_dropped_listing_leaves_no_level_running() {
+        let owned: Vec<String> = (0..200).map(|dir| format!("d/{dir:03}/k")).collect();
+        let keys: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let pages = server(
+            &keys,
+            1000,
+            Arc::clone(&requests),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            std::time::Duration::from_millis(5),
+        );
+        let first: Vec<_> = list(pages, Some("d/"), None, 2, Phase::Analyze)
+            .take(3)
+            .collect()
+            .await;
+        assert_eq!(first.len(), 3);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let settled = requests.load(Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(requests.load(Ordering::SeqCst), settled);
+        assert!(
+            settled < 50,
+            "{settled} requests after the listing was dropped"
         );
     }
 

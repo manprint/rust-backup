@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.6.1
+
+- **s3: a listing stays parallel past its first 64 directories.** A level
+  with more common prefixes than the 64 levels a listing may run ahead — an
+  Odoo filestore's 256 `filestore/xx/` directories, all in one page — left
+  the rest to the consumer, which started each only on reaching it: past the
+  first 64 directories the listing ran one request at a time. Every pending
+  level now starts, in key order, as soon as a started one is consumed
+  (`listing.rs`, `start_when_free`); memory stays bounded by the same 64
+  levels. Measured on a MinIO serving a filestore of 331 464 objects
+  (25 GiB, 22 ms): full listing about 19 minutes → 4, `plan --listing-only`
+  more than 25 minutes → 7. It applies to every listing on both sides —
+  layout, segment plans, fingerprints, the destination's checks — with or
+  without `--listing-only`. The plan and the wire are unchanged.
+
 ## 1.6.0
 
 - **s3: `--listing-only` (`listing_only: true`) plans a bucket from the
