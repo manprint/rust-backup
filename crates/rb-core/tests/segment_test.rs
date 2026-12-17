@@ -218,15 +218,21 @@ impl Source for SegSource {
     }
 
     async fn segment_fingerprint(&self, index: u32) -> Result<String> {
+        // Counted when the read starts, not when it ends: two reads whose
+        // sleeps expire on one timer tick would otherwise be recorded in
+        // whatever order their task polls them.
+        let count = {
+            let mut reads = self.reads.lock().unwrap();
+            let count = reads.entry(index).or_default();
+            *count += 1;
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("fp{index}#{count}"));
+            *count
+        };
         tokio::time::sleep(self.slow).await;
-        let mut reads = self.reads.lock().unwrap();
-        let count = reads.entry(index).or_default();
-        *count += 1;
-        self.events
-            .lock()
-            .unwrap()
-            .push(format!("fp{index}#{count}"));
-        Ok(if self.drifting_segment == Some(index) && *count > 1 {
+        Ok(if self.drifting_segment == Some(index) && count > 1 {
             format!("seg-{index}-changed")
         } else {
             format!("seg-{index}")
