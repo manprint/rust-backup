@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.6.0
+
+- **s3: `--listing-only` (`listing_only: true`) plans a bucket from the
+  listing alone.** Before the plan the source made a `HeadObject`, a
+  `GetObjectTagging` and a `GetObjectAcl` per object (64 at a time) — about
+  17 minutes per million objects at 50 ms before the destination saw a plan —
+  and the closing audit a `HeadObject` per object again. With the option the
+  plan, every fingerprint and the closing audit come from `ListObjectsV2`
+  (key, size, ETag, storage class, last-modified time). Each object's
+  metadata and entity headers are taken from the `GetObject` that reads it and
+  travel as an in-stream header ahead of its bytes, covered by the item's
+  BLAKE3 (`rb-s3/src/headed.rs`); its tags and ACL are probed alongside that
+  read. The destination checks the header against the plan, restores the
+  object with it and replays it in the read-back. An object this build cannot
+  copy (tags, non-default ACL, SSE-KMS/SSE-C, `Expires`) now stops the run when
+  it is reached instead of before the plan. Source-side option; the
+  destination follows the plan. A listing-only plan needs a 1.6.0 destination:
+  an older one refuses it at preflight. Plans without the option are unchanged.
+
 ## 1.5.3
 
 - **postgres: the source never asks for temporary disk space.** Every table was

@@ -246,6 +246,9 @@ struct ModuleParamArgs {
     /// s3: use path-style addressing (MinIO).
     #[arg(long = "path-style", env = "RUST_BACKUP_PATH_STYLE", value_parser = boolish(), num_args = 0..=1, default_missing_value = "true", require_equals = true)]
     path_style: Option<bool>,
+    /// s3 source: plan from the listing alone — no HeadObject, tag or ACL read per object before the plan; each object's headers travel with its bytes, its tag and ACL checks run as it is read.
+    #[arg(long = "listing-only", env = "RUST_BACKUP_LISTING_ONLY", value_parser = boolish(), num_args = 0..=1, default_missing_value = "true", require_equals = true)]
+    listing_only: Option<bool>,
     /// filesystem: follow symlinks.
     #[arg(long = "follow-symlinks", env = "RUST_BACKUP_FOLLOW_SYMLINKS", value_parser = boolish(), num_args = 0..=1, default_missing_value = "true", require_equals = true)]
     follow_symlinks: Option<bool>,
@@ -410,6 +413,7 @@ impl ModuleParamArgs {
         put_bool("admin", self.admin);
         put_bool("overwrite", self.overwrite);
         put_bool("path_style", self.path_style);
+        put_bool("listing_only", self.listing_only);
         put_bool("follow_symlinks", self.follow_symlinks);
         put_bool("preserve_xattr", self.preserve_xattr);
         put_bool("allow_atime_updates", self.allow_atime_updates);

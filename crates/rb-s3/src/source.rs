@@ -33,10 +33,10 @@ use rb_core::plan::{BackupMode, BackupPlan, IntegritySpec, PlanItem, PLAN_FORMAT
 use rb_core::wire::CHUNK_SIZE;
 
 use crate::{
-    acl_is_owner_only_full_control, canonical_policy_bytes, client, decode_plan, http_status,
-    now_rfc3339, pipeline_permits, read_resuming, sdk_error, unsupported_object_features,
-    AbortOnDrop, KeyRange, S3Object, S3Params, S3Plan, PIPELINE_BUDGET_KIB, PIPELINE_OBJECT_BYTES,
-    REQUEST_CONCURRENCY,
+    acl_is_owner_only_full_control, canonical_policy_bytes, client, decode_plan, encode_payload,
+    http_status, now_rfc3339, pipeline_permits, read_resuming, sdk_error,
+    unsupported_object_features, AbortOnDrop, KeyRange, S3Object, S3Params, S3Plan,
+    PIPELINE_BUDGET_KIB, PIPELINE_OBJECT_BYTES, REQUEST_CONCURRENCY,
 };
 
 /// The only handle the S3 source holds on the bucket it reads.
@@ -127,6 +127,9 @@ pub(crate) struct S3Source {
     /// The segments analyzed so far: a segment's first fingerprint (before its
     /// transfer) also makes the tag and ACL probes, its second does not.
     analyzed_segments: Mutex<std::collections::BTreeSet<u32>>,
+    /// Whether the listing-only notice was printed (once per run, not per
+    /// segment).
+    listing_only_announced: AtomicBool,
 }
 
 /// Plan bytes a segment may fill before it is cut, whatever its object count:
@@ -196,6 +199,7 @@ impl S3Source {
             layout: Mutex::new(None),
             segment_baseline: Mutex::new(None),
             analyzed_segments: Mutex::new(std::collections::BTreeSet::new()),
+            listing_only_announced: AtomicBool::new(false),
         }
     }
 
@@ -217,6 +221,18 @@ impl S3Source {
             .map_err(|_| BackupError::phase(Phase::Analyze, "S3 layout lock poisoned"))?
             .as_ref()
             .and_then(|layout| layout.policy.clone()))
+    }
+
+    /// Say, once per run, what a listing-only plan moves into the transfer.
+    fn announce_listing_only(&self, objects: usize) {
+        if self.params.listing_only && !self.listing_only_announced.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                bucket = %self.params.bucket,
+                objects,
+                "listing-only plan: each object's headers, tags and ACL are read with its bytes \
+                 during the transfer; an object this build cannot copy stops the run there"
+            );
+        }
     }
 
     /// Read the objects of segment `index`, with the probes when the segment
@@ -383,18 +399,35 @@ impl S3Source {
     }
 
     /// Send one large object, read in `buffer`-sized steps straight onto the
-    /// wire: its memory is one wire chunk, whatever its size.
+    /// wire: its memory is one wire chunk, whatever its size. In a
+    /// listing-only plan the item opens with the object's in-stream header,
+    /// taken from the `GetObject` that reads it.
     async fn stream_object(
         &self,
         item: &PlanItem,
         object: &S3Object,
+        headed: bool,
         buffer: &mut [u8],
         sink: &mut dyn ChunkSink,
     ) -> Result<()> {
         let bucket = self.params.bucket.as_str();
-        let mut body = open_body(&self.s3, bucket, object, 0).await?;
+        let (opened, probe) = futures_util::future::join(
+            open_object(&self.s3, bucket, object, 0),
+            transfer_probe(&self.s3, &self.params, &object.key, headed),
+        )
+        .await;
+        let (mut body, described) = opened?;
+        probe?;
         let mut hasher = blake3::Hasher::new();
         let mut offset = 0_u64;
+        if headed {
+            let header = object_header(object, described)?;
+            hasher.update(&header);
+            sink.send_chunk(item.id, 0, &header).await?;
+            offset = header.len() as u64;
+        }
+        // Where the object's own bytes start within the item.
+        let body_start = offset;
         let mut resumes = 0_u32;
         loop {
             let read = read_object(
@@ -403,7 +436,7 @@ impl S3Source {
                 object,
                 &mut body,
                 buffer,
-                offset,
+                offset - body_start,
                 &mut resumes,
             )
             .await?;
@@ -414,12 +447,39 @@ impl S3Source {
             sink.send_chunk(item.id, offset, &buffer[..read]).await?;
             offset += read as u64;
         }
-        if offset != item.estimated_bytes {
+        if offset - body_start != item.estimated_bytes {
             return Err(changed_size(&object.key));
         }
         let digest = hasher.finalize().to_hex();
         sink.finish_item(item.id, offset, digest.as_ref()).await
     }
+}
+
+/// A listing-only plan's tag and ACL probe for one object, made while the
+/// object is read instead of before the plan; nothing for any other plan.
+async fn transfer_probe(s3: &ReadOnlyS3, params: &S3Params, key: &str, headed: bool) -> Result<()> {
+    if !headed {
+        return Ok(());
+    }
+    probe_object_fidelity(s3, params, key, Phase::Transfer).await
+}
+
+/// The in-stream header for an object of a listing-only plan, from the
+/// description its `GetObject` returned. The features this build refuses to
+/// copy are refused here, before a byte of the object is sent: the listing
+/// could not show them.
+fn object_header(listed: &S3Object, described: S3Object) -> Result<Vec<u8>> {
+    if described.size != listed.size {
+        return Err(changed_size(&listed.key));
+    }
+    let unsupported = unsupported_object_features(&described);
+    if !unsupported.is_empty() {
+        return Err(BackupError::phase(
+            Phase::Transfer,
+            format!("S3 object {:?}: {}", listed.key, unsupported.join("; ")),
+        ));
+    }
+    crate::headed::encode(&described, Phase::Transfer)
 }
 
 /// Open the body of `object` from byte `at`.
@@ -435,6 +495,19 @@ async fn open_body(
     object: &S3Object,
     at: u64,
 ) -> Result<ObjectBody> {
+    Ok(open_object(s3, bucket, object, at).await?.0)
+}
+
+/// [`open_body`], with the object's description as this `GetObject` returned
+/// it — the same fields `HeadObject` gives, read from the same response as
+/// the bytes. Its size is the length of what was opened: the whole object only
+/// from byte 0.
+async fn open_object(
+    s3: &ReadOnlyS3,
+    bucket: &str,
+    object: &S3Object,
+    at: u64,
+) -> Result<(ObjectBody, S3Object)> {
     let response = s3
         .get_object()
         .bucket(bucket)
@@ -463,7 +536,30 @@ async fn open_body(
                 )
             }
         })?;
-    Ok(Box::new(response.body.into_async_read()))
+    let described = S3Object {
+        key: object.key.clone(),
+        size: response.content_length().unwrap_or(0).max(0) as u64,
+        etag: response.e_tag().map(str::to_owned),
+        content_type: response.content_type().map(str::to_owned),
+        storage_class: response.storage_class().map(|v| v.as_str().to_owned()),
+        server_side_encryption: response
+            .server_side_encryption()
+            .map(|v| v.as_str().to_owned()),
+        metadata: response
+            .metadata()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .collect(),
+        content_encoding: response.content_encoding().map(str::to_owned),
+        cache_control: response.cache_control().map(str::to_owned),
+        content_disposition: response.content_disposition().map(str::to_owned),
+        content_language: response.content_language().map(str::to_owned),
+        expires: response.expires_string().map(str::to_owned),
+        website_redirect_location: response.website_redirect_location().map(str::to_owned),
+        last_modified: None,
+    };
+    Ok((Box::new(response.body.into_async_read()), described))
 }
 
 /// An object body being read. Boxed so that a resumed body has the same type
@@ -507,8 +603,35 @@ async fn read_object(
 
 /// Read one small object whole, for the transfer pipeline. Exactly
 /// `object.size` bytes or an error: a body that ends early or runs on means
-/// the object is no longer the one the plan describes.
-async fn fetch_whole(s3: ReadOnlyS3, bucket: String, object: S3Object) -> Result<Vec<u8>> {
+/// the object is no longer the one the plan describes. With `headed` (a
+/// listing-only plan), also the object's in-stream header, from the same
+/// `GetObject`, and its tag and ACL probe, made alongside it.
+async fn fetch_whole(
+    s3: ReadOnlyS3,
+    params: Arc<S3Params>,
+    object: S3Object,
+    headed: bool,
+) -> Result<(Option<Vec<u8>>, Vec<u8>)> {
+    let (fetched, probe) = futures_util::future::join(
+        fetch_body(&s3, &params.bucket, &object),
+        transfer_probe(&s3, &params, &object.key, headed),
+    )
+    .await;
+    let (body, described) = fetched?;
+    probe?;
+    let header = headed
+        .then(|| object_header(&object, described))
+        .transpose()?;
+    Ok((header, body))
+}
+
+/// The body of [`fetch_whole`], and the description its `GetObject` returned.
+async fn fetch_body(
+    s3: &ReadOnlyS3,
+    bucket: &str,
+    object: &S3Object,
+) -> Result<(Vec<u8>, S3Object)> {
+    let (s3, bucket, object) = (s3.clone(), bucket.to_owned(), object.clone());
     let size = usize::try_from(object.size).map_err(|_| {
         BackupError::phase(
             Phase::Transfer,
@@ -516,7 +639,7 @@ async fn fetch_whole(s3: ReadOnlyS3, bucket: String, object: S3Object) -> Result
         )
     })?;
     let mut whole = vec![0_u8; size];
-    let mut body = open_body(&s3, &bucket, &object, 0).await?;
+    let (mut body, described) = open_object(&s3, &bucket, &object, 0).await?;
     let mut filled = 0;
     let mut resumes = 0_u32;
     while filled < size {
@@ -550,7 +673,7 @@ async fn fetch_whole(s3: ReadOnlyS3, bucket: String, object: S3Object) -> Result
     if filled != size || extra != 0 {
         return Err(changed_size(&object.key));
     }
-    Ok(whole)
+    Ok((whole, described))
 }
 
 /// An object whose body is not the size its plan entry says: it was replaced
@@ -573,9 +696,11 @@ fn changed_since_planned(hot: bool, error: BackupError) -> Result<String> {
 /// What the transfer pipeline hands the sender for one plan item (by its
 /// index in the plan), in plan order.
 enum Ahead {
-    /// A small object, already read whole, with the budget it occupies.
+    /// A small object, already read whole, with the budget it occupies (and
+    /// its in-stream header, in a listing-only plan).
     Fetched {
         index: usize,
+        header: Option<Vec<u8>>,
         body: Vec<u8>,
         _permit: OwnedSemaphorePermit,
     },
@@ -654,11 +779,16 @@ impl Source for S3Source {
             }
         };
         validate_source_fidelity(&self.s3, &self.params, &state.objects, state.probes).await?;
+        self.announce_listing_only(state.objects.len());
         build_plan(&self.params, state.objects, state.policy, now_rfc3339())
     }
 
     async fn stream_out(&self, plan: &BackupPlan, sink: &mut dyn ChunkSink) -> Result<()> {
         let payload = decode_plan(plan, Phase::Transfer)?;
+        // The plan, not this side's setting, says how its items are framed: the
+        // destination reads them as the plan says.
+        let headed = payload.headers_in_stream;
+        let params = Arc::new(self.params.clone());
         let mut objects = Vec::with_capacity(plan.items.len());
         for item in &plan.items {
             let object = payload
@@ -696,12 +826,13 @@ impl Source for S3Source {
                         break;
                     };
                     let object = objects[index].clone();
-                    let fetch = fetch_whole(self.s3.clone(), self.params.bucket.clone(), object);
+                    let fetch = fetch_whole(self.s3.clone(), Arc::clone(&params), object, headed);
                     let hot = self.params.hot_backup;
                     ahead.push_back(AbortOnDrop(tokio::spawn(async move {
                         match fetch.await {
-                            Ok(body) => Ok(Ahead::Fetched {
+                            Ok((header, body)) => Ok(Ahead::Fetched {
                                 index,
+                                header,
                                 body,
                                 _permit: permit,
                             }),
@@ -727,7 +858,12 @@ impl Source for S3Source {
                 BackupError::phase(Phase::Transfer, format!("S3 read task failed: {error}"))
             })?;
             match next? {
-                Ahead::Fetched { index, body, .. } => {
+                Ahead::Fetched {
+                    index,
+                    header,
+                    body,
+                    ..
+                } => {
                     let item = &plan.items[index];
                     if body.len() as u64 != item.estimated_bytes {
                         let error = changed_size(&item.name);
@@ -737,6 +873,11 @@ impl Source for S3Source {
                     }
                     let mut hasher = blake3::Hasher::new();
                     let mut offset = 0_u64;
+                    if let Some(header) = &header {
+                        hasher.update(header);
+                        sink.send_chunk(item.id, 0, header).await?;
+                        offset = header.len() as u64;
+                    }
                     for chunk in body.chunks(CHUNK_SIZE) {
                         hasher.update(chunk);
                         sink.send_chunk(item.id, offset, chunk).await?;
@@ -748,7 +889,7 @@ impl Source for S3Source {
                 Ahead::Stream { index } => {
                     let item = &plan.items[index];
                     if let Err(error) = self
-                        .stream_object(item, objects[index], &mut buffer, sink)
+                        .stream_object(item, objects[index], headed, &mut buffer, sink)
                         .await
                     {
                         // Whatever was sent of it is dropped by the destination.
@@ -861,6 +1002,7 @@ impl Source for S3Source {
             analyzed.insert(index);
         }
         validate_source_fidelity(&self.s3, &self.params, &state.objects, state.probes).await?;
+        self.announce_listing_only(state.objects.len());
         let range = self.segment_range(index)?;
         let prefix = self.params.prefix.as_deref().unwrap_or("");
         let relative = |key: Option<String>| {
@@ -872,8 +1014,7 @@ impl Source for S3Source {
             after: relative(range.after),
             upto: relative(range.upto),
         });
-        plan.payload = serde_json::to_value(payload)
-            .map_err(|e| BackupError::phase(Phase::Analyze, format!("serialize S3 plan: {e}")))?;
+        plan.payload = encode_payload(payload, Phase::Analyze)?;
         Ok(plan)
     }
 }
@@ -909,6 +1050,8 @@ pub(crate) fn build_plan(
         source_bucket: params.bucket.clone(),
         source_prefix: params.prefix.clone(),
         objects,
+        listed: None,
+        headers_in_stream: params.listing_only,
         policy,
         range: None,
     };
@@ -925,8 +1068,7 @@ pub(crate) fn build_plan(
         estimated_bytes,
         integrity: IntegritySpec::default(),
         items,
-        payload: serde_json::to_value(payload)
-            .map_err(|e| BackupError::phase(Phase::Analyze, format!("serialize S3 plan: {e}")))?,
+        payload: encode_payload(payload, Phase::Analyze)?,
         segment: None,
     })
 }
@@ -960,6 +1102,11 @@ async fn validate_source_fidelity(
                 format!("S3 object {:?}: {}", object.key, unsupported.join("; ")),
             ));
         }
+    }
+    // A listing-only plan probes each object while it reads it (`fetch_whole`,
+    // `stream_object`): nothing more before the plan.
+    if params.listing_only {
+        return Ok(());
     }
     // The probes made with the headers: the refusal names the first offending
     // object in key order, as below.
@@ -1001,12 +1148,17 @@ async fn check_object_fidelity(
     params: &S3Params,
     object: &S3Object,
 ) -> Result<()> {
-    probe_object_fidelity(s3, params, &object.key).await
+    probe_object_fidelity(s3, params, &object.key, Phase::Analyze).await
 }
 
 /// [`check_object_fidelity`] by key, for the pass that has not described the
-/// object yet.
-async fn probe_object_fidelity(s3: &ReadOnlyS3, params: &S3Params, key: &str) -> Result<()> {
+/// object yet, and for a listing-only plan's transfer (`phase`).
+async fn probe_object_fidelity(
+    s3: &ReadOnlyS3,
+    params: &S3Params,
+    key: &str,
+    phase: Phase,
+) -> Result<()> {
     // The two probes are independent reads: issued together, an object costs
     // one round-trip of waiting instead of two. Their answers are still judged
     // in a fixed order, so the refusal does not depend on which came first.
@@ -1026,23 +1178,21 @@ async fn probe_object_fidelity(s3: &ReadOnlyS3, params: &S3Params, key: &str) ->
     {
         return Ok(());
     }
-    let tags =
-        tags.map_err(|e| sdk_error(Phase::Analyze, format!("read S3 object tags {:?}", key), e))?;
+    let tags = tags.map_err(|e| sdk_error(phase, format!("read S3 object tags {:?}", key), e))?;
     if !tags.tag_set().is_empty() {
         return Err(BackupError::phase(
-            Phase::Analyze,
+            phase,
             format!(
                 "S3 object {:?} has tags; object tags are not preserved",
                 key
             ),
         ));
     }
-    let acl =
-        acl.map_err(|e| sdk_error(Phase::Analyze, format!("read S3 object ACL {:?}", key), e))?;
+    let acl = acl.map_err(|e| sdk_error(phase, format!("read S3 object ACL {:?}", key), e))?;
     let owner_id = acl.owner().and_then(|owner| owner.id());
     if !acl_is_owner_only_full_control(owner_id, acl.grants()) {
         return Err(BackupError::phase(
-            Phase::Analyze,
+            phase,
             format!(
                 "S3 object {:?} has a non-default ACL; object ACLs are not preserved",
                 key
@@ -1074,8 +1224,20 @@ async fn list_objects_in(
     probe: bool,
     range: Option<&KeyRange>,
 ) -> Result<(Vec<S3Object>, Option<Vec<Option<BackupError>>>)> {
-    let keys = list_keys(s3, params, phase, range).await?;
-    let total = keys.len();
+    let listed = list_entries(s3, params, phase, range).await?;
+    let total = listed.len();
+    if params.listing_only {
+        // The listing is the catalog: key, size, ETag, storage class and
+        // modification time. Each object's other headers come from the
+        // `GetObject` that copies it, its tags and ACL with them.
+        tracing::info!(
+            bucket = %params.bucket,
+            objects = total,
+            "S3 listing complete (listing-only: no per-object request before the plan)"
+        );
+        return Ok((listed.into_iter().map(listed_object).collect(), None));
+    }
+    let keys: Vec<String> = listed.into_iter().map(|entry| entry.key).collect();
     if probe {
         tracing::info!(
             bucket = %params.bucket,
@@ -1101,7 +1263,7 @@ async fn list_objects_in(
             }
             let (object, fidelity) = futures_util::future::join(
                 describe_object(s3, params, key.clone(), phase),
-                probe_object_fidelity(s3, params, &key),
+                probe_object_fidelity(s3, params, &key, phase),
             )
             .await;
             Ok::<_, BackupError>((object?, fidelity.err()))
@@ -1140,13 +1302,13 @@ async fn list_objects_in(
 /// oversized bucket is refused after a few hundred listing requests. Checking
 /// the ceiling page by page between the HEADs refused it only after 200 000
 /// HEADs — 38 minutes on a remote endpoint — for a run that could never start.
-async fn list_keys(
+async fn list_entries(
     s3: &ReadOnlyS3,
     params: &S3Params,
     phase: Phase,
     range: Option<&KeyRange>,
-) -> Result<Vec<String>> {
-    let mut keys: Vec<String> = Vec::new();
+) -> Result<Vec<crate::listing::Listed>> {
+    let mut keys: Vec<crate::listing::Listed> = Vec::new();
     let mut listing = crate::listing::list(
         source_pages(s3, &params.bucket, phase),
         params.prefix.as_deref(),
@@ -1155,7 +1317,7 @@ async fn list_keys(
         phase,
     );
     while let Some(object) = listing.next().await {
-        keys.push(object?.key);
+        keys.push(object?);
         if keys.len() > MAX_PLAN_ITEMS {
             // A run cuts a bucket into segments of at most half this many
             // objects; a segment only reaches it when objects keep arriving in
@@ -1203,6 +1365,20 @@ fn source_pages(s3: &ReadOnlyS3, bucket: &str, phase: Phase) -> crate::listing::
     })
 }
 
+/// A listing-only plan's catalog entry: what `ListObjectsV2` says of the
+/// object. The modification time makes the fingerprints built from it see a
+/// copy of the object onto itself (new metadata, same bytes and ETag).
+fn listed_object(listed: crate::listing::Listed) -> S3Object {
+    S3Object {
+        key: listed.key,
+        size: listed.size,
+        etag: (!listed.e_tag.is_empty()).then_some(listed.e_tag),
+        storage_class: listed.storage_class,
+        last_modified: (!listed.last_modified.is_empty()).then_some(listed.last_modified),
+        ..S3Object::default()
+    }
+}
+
 /// One object's restorable description, from a single `HeadObject`; `None`
 /// for an object a hot backup listed and then found removed.
 async fn describe_object(
@@ -1241,6 +1417,7 @@ async fn describe_object(
         content_language: head.content_language().map(str::to_owned),
         expires: head.expires_string().map(str::to_owned),
         website_redirect_location: head.website_redirect_location().map(str::to_owned),
+        last_modified: None,
     }))
 }
 

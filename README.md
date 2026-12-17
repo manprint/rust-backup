@@ -677,6 +677,13 @@ docker run --rm --network host \
   -P create_bucket=true --yes
 ```
 
+A bucket of millions of objects: add `--listing-only` to the **source**. The
+plan then comes from the listing alone — no `HeadObject`, tag or ACL request
+per object before the first byte, nor in the closing audit; each object's
+headers travel in its own stream and its tags and ACL are checked as it is
+read ([details](docs/modules/S3.md#listing-only-plans-listing_only); needs a
+1.6.0 destination).
+
 See [S3 fidelity and AWS IAM guidance](docs/modules/S3.md).
 
 ## End-to-end verification

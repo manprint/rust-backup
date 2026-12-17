@@ -34,6 +34,7 @@ use rb_core::plan::{human_bytes, summarize, BackupPlan, PlanItem, Preflight};
 use rb_core::verification::{RestoreEvidence, VerificationReport, VerificationSink};
 use rb_core::wire::CHUNK_SIZE;
 
+mod headed;
 mod listing;
 mod source;
 
@@ -150,6 +151,14 @@ pub struct S3Params {
     /// such a plan only with it.
     #[serde(default)]
     pub hot_backup: bool,
+    /// Source: build the plan from the listing alone (`--listing-only`). No
+    /// `HeadObject`, `GetObjectTagging` or `GetObjectAcl` per object before the
+    /// plan: each object's headers travel in its own stream, ahead of its
+    /// bytes, taken from the `GetObject` that reads it, and its tag and ACL
+    /// probes run alongside that read. The destination follows the plan and
+    /// needs no setting of its own.
+    #[serde(default)]
+    pub listing_only: bool,
 }
 
 impl fmt::Debug for S3Params {
@@ -168,6 +177,7 @@ impl fmt::Debug for S3Params {
             .field("create_bucket", &self.create_bucket)
             .field("overwrite", &self.overwrite)
             .field("hot_backup", &self.hot_backup)
+            .field("listing_only", &self.listing_only)
             .finish()
     }
 }
@@ -180,7 +190,21 @@ pub struct S3Plan {
     pub source_bucket: String,
     #[serde(default)]
     pub source_prefix: Option<String>,
+    /// The object catalog. A listing-only plan carries it under `listed`
+    /// instead and leaves this key out of the JSON, so a release that cannot
+    /// read headers from the stream fails to decode the plan at preflight
+    /// rather than storing header bytes as object content.
+    #[serde(default)]
     pub objects: Vec<S3Object>,
+    /// A listing-only plan's catalog (see `objects`); decoding the plan moves
+    /// it into `objects` and sets [`S3Plan::headers_in_stream`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listed: Option<Vec<S3Object>>,
+    /// Each item's stream opens with its object's description (`headed.rs`):
+    /// the catalog came from the listing alone and holds only key, size, ETag,
+    /// storage class and modification time.
+    #[serde(skip)]
+    pub headers_in_stream: bool,
     /// Captured only when source credentials allow it.
     #[serde(default)]
     pub policy: Option<String>,
@@ -222,7 +246,7 @@ impl KeyRange {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct S3Object {
     pub key: String,
     pub size: u64,
@@ -254,6 +278,13 @@ pub struct S3Object {
     pub expires: Option<String>,
     #[serde(default)]
     pub website_redirect_location: Option<String>,
+    /// The listing's modification time (`seconds.nanoseconds`), set only for
+    /// an object described by the listing alone (`listing_only`): its
+    /// fingerprint then commits to it, so a copy of the object onto itself
+    /// with new metadata — same ETag, same size — still shows. Absent, and
+    /// left out of the JSON, for one described by `HeadObject`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_modified: Option<String>,
 }
 
 impl S3Object {
@@ -302,7 +333,10 @@ impl BackupModule for Module {
     async fn open_destination(&self, params: &TargetParams) -> Result<Box<dyn Destination>> {
         let params: S3Params = params.deserialize()?;
         validate_params(&params)?;
-        Ok(Box::new(S3Destination { params }))
+        Ok(Box::new(S3Destination {
+            params,
+            headers: std::sync::Mutex::new(BTreeMap::new()),
+        }))
     }
 }
 
@@ -311,6 +345,11 @@ pub fn module() -> Arc<dyn BackupModule> {
 }
 struct S3Destination {
     params: S3Params,
+    /// The header that opened each item of a listing-only plan, exactly as it
+    /// arrived (transport-verified as part of the item's digest), kept from
+    /// `stream_in` for `verify`: the read-back emits it again ahead of the
+    /// object it reads, and checks the restored headers against it.
+    headers: std::sync::Mutex<BTreeMap<u32, Vec<u8>>>,
 }
 
 /// What `--overwrite` puts at stake, for the operator to confirm before
@@ -582,8 +621,36 @@ pub(crate) fn decode_plan(plan: &BackupPlan, phase: Phase) -> Result<S3Plan> {
     if plan.module != "s3" {
         return Err(BackupError::phase(phase, "plan is not an S3 plan"));
     }
-    serde_json::from_value(plan.payload.clone())
-        .map_err(|e| BackupError::phase(phase, format!("invalid S3 plan payload: {e}")))
+    let mut payload: S3Plan = serde_json::from_value(plan.payload.clone())
+        .map_err(|e| BackupError::phase(phase, format!("invalid S3 plan payload: {e}")))?;
+    if let Some(listed) = payload.listed.take() {
+        if !payload.objects.is_empty() {
+            return Err(BackupError::phase(
+                phase,
+                "invalid S3 plan payload: both `objects` and `listed`",
+            ));
+        }
+        payload.objects = listed;
+        payload.headers_in_stream = true;
+    }
+    Ok(payload)
+}
+
+/// The JSON of `payload` as a plan carries it: a listing-only catalog under
+/// `listed`, with no `objects` key at all (see [`S3Plan::objects`]).
+pub(crate) fn encode_payload(mut payload: S3Plan, phase: Phase) -> Result<serde_json::Value> {
+    let headed = payload.headers_in_stream;
+    if headed {
+        payload.listed = Some(std::mem::take(&mut payload.objects));
+    }
+    let mut value = serde_json::to_value(payload)
+        .map_err(|e| BackupError::phase(phase, format!("serialize S3 plan: {e}")))?;
+    if headed {
+        if let Some(map) = value.as_object_mut() {
+            map.remove("objects");
+        }
+    }
+    Ok(value)
 }
 
 fn target_key(payload: &S3Plan, target_prefix: Option<&str>, source_key: &str) -> Result<String> {
@@ -1100,15 +1167,42 @@ impl Destination for S3Destination {
         // aborts whatever is still in flight.
         let budget = Arc::new(Semaphore::new(PIPELINE_BUDGET_KIB as usize));
         let mut uploads: JoinSet<Result<()>> = JoinSet::new();
+        let mut headers: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+        let mut header_bytes = 0_usize;
         for item in &plan.items {
-            let object = payload
+            let listed = payload
                 .objects
                 .get(item.id as usize)
                 .ok_or_else(|| BackupError::phase(Phase::Apply, "plan item has no S3 object"))?;
-            let key = target_key(&payload, self.params.prefix.as_deref(), &object.key)?;
+            let key = target_key(&payload, self.params.prefix.as_deref(), &listed.key)?;
             while let Some(done) = uploads.try_join_next() {
                 upload_outcome(done)?;
             }
+            // A listing-only plan's item opens with its object's description
+            // (`headed`): the catalog entry holds only what the listing said.
+            let mut item_source = headed::ItemSource::new(source, item, payload.headers_in_stream);
+            let described;
+            let object = if payload.headers_in_stream {
+                match item_source.open().await? {
+                    headed::Opened::Skipped => {
+                        self.forget_skipped(&client, &key).await?;
+                        continue;
+                    }
+                    headed::Opened::Headed {
+                        header,
+                        described: object,
+                    } => {
+                        headed::check_described(listed, &object)?;
+                        header_bytes = headed::within_budget(header_bytes, header.len())?;
+                        headers.insert(item.id, header);
+                        described = *object;
+                        &described
+                    }
+                }
+            } else {
+                listed
+            };
+            let source: &mut dyn ChunkSource = &mut item_source;
             if item.estimated_bytes > PIPELINE_OBJECT_BYTES {
                 match restore_object(&client, &self.params.bucket, &key, object, item, source)
                     .await?
@@ -1146,6 +1240,12 @@ impl Destination for S3Destination {
         while let Some(done) = uploads.join_next().await {
             upload_outcome(done)?;
         }
+        // A poisoned lock means a panic elsewhere; the read-back then finds no
+        // header and fails closed, so the value is stored either way.
+        *self
+            .headers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = headers;
         if let Some(policy) = &payload.policy {
             let policy = translated_policy(
                 policy,
@@ -1175,7 +1275,13 @@ impl Destination for S3Destination {
         plan: &BackupPlan,
         evidence: &RestoreEvidence,
     ) -> Result<VerificationReport> {
-        verify_restored_objects(&self.params, plan, evidence).await
+        let headers = std::mem::take(
+            &mut *self
+                .headers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        verify_restored_objects(&self.params, plan, evidence, &headers).await
     }
 }
 
@@ -1209,8 +1315,34 @@ async fn verify_restored_objects(
     params: &S3Params,
     plan: &BackupPlan,
     evidence: &RestoreEvidence,
+    headers: &BTreeMap<u32, Vec<u8>>,
 ) -> Result<VerificationReport> {
-    let payload = decode_plan(plan, Phase::Verify)?;
+    let mut payload = decode_plan(plan, Phase::Verify)?;
+    // A listing-only plan: each restored object is checked against the
+    // description its own stream carried, which replaces the listing entry
+    // (header bytes kept as they arrived; their digest is in the evidence).
+    // Without one — a destination that lost its `stream_in` state — the
+    // read-back cannot reproduce the item and fails closed.
+    if payload.headers_in_stream {
+        for item in plan
+            .items
+            .iter()
+            .filter(|item| !evidence.skipped.contains_key(&item.id))
+        {
+            let header = headers.get(&item.id).ok_or_else(|| {
+                BackupError::phase(
+                    Phase::Verify,
+                    format!("S3 item {}: no in-stream header was received", item.id),
+                )
+            })?;
+            let described = headed::decode(header, Phase::Verify)?;
+            let slot = payload
+                .objects
+                .get_mut(item.id as usize)
+                .ok_or_else(|| BackupError::phase(Phase::Verify, "plan item has no S3 object"))?;
+            *slot = described;
+        }
+    }
     let client = client(params).await;
     // A hot backup's skipped objects are not in the copy, and must not be.
     let skipped_objects: BTreeSet<usize> = plan
@@ -1283,7 +1415,8 @@ async fn verify_restored_objects(
             .map(move |(item_id, key)| {
                 // Every id was resolved against the catalog above.
                 let object = &objects[item_id as usize];
-                read_back_object(client, bucket, key, object, item_id, events.clone())
+                let header = headers.get(&item_id).map(Vec::as_slice);
+                read_back_object(client, bucket, key, object, header, item_id, events.clone())
             })
             .buffer_unordered(REQUEST_CONCURRENCY)
             .try_collect::<Vec<()>>()
@@ -1374,12 +1507,15 @@ enum ReadBack {
 }
 
 /// Read one restored object with a single `GetObject`, check the headers that
-/// came with it against the plan, and stream its body to the verifier.
+/// came with it against the plan, and stream its body to the verifier — after
+/// `header`, the in-stream header its item opened with in a listing-only plan,
+/// so the item read back is the item that was sent.
 async fn read_back_object(
     client: &Client,
     bucket: &str,
     key: String,
     object: &S3Object,
+    header: Option<&[u8]>,
     item_id: u32,
     events: mpsc::Sender<ReadBack>,
 ) -> Result<()> {
@@ -1419,6 +1555,7 @@ async fn read_back_object(
         content_language: response.content_language().map(str::to_owned),
         expires: response.expires_string().map(str::to_owned),
         website_redirect_location: response.website_redirect_location().map(str::to_owned),
+        last_modified: None,
     };
     let faults = restored_object_faults(object, &restored);
     if !faults.is_empty() {
@@ -1435,6 +1572,20 @@ async fn read_back_object(
     let mut body = response.body.into_async_read();
     let mut hasher = blake3::Hasher::new();
     let mut offset = 0_u64;
+    if let Some(header) = header {
+        hasher.update(header);
+        events
+            .send(ReadBack::Chunk {
+                item_id,
+                offset: 0,
+                data: header.to_vec(),
+            })
+            .await
+            .map_err(|_| verifier_gone())?;
+        offset = header.len() as u64;
+    }
+    // Where the object's own bytes start within the item.
+    let body_start = offset;
     let mut resumes = 0_u32;
     // Sized to the object, up to one wire chunk: a zeroed 1 MiB buffer per
     // object was a 1 MiB memset per GET on a bucket of small objects. A body
@@ -1444,7 +1595,7 @@ async fn read_back_object(
         let read = read_resuming(
             &mut body,
             &mut buffer,
-            offset,
+            offset - body_start,
             object.size,
             &mut resumes,
             |at| {
@@ -2154,6 +2305,7 @@ mod tests {
             content_language: None,
             expires: None,
             website_redirect_location: None,
+            last_modified: None,
         }
     }
 
@@ -2302,6 +2454,7 @@ mod tests {
             create_bucket: false,
             overwrite: false,
             hot_backup: false,
+            listing_only: false,
         };
         let resolve = |params: &S3Params| {
             params
@@ -2374,6 +2527,8 @@ mod tests {
             source_bucket: "a".into(),
             source_prefix: Some("in/".into()),
             objects: vec![],
+            listed: None,
+            headers_in_stream: false,
             policy: None,
             range: None,
         };
@@ -2390,6 +2545,8 @@ mod tests {
             source_bucket: "a".into(),
             source_prefix: Some("in/".into()),
             objects: vec![object("in/", 0), object("in/a.txt", 1)],
+            listed: None,
+            headers_in_stream: false,
             policy: None,
             range: None,
         };
@@ -2900,6 +3057,57 @@ mod tests {
         }
         let payload = decode_plan(&plan, Phase::Validate).unwrap();
         assert_eq!(payload.objects[1].key, "b");
+        assert!(!payload.headers_in_stream);
+    }
+
+    /// A listing-only plan carries its catalog under `listed` and no `objects`
+    /// key at all: a release that does not read in-stream headers fails to
+    /// decode it at preflight (`objects` was a required field) instead of
+    /// storing each header as the first bytes of its object. This build
+    /// decodes it back into `objects`, flagged as headed.
+    #[test]
+    fn a_listing_only_plan_cannot_be_read_as_an_ordinary_one() {
+        let params: S3Params =
+            serde_json::from_value(serde_json::json!({"bucket": "b", "listing_only": true}))
+                .unwrap();
+        let listed = S3Object {
+            etag: Some("\"e\"".into()),
+            last_modified: Some("1700000000.000000000".into()),
+            ..object("a", 1)
+        };
+        let plan = source::build_plan(
+            &params,
+            vec![listed, object("b", 2)],
+            None,
+            "2026-10-21T00:00:00Z".into(),
+        )
+        .unwrap();
+        let raw = plan.payload.as_object().unwrap();
+        assert!(!raw.contains_key("objects"), "{raw:?}");
+        assert_eq!(raw["listed"].as_array().unwrap().len(), 2);
+
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct OlderPlan {
+            objects: Vec<S3Object>,
+        }
+        assert!(serde_json::from_value::<OlderPlan>(plan.payload.clone()).is_err());
+
+        let payload = decode_plan(&plan, Phase::Validate).unwrap();
+        assert!(payload.headers_in_stream);
+        assert_eq!(payload.objects.len(), 2);
+        assert_eq!(
+            payload.objects[0].last_modified.as_deref(),
+            Some("1700000000.000000000")
+        );
+        // Re-encoded (a segment adds its range), it stays a listing-only plan.
+        let again = encode_payload(payload, Phase::Analyze).unwrap();
+        assert!(!again.as_object().unwrap().contains_key("objects"));
+        let mut both = again.clone();
+        both["objects"] = serde_json::json!([{"key": "x", "size": 0}]);
+        let mut forged = plan.clone();
+        forged.payload = both;
+        assert!(decode_plan(&forged, Phase::Validate).is_err());
     }
 
     /// The S3 plan is the fattest plan shape; at the item ceiling, with keys

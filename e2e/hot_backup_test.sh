@@ -21,6 +21,10 @@
 #              both peers exit 0 with one commitment; every restored object is
 #              the original or its rewritten version; objects were skipped.
 #   HOT-S3-02  the same writes under a cold backup still fail (exit 6).
+#   HOT-S3-03  HOT-S3-01 with --listing-only: the plan comes from the listing,
+#              each object's headers travel in its stream; same guarantees.
+#   HOT-S3-04  HOT-S3-02 with --listing-only: the listing-based audit still
+#              fails the cold backup of a written bucket (exit 6).
 #   HOT-MG-01  MongoDB hot backup under inserts, updates and deletes: both
 #              peers exit 0 with one hot-backup commitment.
 #   HOT-MG-02  the same writes under a cold backup still fail (exit 6).
@@ -272,7 +276,7 @@ for n in range(objects):
     with open(os.path.join(d, f"o{n:05d}"), "wb") as out:
         out.write((f"object {n:05d} " * 1100).encode())
 PY
-mc_run 'mc mb m/hot >/dev/null && mc mb m/cold >/dev/null && mc cp --recursive /work/s3-seed/in/ m/hot/in/ >/dev/null && mc cp --recursive /work/s3-seed/in/ m/cold/in/ >/dev/null'
+mc_run 'for b in hot cold hotlo coldlo; do mc mb m/$b >/dev/null && mc cp --recursive /work/s3-seed/in/ m/$b/in/ >/dev/null; done'
 
 # Rewrites (to another size), removes and adds objects at random until killed.
 start_s3_writer() { # bucket
@@ -299,6 +303,37 @@ stop_s3_writer() {
   stop_writer
 }
 
+# Every object restored into `bucket` is a version the source really held: the
+# seed, its rewrite, or a new object.
+check_s3_versions() { # bucket label
+  rm -rf "$WORK/s3-copy"
+  mc_run "mc cp --recursive m/$1/in/ /work/s3-copy/ >/dev/null"
+  if python3 - "$WORK/s3-seed/in" "$WORK/s3-copy" <<'PY'
+import os, sys
+seed, copy = sys.argv[1], sys.argv[2]
+bad = []
+for dirpath, _, names in os.walk(copy):
+    for name in names:
+        path = os.path.join(dirpath, name)
+        rel = os.path.relpath(path, copy)
+        data = open(path, "rb").read()
+        if rel.startswith("new/"):
+            ok = data == f"new {name[1:]}".encode()
+        else:
+            ok = data in (open(os.path.join(seed, rel), "rb").read(), f"v2 in/{rel}".encode())
+        if not ok:
+            bad.append(rel)
+if bad:
+    print("not a state the source held:", bad[:10])
+    sys.exit(1)
+PY
+  then
+    pass "$2 every restored object is a version the source really held"
+  else
+    fail "$2 a restored object is not a version the source held"
+  fi
+}
+
 S3_COMMON=(--endpoint "http://127.0.0.1:${S3_PORT}" --access-key minioadmin --secret-key minioadmin --path-style)
 export RUST_BACKUP_TEST_SEGMENT_ITEMS=300
 start_s3_writer hot
@@ -318,31 +353,7 @@ if (( s3_skipped > 0 )); then
 else
   fail "HOT-S3-01 no object was skipped; the writer missed the transfer"
 fi
-mc_run 'mc cp --recursive m/hotcopy/in/ /work/s3-copy/ >/dev/null'
-if python3 - "$WORK/s3-seed/in" "$WORK/s3-copy" <<'PY'
-import os, sys
-seed, copy = sys.argv[1], sys.argv[2]
-bad = []
-for dirpath, _, names in os.walk(copy):
-    for name in names:
-        path = os.path.join(dirpath, name)
-        rel = os.path.relpath(path, copy)
-        data = open(path, "rb").read()
-        if rel.startswith("new/"):
-            ok = data == f"new {name[1:]}".encode()
-        else:
-            ok = data in (open(os.path.join(seed, rel), "rb").read(), f"v2 in/{rel}".encode())
-        if not ok:
-            bad.append(rel)
-if bad:
-    print("not a state the source held:", bad[:10])
-    sys.exit(1)
-PY
-then
-  pass "HOT-S3-01 every restored object is a version the source really held"
-else
-  fail "HOT-S3-01 a restored object is not a version the source held"
-fi
+check_s3_versions hotcopy "HOT-S3-01"
 
 start_s3_writer cold
 run_pair hots302 s3 --bucket cold --prefix in/ "${S3_COMMON[@]}" --max-rate 1500000 -- \
@@ -353,6 +364,42 @@ if (( SRC_RC == 6 )); then
 else
   fail "HOT-S3-02 cold backup under writes: source=$SRC_RC destination=$DST_RC (want source 6)"
   show_logs hots302
+fi
+
+start_s3_writer hotlo
+run_pair hots303 s3 --bucket hotlo --prefix in/ "${S3_COMMON[@]}" --hot-backup --listing-only \
+  --max-rate 1500000 -- --bucket hotlocopy --prefix in/ "${S3_COMMON[@]}" --hot-backup \
+  -P create_bucket=true
+stop_s3_writer
+if (( SRC_RC == 0 && DST_RC == 0 )); then
+  pass "HOT-S3-03 listing-only transfer: both peers exited 0 while the bucket was written"
+else
+  fail "HOT-S3-03 listing-only transfer: source=$SRC_RC destination=$DST_RC"
+  show_logs hots303
+fi
+if log_has "$WORK/hots303.src.log" 'listing-only plan'; then
+  pass "HOT-S3-03 the plan was built from the listing alone"
+else
+  fail "HOT-S3-03 the source did not build a listing-only plan"
+fi
+check_hot_verified hots303 "HOT-S3-03"
+s3_skipped=$(skipped_count hots303)
+if (( s3_skipped > 0 )); then
+  pass "HOT-S3-03 ${s3_skipped} object(s) replaced or removed while read were skipped"
+else
+  fail "HOT-S3-03 no object was skipped; the writer missed the transfer"
+fi
+check_s3_versions hotlocopy "HOT-S3-03"
+
+start_s3_writer coldlo
+run_pair hots304 s3 --bucket coldlo --prefix in/ "${S3_COMMON[@]}" --listing-only \
+  --max-rate 1500000 -- --bucket coldlocopy --prefix in/ "${S3_COMMON[@]}" -P create_bucket=true
+stop_s3_writer
+if (( SRC_RC == 6 )); then
+  pass "HOT-S3-04 a listing-only cold backup of the written bucket fails as a source mutation (exit 6)"
+else
+  fail "HOT-S3-04 listing-only cold backup under writes: source=$SRC_RC destination=$DST_RC (want source 6)"
+  show_logs hots304
 fi
 unset RUST_BACKUP_TEST_SEGMENT_ITEMS
 

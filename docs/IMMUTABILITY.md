@@ -163,7 +163,7 @@ backend:
 |--------|----------------|----------------------|----------|
 | PostgreSQL | the structural catalog (planner estimates normalized out) plus, per data-bearing table, the row count and an order-independent 128-bit commitment (the wrapping sum of `md5(row)`); prefix `rust-backup/pg-fingerprint/v2` | one full read of every table, streamed and folded client-side — no server sort, no temporary file — over `audit_jobs` connections per database; on PostgreSQL 14+ a table over 256 MiB is read in `ctid` block ranges. The sum makes the digest identical however the rows were split. The analysis reuses the pre-run catalog and row counts | `SourceMutated`, exit `6`; a destination that already applied the payload drops the databases it created |
 | MongoDB | per collection: the document count and an order-independent 128-bit commitment (the wrapping sum of the first 128 bits of each raw document's BLAKE3; `_id` is unique, so the set of documents is the collection), plus the catalog; a capped collection, whose order is state, is hashed in `$natural` order instead; prefix `rust-backup/mongo-fingerprint/v2` | one full read of every collection in storage order, `audit_jobs` reads at a time; a collection over 256 MiB is read in `_id` ranges. The analysis reuses the pre-run catalog | `SourceMutated`, exit `6` |
-| S3 | the object listing (key, size, etag, metadata) and the bucket policy; prefix `rust-backup/s3-fingerprint/v2` | one listing (the analysis reuses the pre-run one); object bodies are not re-read, but every `GetObject` carries `If-Match` with the planned ETag | `SourceMutated`, exit `6` |
+| S3 | the object listing (key, size, etag, metadata) and the bucket policy; prefix `rust-backup/s3-fingerprint/v2`. With `listing_only`, the listing alone: key, size, ETag, storage class and last-modified time per object, no `HeadObject` | one listing plus a `HeadObject` per object — the listing alone with `listing_only` (the analysis reuses the pre-run one); object bodies are not re-read, but every `GetObject` carries `If-Match` with the planned ETag | `SourceMutated`, exit `6` |
 | Filesystem | per entry: path, kind, size, mode, uid, gid, mtime (with nanoseconds), link target, hardlink target, device number, and the file's contents as the BLAKE3 of each 256 MiB segment, in order (the last segment reads to end of file); prefix `rust-backup/fs-fingerprint/v2` | one full read of the tree by `audit_jobs` threads — so a run reads the source three times in total (baseline, stream, audit), which is the dominant cost on large trees. The analysis reuses the pre-run walk | `SourceMutated`, exit `6` |
 
 Two properties matter as much as the content:
@@ -191,7 +191,17 @@ measured as a whole without reading it all three more times:
 | Level | Filesystem | S3 | When |
 |-------|------------|----|------|
 | run fingerprint | metadata-only walk of the whole tree: per entry path, kind, size, mode, uid, gid, mtime, link targets, device number, **inode, link count and ctime**; prefix `rust-backup/fs-run-fingerprint/v1` | listing-only pass: per object key, size, ETag and last-modified time, plus the bucket policy; prefix `rust-backup/s3-run-fingerprint/v1` | before the first segment (the layout) and after the last — and on every failure path |
-| segment fingerprint | the single-run fingerprint of the segment's range, contents included, plus the metadata of the directories above it | the single-run fingerprint of the segment's key range (HEAD per object) | before and after each segment's transfer |
+| segment fingerprint | the single-run fingerprint of the segment's range, contents included, plus the metadata of the directories above it | the single-run fingerprint of the segment's key range (HEAD per object; the listing alone with `listing_only`) | before and after each segment's transfer |
+
+**S3 `listing_only`.** The listing-based fingerprint is as strong as the
+HEAD-based one for what either hashes: the metadata a HEAD shows can only be
+changed by writing the object again (a copy onto itself), which moves its
+last-modified time even when ETag and size stay. Neither sees a tag or ACL
+change (`PutObjectTagging`, `PutObjectAcl`), which moves nothing a listing or
+a HEAD reports. Each object's headers are then taken from the `GetObject` that
+reads its bytes, under `If-Match` on the listed ETag, so the copy carries the
+headers the bytes were stored with, and the closing audit fails a run in which
+they changed (T-S3-LISTING, HOT-S3-04).
 
 The run fingerprint sees every write the single-run fingerprint sees, through
 a value the writer cannot choose: a file's ctime is moved by the kernel on

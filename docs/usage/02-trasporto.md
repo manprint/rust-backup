@@ -230,7 +230,7 @@ overwrite was not confirmed` (exit code `4`).
 
 ## Booleani a tre stati
 
-`--overwrite`, `--admin`, `--path-style`, `--follow-symlinks`,
+`--overwrite`, `--admin`, `--path-style`, `--listing-only`, `--follow-symlinks`,
 `--no-preserve-ownership` e `--preserve-xattr` hanno tre stati: **non passato**,
 **vero**, **falso**.
 

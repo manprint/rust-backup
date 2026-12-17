@@ -49,6 +49,9 @@ pub(crate) struct Listed {
     pub(crate) e_tag: String,
     /// `seconds.nanoseconds`, empty when the server sent none.
     pub(crate) last_modified: String,
+    /// As the listing reports it (`STANDARD` for an ordinary object, where
+    /// `HeadObject` reports none).
+    pub(crate) storage_class: Option<String>,
 }
 
 /// One `ListObjectsV2` request: a level (`prefix`, delimiter `/`).
@@ -90,6 +93,9 @@ pub(crate) fn page_of(
                     .last_modified()
                     .map(|time| format!("{}.{:09}", time.secs(), time.subsec_nanos()))
                     .unwrap_or_default(),
+                storage_class: object
+                    .storage_class()
+                    .map(|class| class.as_str().to_owned()),
             })
         })
         .collect::<Result<_>>()?;
@@ -388,6 +394,7 @@ mod tests {
                             size: key.len() as u64,
                             e_tag: String::new(),
                             last_modified: String::new(),
+                            storage_class: None,
                         })
                         .collect(),
                     prefixes: chunk

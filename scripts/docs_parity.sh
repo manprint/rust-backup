@@ -81,8 +81,8 @@ OWNERSHIP = {
     ],
     "06-s3.md": [
         "--bucket", "--endpoint", "--region", "--prefix",
-        "--access-key", "--secret-key", "--path-style", "--overwrite",
-        "--hot-backup",
+        "--access-key", "--secret-key", "--path-style", "--listing-only",
+        "--overwrite", "--hot-backup",
     ],
 }
 # `server` and `run` have their own clap structs, so their flag set comes from

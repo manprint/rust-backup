@@ -18,7 +18,7 @@ dst_pid=
 cleanup() {
   status=$?
   if [[ $status -ne 0 ]]; then
-    for log in server source destination overwrite-source overwrite-destination abort-source abort-destination lp-source lp-destination; do
+    for log in server source destination overwrite-source overwrite-destination abort-source abort-destination lp-source lp-destination seg-source seg-destination lo-source lo-destination loseg-source loseg-destination lotag-source lotag-destination; do
       printf -- '--- %s log ---\n' "$log" >&2
       sed -n '1,240p' "$work/$log.log" >&2 2>/dev/null || true
     done
@@ -236,4 +236,105 @@ after_seg=$(mc ls --recursive --json src/source | sort)
 [[ "$before" == "$after_seg" ]]
 printf 'PASS T-S3-SEG\n'
 
-printf 'S3 MinIO e2e passed (metadata/policy/key-set read-back, SSE-S3 preserved, overwrite cleanup, multipart abort cleanup, source immutability, least-privilege run with server-side trace, segmented run)\n'
+# T-S3-LISTING: --listing-only. The plan is the listing alone and each object's
+# headers travel in its own stream, ahead of its bytes. The same copy as the
+# first run (user metadata, SSE-S3, a 12 MiB multipart object, an empty one),
+# formally verified, by the read-only identity, source unchanged — and MinIO's
+# trace shows not one HeadObject, while every object's tags and ACL were still
+# read.
+trace_lo=rb-s3-trace-lo-$$
+containers+=("$trace_lo")
+docker run -d --name "$trace_lo" --network host --entrypoint /bin/sh "$MC_IMAGE" -c \
+  'mc alias set src http://127.0.0.1:19000 minioadmin minioadmin >/dev/null && mc admin trace --json src' >/dev/null
+sleep 2
+source_pid='' dst_pid=''
+(
+  export RUST_BACKUP_ACCESS_KEY=rb-ro RUST_BACKUP_SECRET_KEY="$RB_RO_SECRET"
+  exec "$RB_E2E_BIN" s3 source --to 127.0.0.1:7840 --channel minio-lo --no-udp --bucket source --prefix in/ --endpoint http://127.0.0.1:19000 --path-style --listing-only >"$work/lo-source.log" 2>&1
+) &
+source_pid=$!
+sleep 1
+"$RB_E2E_BIN" s3 destination --to 127.0.0.1:7840 --channel minio-lo --no-udp --yes --bucket destination --prefix lo/ --endpoint http://127.0.0.1:19001 --access-key minioadmin --secret-key minioadmin --path-style >"$work/lo-destination.log" 2>&1 &
+dst_pid=$!
+wait "$source_pid"
+wait "$dst_pid"
+rb_assert_formal_verification "$work/lo-source.log" "$work/lo-destination.log"
+grep -q 'listing-only plan' "$work/lo-source.log"
+docker stop "$trace_lo" >/dev/null
+docker logs "$trace_lo" >"$work/lo-trace.json" 2>/dev/null || true
+rb_minio_assert_readonly_trace "$work/lo-trace.json"
+objects_in=$(mc ls --recursive src/source/in/ | wc -l)
+python3 - "$work/lo-trace.json" "$objects_in" <<'PY'
+import collections, json, sys
+calls = collections.Counter()
+for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
+    try:
+        record = json.loads(line)
+    except ValueError:
+        continue
+    calls[record.get("api") or (record.get("trace") or {}).get("funcName")] += 1
+objects = int(sys.argv[2])
+problems = []
+if calls["s3.HeadObject"]:
+    problems.append("%d HeadObject" % calls["s3.HeadObject"])
+for api in ("s3.GetObjectTagging", "s3.GetObjectACL"):
+    if calls[api] < objects:
+        problems.append("%s %d < %d objects" % (api, calls[api], objects))
+if problems:
+    print("listing-only trace: " + "; ".join(problems), dict(calls), file=sys.stderr)
+    sys.exit(1)
+PY
+mc diff --quiet src/source/in/ dst/destination/lo/
+mc stat --json dst/destination/lo/nested/hello.txt | grep -q 'rust-backup-e2e'
+mc stat --json dst/destination/lo/nested/hello.txt | grep -q 'text/x-rust-backup-e2e'
+mc stat --json dst/destination/lo/sse/secret.txt | grep -Eq '"X-Amz-Server-Side-Encryption": ?"AES256"'
+after_lo=$(mc ls --recursive --json src/source | sort)
+[[ "$before" == "$after_lo" ]]
+printf 'PASS T-S3-LISTING\n'
+
+# T-S3-LISTING-SEG: the same, cut into two-object segments: every segment's
+# plan and audit come from the listing.
+source_pid='' dst_pid=''
+(
+  export RUST_BACKUP_ACCESS_KEY=rb-ro RUST_BACKUP_SECRET_KEY="$RB_RO_SECRET"
+  export RUST_BACKUP_TEST_SEGMENT_ITEMS=2
+  exec "$RB_E2E_BIN" s3 source --to 127.0.0.1:7840 --channel minio-loseg --no-udp --bucket source --prefix in/ --endpoint http://127.0.0.1:19000 --path-style --listing-only >"$work/loseg-source.log" 2>&1
+) &
+source_pid=$!
+sleep 1
+"$RB_E2E_BIN" s3 destination --to 127.0.0.1:7840 --channel minio-loseg --no-udp --yes --bucket destination --prefix loseg/ --endpoint http://127.0.0.1:19001 --access-key minioadmin --secret-key minioadmin --path-style >"$work/loseg-destination.log" 2>&1 &
+dst_pid=$!
+wait "$source_pid"
+wait "$dst_pid"
+rb_assert_formal_verification "$work/loseg-source.log" "$work/loseg-destination.log"
+grep -Eq 'the run is cut into [0-9]+ segments' "$work/loseg-source.log"
+mc diff --quiet src/source/in/ dst/destination/loseg/
+mc stat --json dst/destination/loseg/nested/hello.txt | grep -q 'rust-backup-e2e'
+after_loseg=$(mc ls --recursive --json src/source | sort)
+[[ "$before" == "$after_loseg" ]]
+printf 'PASS T-S3-LISTING-SEG\n'
+
+# T-S3-LISTING-REFUSE: what the listing cannot show is still refused — during
+# the transfer, when the object is read. A tagged object after an ordinary one
+# stops the run there; nothing is certified.
+mc cp /seed/stale.txt src/source/tagged/a.txt >/dev/null
+mc cp --tags 'k=v' /seed/stale.txt src/source/tagged/b.txt >/dev/null
+source_pid='' dst_pid=''
+"$RB_E2E_BIN" s3 source --to 127.0.0.1:7840 --channel minio-lotag --no-udp --bucket source --prefix tagged/ --endpoint http://127.0.0.1:19000 --access-key minioadmin --secret-key minioadmin --path-style --listing-only >"$work/lotag-source.log" 2>&1 &
+source_pid=$!
+sleep 1
+"$RB_E2E_BIN" s3 destination --to 127.0.0.1:7840 --channel minio-lotag --no-udp --yes --bucket destination --prefix lotag/ --endpoint http://127.0.0.1:19001 --access-key minioadmin --secret-key minioadmin --path-style >"$work/lotag-destination.log" 2>&1 &
+dst_pid=$!
+set +e
+wait "$source_pid"; lotag_source_rc=$?
+wait "$dst_pid"; lotag_destination_rc=$?
+set -e
+[[ $lotag_source_rc -ne 0 && $lotag_destination_rc -ne 0 ]]
+grep -q 'has tags; object tags are not preserved' "$work/lotag-source.log"
+if grep -q 'RESTORE VERIFIED' "$work/lotag-destination.log"; then
+  echo 'a listing-only run with a tagged object was certified' >&2
+  exit 1
+fi
+printf 'PASS T-S3-LISTING-REFUSE\n'
+
+printf 'S3 MinIO e2e passed (metadata/policy/key-set read-back, SSE-S3 preserved, overwrite cleanup, multipart abort cleanup, source immutability, least-privilege run with server-side trace, segmented run, listing-only plan with in-stream headers)\n'
