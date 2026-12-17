@@ -1425,6 +1425,9 @@ async fn source_run(
             Ok(()) => sink.finish().await,
             Err(e) => Err(e),
         };
+        if result.is_ok() {
+            sink.report_time(&plan);
+        }
         (result, channel::completion_digest(&sink.completed_items))
     };
     let mut stream = stream_sink.into_inner();
@@ -1570,6 +1573,9 @@ async fn source_stream_multi(
             Ok(()) => sink.finish().await,
             Err(e) => Err(e),
         };
+        if result.is_ok() {
+            sink.report_time(&plan);
+        }
         (result, channel::completion_digest(&sink.completed_items))
     };
     if let Err(error) = streamed {
@@ -1656,6 +1662,9 @@ struct PacedSink<'a> {
     hot: bool,
     skipped_items: usize,
     abort_watch: Option<&'a mut watch::Receiver<Option<String>>>,
+    /// Where the transfer's time goes: reading the source, waiting for the
+    /// channel, or held back by `--max-rate` (logged by [`Self::report_time`]).
+    clock: crate::timing::SourceClock,
 }
 
 /// Skipped items named one by one in the source's log; the rest are counted.
@@ -1672,7 +1681,14 @@ impl<'a> PacedSink<'a> {
             hot: false,
             skipped_items: 0,
             abort_watch: None,
+            clock: crate::timing::SourceClock::start(),
         }
+    }
+    /// Log how this plan's transfer time divided, once it was sent whole.
+    fn report_time(&self, plan: &BackupPlan) {
+        self.clock
+            .split()
+            .log(plan.segment.as_ref().map(PlanSegment::position));
     }
     /// A hot backup's sink: the module may skip an item.
     fn hot(mut self, hot: bool) -> Self {
@@ -1716,6 +1732,7 @@ impl<'a> PacedSink<'a> {
         let Some(rate) = self.rate else { return Ok(()) };
         self.sent = self.sent.saturating_add(bytes as u64);
         if let Some(delay) = Self::delay_for(rate, self.sent, self.started.elapsed()) {
+            let held = Instant::now();
             if let Some(abort_watch) = self.abort_watch.as_deref_mut() {
                 if abort_watch.borrow().is_some() {
                     return Err(Self::abort_error(abort_watch));
@@ -1728,6 +1745,7 @@ impl<'a> PacedSink<'a> {
             } else {
                 tokio::time::sleep(delay).await;
             }
+            self.clock.rate(held.elapsed());
         }
         Ok(())
     }
@@ -1738,8 +1756,11 @@ impl ChunkSink for PacedSink<'_> {
     async fn send_chunk(&mut self, item_id: u32, offset: u64, data: &[u8]) -> Result<()> {
         self.pace(data.len()).await?;
         let inner = &mut self.inner;
+        let waiting = Instant::now();
         let Some(abort_watch) = self.abort_watch.as_deref_mut() else {
-            return inner.send_chunk(item_id, offset, data).await;
+            let result = inner.send_chunk(item_id, offset, data).await;
+            self.clock.channel(waiting.elapsed());
+            return result;
         };
         if abort_watch.borrow().is_some() {
             return Err(Self::abort_error(abort_watch));
@@ -1749,6 +1770,7 @@ impl ChunkSink for PacedSink<'_> {
             _ = abort_watch.changed() => Err(Self::abort_error(abort_watch)),
             result = inner.send_chunk(item_id, offset, data) => result,
         };
+        self.clock.channel(waiting.elapsed());
         match result {
             Ok(()) => Ok(()),
             Err(error) => Err(Self::prefer_destination_abort(error, abort_watch).await),
@@ -1762,6 +1784,7 @@ impl ChunkSink for PacedSink<'_> {
             ));
         }
         let inner = &mut self.inner;
+        let waiting = Instant::now();
         if let Some(abort_watch) = self.abort_watch.as_deref_mut() {
             if abort_watch.borrow().is_some() {
                 return Err(Self::abort_error(abort_watch));
@@ -1777,6 +1800,7 @@ impl ChunkSink for PacedSink<'_> {
         } else {
             inner.finish_item(item_id, total, blake3).await?;
         }
+        self.clock.channel(waiting.elapsed());
         self.completed_items.insert(item_id, blake3.to_string());
         Ok(())
     }
@@ -1793,6 +1817,7 @@ impl ChunkSink for PacedSink<'_> {
             ));
         }
         let inner = &mut self.inner;
+        let waiting = Instant::now();
         if let Some(abort_watch) = self.abort_watch.as_deref_mut() {
             if abort_watch.borrow().is_some() {
                 return Err(Self::abort_error(abort_watch));
@@ -1808,6 +1833,7 @@ impl ChunkSink for PacedSink<'_> {
         } else {
             inner.skip_item(item_id, reason).await?;
         }
+        self.clock.channel(waiting.elapsed());
         self.skipped_items += 1;
         if self.skipped_items <= SKIPS_NAMED {
             warn!("hot backup: skipped, not in the copy: {reason}");
@@ -1824,8 +1850,11 @@ impl ChunkSink for PacedSink<'_> {
     }
     async fn finish(&mut self) -> Result<()> {
         let inner = &mut self.inner;
+        let waiting = Instant::now();
         let Some(abort_watch) = self.abort_watch.as_deref_mut() else {
-            return inner.finish().await;
+            let result = inner.finish().await;
+            self.clock.channel(waiting.elapsed());
+            return result;
         };
         if abort_watch.borrow().is_some() {
             return Err(Self::abort_error(abort_watch));
@@ -1835,6 +1864,7 @@ impl ChunkSink for PacedSink<'_> {
             _ = abort_watch.changed() => Err(Self::abort_error(abort_watch)),
             result = inner.finish() => result,
         };
+        self.clock.channel(waiting.elapsed());
         match result {
             Ok(()) => Ok(()),
             Err(error) => Err(Self::prefer_destination_abort(error, abort_watch).await),
@@ -2007,11 +2037,38 @@ async fn apply_interruptibly(
     applied: &ApplyState,
 ) -> Result<()> {
     applied.begin();
-    let result = dest.stream_in(plan, &mut Interruptible(src)).await;
+    let mut clocked = Clocked {
+        inner: src,
+        clock: crate::timing::DestinationClock::start(),
+    };
+    let result = dest.stream_in(plan, &mut Interruptible(&mut clocked)).await;
     if result.is_ok() {
         applied.mark_applied();
+        clocked
+            .clock
+            .split()
+            .log(plan.segment.as_ref().map(PlanSegment::position));
     }
     result.and_then(|()| interrupt::check())
+}
+
+/// Measures how long the module's `stream_in` waits for each chunk, so the
+/// destination can say whether the source and the network or its own writes
+/// set the pace (`timing.rs`).
+struct Clocked<'a> {
+    inner: &'a mut dyn ChunkSource,
+    clock: crate::timing::DestinationClock,
+}
+
+#[async_trait]
+impl ChunkSource for Clocked<'_> {
+    async fn next(&mut self) -> Result<ChunkEvent> {
+        let from = Instant::now();
+        let event = self.inner.next().await;
+        let ended = matches!(event, Ok(ChunkEvent::End) | Err(_));
+        self.clock.waited(from, Instant::now(), ended);
+        event
+    }
 }
 
 async fn run_destination_applied<F, Fut>(

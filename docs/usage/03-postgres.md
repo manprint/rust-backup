@@ -70,6 +70,9 @@ RUST_BACKUP_PASSWORD="$DEST_PG_PASSWORD" rust-backup postgres destination \
 | `--hot-backup[=bool]` | `RUST_BACKUP_HOT_BACKUP` | falso | entrambi | backup **a caldo** di una sorgente che resta in linea: la sorgente legge ogni database da un solo snapshot e non viene sottoposta all'audit di immutabilità; la destinazione deve passarlo anch'essa per accettare il piano. Vedi [Backup a caldo](#backup-a-caldo---hot-backup) |
 | `--audit-jobs <n>` | `RUST_BACKUP_AUDIT_JOBS` | `4` | sorgente | connessioni per database con cui l'audit di immutabilità legge le tabelle (1–64). Vedi [Quanto costa l'audit](#quanto-costa-laudit---audit-jobs) |
 | `--extension-version <source\|default>` | `RUST_BACKUP_EXTENSION_VERSION` | `source` | destinazione | quale versione installare per ogni estensione della sorgente. `source`: esattamente quella della sorgente, e il preflight rifiuta il piano se la destinazione non ce l'ha. `default`: la versione predefinita della destinazione, registrata come `deviation:` nella riga `RESTORE VERIFIED` |
+| `--verify-jobs <n>` | `RUST_BACKUP_VERIFY_JOBS` | `4` | destinazione | connessioni per database con cui la verifica rilegge le tabelle ripristinate (1–64). Vedi [Velocità del ripristino](#velocità-del-ripristino-e-della-verifica) |
+| `--maintenance-work-mem <dim>` | `RUST_BACKUP_MAINTENANCE_WORK_MEM` | `512MB` | destinazione | `maintenance_work_mem` delle sessioni di ripristino: la memoria in cui ogni `CREATE INDEX` ordina. `server` lascia il valore del server |
+| `--work-mem <dim>` | `RUST_BACKUP_WORK_MEM` | `64MB` | destinazione | `work_mem` delle sessioni di ripristino, usato dalla validazione delle chiavi esterne e dai `REFRESH MATERIALIZED VIEW`. `server` lascia il valore del server |
 | `-P sslrootcert=<file.pem>` | — | nessuno | entrambi | CA privata per `require`/`verify-ca`/`verify-full` |
 | `-P allow_unsupported_objects=true` | — | falso | sorgente | accetta una copia *consapevolmente parziale* di un cluster che contiene oggetti non riproducibili (vedi sotto) |
 
@@ -163,6 +166,55 @@ MATERIALIZED VIEW` prendono lock e tempo di proposito.
 
 Rimedio: rilasciare il lock (o attendere la fine della manutenzione) e
 rieseguire; la copia riparte da zero, nulla è stato scritto sulla destinazione.
+
+### Velocità del ripristino e della verifica
+
+Su un cluster grande la destinazione passa più tempo a costruire indici e
+vincoli (la fase `finalize`) e a rileggere le tabelle (la fase `verify`) che a
+ricevere i dati. Dalla 1.7.1 le sessioni di ripristino della destinazione:
+
+- **confermano in modo asincrono** (`synchronous_commit=off`). Ognuna delle
+  migliaia di istruzioni del ripristino (`COMMENT`, `GRANT`, `ALTER … OWNER`,
+  vincoli) è una transazione, e con il commit sincrono ciascuna aspettava il
+  `fsync` del WAL: circa 9 ms l'una, minuti in totale su un disco già occupato
+  dal ripristino stesso. Alla fine del ripristino, prima della verifica, un
+  solo commit sincrono porta su disco tutto il WAL del cluster
+  (`pg_logical_emit_message`, che non tocca né tabelle né catalogo). Se il
+  ruolo non può chiamarla la copia prosegue con un avviso: il WAL writer del
+  server scrive comunque i commit asincroni entro pochi decimi di secondo;
+- ordinano in più memoria: `maintenance_work_mem` a `512MB` (default di
+  PostgreSQL: 64 MB) per gli indici, `work_mem` a `64MB` (default: 4 MB) per le
+  chiavi esterne e le viste materializzate. Sono **massimi** per singola
+  operazione, non memoria riservata; con `--maintenance-work-mem` e
+  `--work-mem` si adattano alla RAM della destinazione, `server` lascia i
+  valori del server. Sono impostazioni della sola sessione: la configurazione
+  del server non viene toccata.
+
+La verifica rilegge le tabelle con `--verify-jobs` connessioni per database
+(default `4`), le più grandi per prime; da PostgreSQL 14 una tabella oltre
+256 MiB viene divisa in intervalli di blocchi come nell'audit della sorgente,
+così anche una sola tabella enorme usa tutte le connessioni. L'impegno sulle
+righe è una somma, quindi le parti si ricompongono nello stesso valore di una
+lettura unica: cambia solo il tempo. Le connessioni sono della sola lettura e
+raggiungono solo la destinazione; vanno contate nel suo `max_connections`.
+
+Alla fine di ogni trasferimento entrambi i lati scrivono **dove è andato il
+tempo**, così si vede quale lato frena prima di toccare altro:
+
+```text
+# sorgente
+transfer time 26m01s: reading the source 3m10s (12%), waiting for the destination and the network 1m02s (4%), held back by --max-rate 21m49s (84%)  bound_by="max-rate"
+# destinazione
+restore time 1h09m: preparing 41s, receiving 26m03s (waiting for the source and the network 20m11s (77%), writing to the destination 5m52s (23%)), finishing after the last byte 42m10s  bound_by="source and network"
+```
+
+`bound_by` nomina la quota maggiore. Sulla sorgente: `source reads` (la
+sorgente legge più lentamente di quanto rete e destinazione assorbano),
+`destination and network` o `max-rate`. Sulla destinazione, per la finestra di
+ricezione: `source and network` o `destination writes`. `finishing after the
+last byte` è il lavoro dopo l'ultimo byte (per PostgreSQL indici, vincoli,
+viste materializzate). Valgono per tutti i moduli; in una copia a segmenti
+compaiono una volta per segmento, con il campo `segment`.
 
 ## Cosa stampa la verifica
 

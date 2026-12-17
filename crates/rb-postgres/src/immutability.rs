@@ -160,8 +160,9 @@ pub(crate) struct Baseline {
 /// enough that a query's own overhead (milliseconds) is noise.
 const AUDIT_CHUNK_BYTES: u64 = 256 << 20;
 /// Test-only hook: a smaller split size, so the e2e fixtures — kilobytes, not
-/// gigabytes — exercise split tables. Read on the source only.
-fn audit_chunk_bytes() -> u64 {
+/// gigabytes — exercise split tables. Read by the source's audit and by the
+/// destination's read-back (`readback.rs`), which splits tables the same way.
+pub(crate) fn audit_chunk_bytes() -> u64 {
     std::env::var("RUST_BACKUP_PG_TEST_AUDIT_CHUNK_BYTES")
         .ok()
         .and_then(|raw| raw.parse::<u64>().ok())
@@ -170,7 +171,7 @@ fn audit_chunk_bytes() -> u64 {
 /// A table is split into block ranges only from this major on: a TID range
 /// scan (PostgreSQL 14) reads just the blocks of its range, where an older
 /// server reads the whole table for each range.
-const TID_RANGE_SCAN_MAJOR: u32 = 14;
+pub(crate) const TID_RANGE_SCAN_MAJOR: u32 = 14;
 /// At most this many ranges per table, whatever its size.
 const MAX_CHUNKS_PER_TABLE: u64 = 4096;
 
@@ -242,12 +243,12 @@ pub(crate) async fn fingerprint(pool: &SourcePool, jobs: usize) -> Result<(Strin
 /// decides how many ranges a table is split into. Only a schedule: the last
 /// range of a table is open-ended, so a table that grew since (or an estimate
 /// that is wrong) still has every row read exactly once.
-struct HeapLayout {
-    block_size: u64,
-    bytes: HashMap<String, u64>,
+pub(crate) struct HeapLayout {
+    pub(crate) block_size: u64,
+    pub(crate) bytes: HashMap<String, u64>,
 }
 
-async fn heap_layout(client: &ReadOnlyClient, database: &str) -> Result<HeapLayout> {
+pub(crate) async fn heap_layout(client: &ReadOnlyClient, database: &str) -> Result<HeapLayout> {
     let context = |e| {
         BackupError::phase_src(
             Phase::Analyze,
@@ -389,7 +390,11 @@ fn audit_units(db: &PgDatabase, heap: Option<&HeapLayout>, chunk_bytes: u64) -> 
 /// whose first starts at block 0 with no lower bound and whose last has no
 /// upper bound, so together they cover every block whatever the heap's size
 /// is by the time each query runs.
-fn block_ranges(bytes: u64, block_size: u64, chunk_bytes: u64) -> Vec<(Option<u64>, Option<u64>)> {
+pub(crate) fn block_ranges(
+    bytes: u64,
+    block_size: u64,
+    chunk_bytes: u64,
+) -> Vec<(Option<u64>, Option<u64>)> {
     let chunks = bytes
         .div_ceil(chunk_bytes.max(1))
         .clamp(1, MAX_CHUNKS_PER_TABLE);

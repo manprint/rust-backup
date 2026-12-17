@@ -1,5 +1,59 @@
 # Changelog
 
+## 1.7.1
+
+Faster destination finalize and verify for PostgreSQL and S3, and each side now
+logs where its transfer time went. Nothing changes on the wire: a 1.7.1 peer
+works with a 1.7.0 one.
+
+- **core: transfer time split.** At the end of each plan (each segment of a
+  segmented run) the source logs `transfer time …: reading the source …,
+  waiting for the destination and the network …, held back by --max-rate …`
+  and the destination `restore time …: preparing …, receiving … (waiting for
+  the source and the network …, writing to the destination …), finishing after
+  the last byte …`, with a `bound_by` field naming the largest share
+  (`rb-core/src/timing.rs`). The progress line's rate alone could not tell
+  which side set the pace.
+- **postgres destination: asynchronous commit during the restore.** Restore
+  sessions run with `synchronous_commit=off`: each of the restore's thousands
+  of one-statement transactions (comments, grants, owners, constraints) no
+  longer waits for its own WAL flush — about 9 ms each on a production
+  restore whose disk was shared with the load. Once loaded, one synchronous
+  commit (`pg_logical_emit_message`, which touches no table and no catalog)
+  flushes the whole cluster's WAL before the read-back starts; a role that may
+  not call it gets a warning, and the server's WAL writer flushes the commits
+  within moments anyway.
+- **postgres destination: `--maintenance-work-mem` (default `512MB`) and
+  `--work-mem` (default `64MB`)** for the restore's sessions: index builds
+  (PostgreSQL's default is 64 MB) and foreign-key validation and
+  materialized-view refreshes (4 MB) sort in memory instead of spilling to the
+  destination's disk. `server` keeps the server's own value; anything but a
+  plain size (`512MB`, `2GB`) is refused before connecting. Session settings
+  only.
+- **postgres destination: parallel read-back, `--verify-jobs` (default 4).**
+  The verify phase reads a database's restored tables over up to 4
+  connections, largest first, and on PostgreSQL 14+ splits a table over
+  256 MiB into `ctid` block ranges exactly as the source's audit does; the row
+  commitments of the parts merge into the one a single read gives
+  (`RowSet::merge`), so the proof is unchanged. One huge table no longer holds
+  the whole verify on one connection. The destination logs `read-back of
+  database …: N table(s), M of them split into block ranges, R read(s) over C
+  connection(s)`.
+- **s3 destination: the read-back no longer waits for the listing.** The
+  key-set listing of the restored prefix runs concurrently with the object
+  read-back (it used to run first, 40 s to 2 min per segment at 0 B/s on a
+  large bucket). The listing's verdict is checked first; certification still
+  needs both.
+- **s3 destination: `--overwrite` reuses the preflight listing.** The stale
+  keys to delete are taken from the listing the preflight made of the same
+  key range, instead of listing the range a second time; a key that appears
+  in between still fails the read-back's exact key-set check.
+- e2e: `postgres_matrix.sh` checks both time lines (TIME-SPLIT) and runs the
+  destination with a one-block read-back range, so on PostgreSQL 14+ every
+  multi-block fixture table is read back in parts and merged
+  (READBACK-SPLIT). Unit tests for the split and merge, the memory settings,
+  the scope reuse and the timing arithmetic.
+
 ## 1.7.0
 
 - **s3: a segmented run is cut while the bucket is listed (progressive

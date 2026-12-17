@@ -108,7 +108,28 @@ pub async fn stream_out(
 /// column list (so it matches the destination's `COPY … FROM STDIN` column list)
 /// unless none were captured.
 fn copy_out_sql(meta: &ItemMeta) -> String {
+    copy_out_sql_in(meta, (None, None))
+}
+
+/// [`copy_out_sql`] restricted to the heap blocks `[from, to)` of a table —
+/// the destination's read-back of one part of a large table (`readback.rs`).
+/// An open bound reads to the end of the heap, so ranges whose outer bounds
+/// are open cover every row once, whatever the heap's size. An extension's
+/// configuration rows are never split, and ignore `blocks`.
+pub(crate) fn copy_out_sql_in(meta: &ItemMeta, blocks: (Option<u64>, Option<u64>)) -> String {
     let qual = quote_qualified(&meta.schema, &meta.table);
+    let within = [
+        blocks.0.map(|from| format!("ctid >= '({from},0)'::tid")),
+        blocks.1.map(|to| format!("ctid < '({to},0)'::tid")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>();
+    let within = if within.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", within.join(" AND "))
+    };
     if meta.kind == "extension_config" {
         // The relation belongs to the extension and is recreated by `CREATE
         // EXTENSION`, so only the rows matching the registered condition are
@@ -132,7 +153,7 @@ fn copy_out_sql(meta: &ItemMeta) -> String {
         // counterpart of the column list below and matches the destination's
         // column-less `COPY … FROM STDIN`.
         let only = if meta.only { "ONLY " } else { "" };
-        format!("COPY (SELECT FROM {only}{qual}) TO STDOUT (FORMAT binary)")
+        format!("COPY (SELECT FROM {only}{qual}{within}) TO STDOUT (FORMAT binary)")
     } else {
         let cols = meta
             .columns
@@ -148,7 +169,7 @@ fn copy_out_sql(meta: &ItemMeta) -> String {
         // before the first byte — on a table of documents that is a full disk.
         // The destination read-back compares an order-independent commitment
         // over the rows (`rowset.rs`), not the streamed bytes.
-        format!("COPY (SELECT {cols} FROM {only}{qual}) TO STDOUT (FORMAT binary)")
+        format!("COPY (SELECT {cols} FROM {only}{qual}{within}) TO STDOUT (FORMAT binary)")
     }
 }
 

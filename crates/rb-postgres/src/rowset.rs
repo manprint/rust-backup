@@ -42,9 +42,34 @@ pub(crate) struct RowSet {
     pub(crate) rows: u64,
     pub(crate) bytes: u64,
     pub(crate) digest: [u128; 2],
+    /// Of `bytes`, the stream's own framing: header, header extension and
+    /// trailer — what a table read in several parts carries once per part.
+    pub(crate) framing: u64,
 }
 
 impl RowSet {
+    /// The commitment of a table read in several parts (block ranges that
+    /// partition it), as one read of the whole table would have produced it:
+    /// the per-row digests and the row counts add up, and the framing is
+    /// counted once.
+    pub(crate) fn merge(parts: &[RowSet]) -> RowSet {
+        let Some(first) = parts.first() else {
+            return RowSet::default();
+        };
+        let mut merged = RowSet {
+            framing: first.framing,
+            bytes: first.framing,
+            ..RowSet::default()
+        };
+        for part in parts {
+            merged.rows += part.rows;
+            merged.bytes += part.bytes.saturating_sub(part.framing);
+            merged.digest[0] = merged.digest[0].wrapping_add(part.digest[0]);
+            merged.digest[1] = merged.digest[1].wrapping_add(part.digest[1]);
+        }
+        merged
+    }
+
     /// Printable form for an error line.
     pub(crate) fn hex(&self) -> String {
         format!("{:032x}{:032x}", self.digest[0], self.digest[1])
@@ -143,11 +168,13 @@ impl RowSetHasher {
                     }
                     let ext = be_u32(&self.small[FIXED_HEADER - 4..]);
                     self.small.clear();
+                    self.set.framing += FIXED_HEADER as u64;
                     self.state = State::HeaderExt(u64::from(ext));
                 }
                 State::HeaderExt(n) => {
                     let take = n.min((data.len() - pos) as u64);
                     pos += take as usize;
+                    self.set.framing += take;
                     let rest = n - take;
                     self.state = if rest == 0 {
                         State::TupleStart
@@ -164,7 +191,10 @@ impl RowSetHasher {
                     self.row.update(&self.small);
                     self.small.clear();
                     match count {
-                        -1 => self.state = State::Done,
+                        -1 => {
+                            self.set.framing += 2;
+                            self.state = State::Done;
+                        }
                         0 => self.end_row(),
                         n if n > 0 => self.state = State::FieldLen { left: n as u16 },
                         n => return Err(self.malformed(&format!("negative field count {n}"))),
@@ -313,6 +343,56 @@ impl RowSetVerifier {
             ))
         }
     }
+
+    /// Hold a restored item's commitment, read back whole or in block ranges
+    /// and merged ([`RowSet::merge`], `readback.rs`), against the one taken
+    /// while restoring it.
+    pub(crate) fn verify_rows(&mut self, item_id: u32, actual: RowSet) -> Result<()> {
+        self.ensure_open()?;
+        self.ensure_expected(item_id)?;
+        self.settle(item_id, actual)
+    }
+
+    /// Record `item_id` as verified when `actual` is the commitment taken
+    /// while restoring it.
+    fn settle(&mut self, item_id: u32, actual: RowSet) -> Result<()> {
+        if self.verified.contains_key(&item_id) {
+            return Err(BackupError::phase(
+                Phase::Verify,
+                format!("destination read-back duplicated item={item_id}"),
+            ));
+        }
+        let expected = self.expected.get(&item_id).ok_or_else(|| {
+            BackupError::Integrity(format!(
+                "destination read-back item={item_id}: no row commitment was taken while \
+                 restoring it"
+            ))
+        })?;
+        if actual != *expected {
+            return Err(BackupError::Integrity(format!(
+                "destination read-back mismatch item={item_id}: rows={}/{} bytes={}/{} \
+                 rowset source={} destination={}",
+                actual.rows,
+                expected.rows,
+                actual.bytes,
+                expected.bytes,
+                expected.hex(),
+                actual.hex()
+            )));
+        }
+        let digest = self
+            .evidence
+            .item_blake3
+            .get(&item_id)
+            .cloned()
+            .unwrap_or_default();
+        self.bytes += actual.bytes;
+        self.verified.insert(item_id, digest);
+        if let Some(progress) = &self.progress {
+            progress.work_step();
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -334,7 +414,6 @@ impl ChunkSink for RowSetVerifier {
             ));
         }
         hasher.update(data)?;
-        self.bytes += data.len() as u64;
         if let Some(progress) = &self.progress {
             progress.work_bytes(data.len() as u64);
         }
@@ -355,35 +434,13 @@ impl ChunkSink for RowSetVerifier {
             .remove(&item_id)
             .unwrap_or_else(|| RowSetHasher::new(Phase::Verify))
             .finish()?;
-        let expected = self.expected.get(&item_id).ok_or_else(|| {
-            BackupError::Integrity(format!(
-                "destination read-back item={item_id}: no row commitment was taken while \
-                 restoring it"
-            ))
-        })?;
-        if actual.bytes != total || actual != *expected {
+        if actual.bytes != total {
             return Err(BackupError::Integrity(format!(
-                "destination read-back mismatch item={item_id}: rows={}/{} bytes={}/{} \
-                 rowset source={} destination={}",
-                actual.rows,
-                expected.rows,
-                actual.bytes,
-                expected.bytes,
-                expected.hex(),
-                actual.hex()
+                "destination read-back item={item_id}: {} bytes read, {total} declared",
+                actual.bytes
             )));
         }
-        let digest = self
-            .evidence
-            .item_blake3
-            .get(&item_id)
-            .cloned()
-            .unwrap_or_default();
-        self.verified.insert(item_id, digest);
-        if let Some(progress) = &self.progress {
-            progress.work_step();
-        }
-        Ok(())
+        self.settle(item_id, actual)
     }
 
     async fn finish(&mut self) -> Result<()> {
@@ -616,6 +673,44 @@ mod tests {
             .await
             .expect_err("no commitment");
         assert!(matches!(err, BackupError::Integrity(_)), "{err}");
+    }
+
+    /// A table read back in block ranges — each part its own `COPY`, with its
+    /// own header and trailer, possibly empty — merges into the commitment of
+    /// one read of the whole table, bytes included, and verifies.
+    #[tokio::test]
+    async fn a_table_read_in_parts_merges_into_the_whole() {
+        let rows = sample();
+        let whole = copy_stream(&rows, b"");
+        let parts = [
+            commit(&copy_stream(&rows[2..], b""), 3).expect("part"),
+            commit(&copy_stream(&[], b""), 3).expect("empty part"),
+            commit(&copy_stream(&rows[..2], b""), 3).expect("part"),
+        ];
+        let merged = RowSet::merge(&parts);
+        assert_eq!(merged, commit(&whole, 64).expect("whole"));
+        assert_eq!(merged.bytes, whole.len() as u64);
+        assert_eq!(RowSet::merge(&parts[..1]), parts[0]);
+
+        let (evidence, sets) = received(3, &whole);
+        let mut verifier = RowSetVerifier::new(&evidence, sets.clone());
+        verifier.verify_rows(3, merged).expect("verified");
+        verifier.finish().await.expect("finished");
+        assert_eq!(
+            verifier.report("ok").expect("report").bytes_verified,
+            whole.len() as u64
+        );
+
+        // A part missing, or read twice, does not.
+        let mut verifier = RowSetVerifier::new(&evidence, sets.clone());
+        let short = RowSet::merge(&parts[1..]);
+        assert!(matches!(
+            verifier.verify_rows(3, short),
+            Err(BackupError::Integrity(_))
+        ));
+        let mut verifier = RowSetVerifier::new(&evidence, sets);
+        let twice = RowSet::merge(&[parts[0], parts[0], parts[1], parts[2]]);
+        assert!(verifier.verify_rows(3, twice).is_err());
     }
 
     #[test]

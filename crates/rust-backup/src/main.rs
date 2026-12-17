@@ -288,6 +288,18 @@ struct ModuleParamArgs {
     /// postgres, mongodb, filesystem source: readers the immutability audit runs at once (1..=64; default 4).
     #[arg(long = "audit-jobs", env = "RUST_BACKUP_AUDIT_JOBS")]
     audit_jobs: Option<u32>,
+    /// postgres destination: connections per database the read-back of the restored tables reads with (1..=64; default 4).
+    #[arg(long = "verify-jobs", env = "RUST_BACKUP_VERIFY_JOBS")]
+    verify_jobs: Option<u32>,
+    /// postgres destination: maintenance_work_mem of the restore's sessions, for index builds (e.g. 1GB; default 512MB; `server` keeps the server's).
+    #[arg(
+        long = "maintenance-work-mem",
+        env = "RUST_BACKUP_MAINTENANCE_WORK_MEM"
+    )]
+    maintenance_work_mem: Option<String>,
+    /// postgres destination: work_mem of the restore's sessions, for foreign-key validation and materialized-view refreshes (default 64MB; `server` keeps the server's).
+    #[arg(long = "work-mem", env = "RUST_BACKUP_WORK_MEM")]
+    work_mem: Option<String>,
 
     /// Extra module params as key=value (repeatable); overrides typed flags.
     #[arg(short = 'P', long = "param")]
@@ -397,11 +409,16 @@ impl ModuleParamArgs {
         put_str("access_key", &self.access_key);
         put_str("secret_key", &self.secret_key);
         put_str("extension_version", &self.extension_version);
+        put_str("maintenance_work_mem", &self.maintenance_work_mem);
+        put_str("work_mem", &self.work_mem);
         if let Some(p) = self.port {
             m.insert("port".into(), Value::Number(p.into()));
         }
         if let Some(jobs) = self.audit_jobs {
             m.insert("audit_jobs".into(), Value::Number(jobs.into()));
+        }
+        if let Some(jobs) = self.verify_jobs {
+            m.insert("verify_jobs".into(), Value::Number(jobs.into()));
         }
         // A bool folds whenever it was actually given, in either direction, so
         // an explicit `false` overrides a YAML `true` like every other field.
@@ -2179,6 +2196,39 @@ targets:
             typed.extension_version,
             rb_postgres::ExtensionVersionPolicy::Source
         );
+    }
+
+    /// The restore tuning flags reach the module params of a postgres
+    /// destination, typed as the module reads them.
+    #[test]
+    fn restore_tuning_flags_reach_the_postgres_destination() {
+        let cli = parse(&[
+            "rust-backup",
+            "postgres",
+            "destination",
+            "--to",
+            "coord:7835",
+            "--channel",
+            "c1",
+            "--host",
+            "db",
+            "--user",
+            "admin",
+            "--verify-jobs",
+            "8",
+            "--maintenance-work-mem",
+            "1GB",
+            "--work-mem",
+            "server",
+        ]);
+        let Cmd::Postgres(a) = cli.cmd else {
+            panic!("expected postgres subcommand")
+        };
+        let (_, params, _) = resolve_target(&a, "postgres", Role::Destination).expect("resolve");
+        let typed: rb_postgres::PostgresParams = params.deserialize().expect("typed params");
+        assert_eq!(typed.verify_jobs, Some(8));
+        assert_eq!(typed.maintenance_work_mem.as_deref(), Some("1GB"));
+        assert_eq!(typed.work_mem.as_deref(), Some("server"));
     }
 
     /// The CLI value wins over a YAML underlay, like every other module param.

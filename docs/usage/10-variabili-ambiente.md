@@ -102,6 +102,9 @@ commentata nel file `--env-file`).
 | `RUST_BACKUP_EXTENSION_VERSION` | `--extension-version` | postgres (destinazione) |
 | `RUST_BACKUP_HOT_BACKUP` | `--hot-backup` | tutti i moduli (sorgente e destinazione) |
 | `RUST_BACKUP_AUDIT_JOBS` | `--audit-jobs` | postgres, mongodb, filesystem (sorgente) |
+| `RUST_BACKUP_VERIFY_JOBS` | `--verify-jobs` | postgres (destinazione) |
+| `RUST_BACKUP_MAINTENANCE_WORK_MEM` | `--maintenance-work-mem` | postgres (destinazione) |
+| `RUST_BACKUP_WORK_MEM` | `--work-mem` | postgres (destinazione) |
 
 I parametri senza flag dedicato (`sslrootcert`, `allow_unsupported_objects`,
 `allow_skipped_namespaces`, `create_bucket`, `preserve_ownership`) **non** hanno
@@ -144,7 +147,8 @@ piano, così l'e2e può dimostrare che la destinazione rifiuta davvero un
 ripristino incompleto. Il terzo e il quarto abbassano la dimensione oltre la
 quale l'audit divide una tabella PostgreSQL in intervalli di blocchi o una
 collection MongoDB in intervalli di `_id` (256 MiB in entrambi i casi), così le
-fixture piccole percorrono lo stesso codice di una tabella grande.
+fixture piccole percorrono lo stesso codice di una tabella grande; il terzo,
+sulla destinazione, fa lo stesso per la rilettura di verifica PostgreSQL.
 
 ## Usarle bene
 

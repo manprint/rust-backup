@@ -337,6 +337,7 @@ impl BackupModule for Module {
         Ok(Box::new(S3Destination {
             params,
             headers: std::sync::Mutex::new(BTreeMap::new()),
+            scope: std::sync::Mutex::new(None),
         }))
     }
 }
@@ -351,6 +352,17 @@ struct S3Destination {
     /// `stream_in` for `verify`: the read-back emits it again ahead of the
     /// object it reads, and checks the restored headers against it.
     headers: std::sync::Mutex<BTreeMap<u32, Vec<u8>>>,
+    /// With `--overwrite`, the destination keys the preflight listed, and the
+    /// range they were listed in, taken by the `stream_in` that follows: the
+    /// stale keys it removes are the ones the preflight found, instead of a
+    /// second listing of the same range before the first byte.
+    scope: std::sync::Mutex<Option<ListedScope>>,
+}
+
+/// The destination keys of one range, as the preflight listed them.
+struct ListedScope {
+    range: Option<KeyRange>,
+    keys: BTreeSet<String>,
 }
 
 /// What `--overwrite` puts at stake, for the operator to confirm before
@@ -1049,11 +1061,12 @@ impl Destination for S3Destination {
                 result = result.check("bucket-policy", ok, detail);
             }
             let expected: BTreeSet<_> = target_keys.iter().cloned().collect();
+            let range = destination_range(&payload, &self.params);
             let actual = list_keys(
                 &client,
                 &self.params.bucket,
                 self.params.prefix.as_deref(),
-                destination_range(&payload, &self.params).as_ref(),
+                range.as_ref(),
                 Phase::Validate,
             )
             .await?;
@@ -1095,6 +1108,12 @@ impl Destination for S3Destination {
                     )
                 },
             );
+            if self.params.overwrite {
+                self.keep_scope(ListedScope {
+                    range,
+                    keys: actual,
+                });
+            }
         }
         Ok(result)
     }
@@ -1117,14 +1136,24 @@ impl Destination for S3Destination {
             .map(|object| target_key(&payload, self.params.prefix.as_deref(), &object.key))
             .collect::<Result<_>>()?;
         if self.params.overwrite {
-            let actual_keys = list_keys(
-                &client,
-                &self.params.bucket,
-                self.params.prefix.as_deref(),
-                destination_range(&payload, &self.params).as_ref(),
-                Phase::Apply,
-            )
-            .await?;
+            let range = destination_range(&payload, &self.params);
+            // The preflight of this plan listed the same range a moment ago.
+            // A key that appeared in it since is not removed here, and the
+            // read-back, which lists the range again, fails on it: the copy is
+            // never certified with a stranger in its scope.
+            let actual_keys = match self.take_scope(range.as_ref()) {
+                Some(keys) => keys,
+                None => {
+                    list_keys(
+                        &client,
+                        &self.params.bucket,
+                        self.params.prefix.as_deref(),
+                        range.as_ref(),
+                        Phase::Apply,
+                    )
+                    .await?
+                }
+            };
             // Independent requests: one at a time, an --overwrite into a
             // prefix of 100 000 stale keys was 100 000 sequential round-trips
             // before the first payload byte.
@@ -1287,6 +1316,22 @@ impl Destination for S3Destination {
 }
 
 impl S3Destination {
+    /// Keep the preflight's listing for the `stream_in` of the same plan. A
+    /// poisoned lock means a panic elsewhere; the listing is then simply
+    /// repeated.
+    fn keep_scope(&self, listed: ListedScope) {
+        if let Ok(mut scope) = self.scope.lock() {
+            *scope = Some(listed);
+        }
+    }
+
+    /// The keys the preflight listed in `range`, once; `None` when it listed
+    /// another range (or nothing: a bucket it found missing).
+    fn take_scope(&self, range: Option<&KeyRange>) -> Option<BTreeSet<String>> {
+        let listed = self.scope.lock().ok()?.take()?;
+        (listed.range.as_ref() == range).then_some(listed.keys)
+    }
+
     /// A hot backup's source skipped the object at `key`: the copy holds
     /// nothing for it. Without `--overwrite` nothing can be there (preflight
     /// found the range free); with it, an older copy from an earlier run may
@@ -1359,30 +1404,23 @@ async fn verify_restored_objects(
         .filter(|(index, _)| !skipped_objects.contains(index))
         .map(|(_, object)| target_key(&payload, params.prefix.as_deref(), &object.key))
         .collect::<Result<_>>()?;
-    let actual_keys = list_keys(
-        &client,
-        &params.bucket,
-        params.prefix.as_deref(),
-        destination_range(&payload, params).as_ref(),
-        Phase::Verify,
-    )
-    .await?;
-    if actual_keys != expected_keys {
-        // The differences, not both whole sets: at 200 000 keys the old message
-        // was megabytes long and hid the handful of keys that mattered.
-        let missing: Vec<_> = expected_keys.difference(&actual_keys).cloned().collect();
-        let extra: Vec<_> = actual_keys.difference(&expected_keys).cloned().collect();
-        return Err(BackupError::phase(
+    // The scope is listed while the objects are read back, not before: on a
+    // bucket of small objects the listing of a 50 000-key segment alone took
+    // one to two minutes in which nothing was read. Its verdict still comes
+    // first — a read that fails on a missing key is reported as the key set
+    // that differs, which names every key at fault.
+    let range = destination_range(&payload, params);
+    let listing = async {
+        let actual_keys = list_keys(
+            &client,
+            &params.bucket,
+            params.prefix.as_deref(),
+            range.as_ref(),
             Phase::Verify,
-            format!(
-                "restored S3 prefix key set differs: {} missing ({}), {} unexpected ({})",
-                missing.len(),
-                summarize(&missing),
-                extra.len(),
-                summarize(&extra)
-            ),
-        ));
-    }
+        )
+        .await?;
+        restored_key_set(&expected_keys, &actual_keys)
+    };
     let mut reads = Vec::with_capacity(plan.items.len());
     for item in plan
         .items
@@ -1443,7 +1481,20 @@ async fn verify_restored_objects(
         }
         Ok::<_, BackupError>(())
     };
-    tokio::try_join!(readers, consumer)?;
+    {
+        let reading = async { tokio::try_join!(readers, consumer).map(drop) };
+        tokio::pin!(listing, reading);
+        tokio::select! {
+            listed = &mut listing => {
+                listed?;
+                reading.await?;
+            }
+            read = &mut reading => {
+                listing.await?;
+                read?;
+            }
+        }
+    }
 
     if let Some(expected_policy) = &payload.policy {
         let actual_policy = client
@@ -1491,6 +1542,27 @@ async fn verify_restored_objects(
 
     verifier.finish().await?;
     verifier.report("S3 object metadata, policy and GET read-back match")
+}
+
+/// The restored scope holds exactly the keys the plan restored: the
+/// differences, not both whole sets, when it does not — at 200 000 keys the old
+/// message was megabytes long and hid the handful of keys that mattered.
+fn restored_key_set(expected: &BTreeSet<String>, actual: &BTreeSet<String>) -> Result<()> {
+    if actual == expected {
+        return Ok(());
+    }
+    let missing: Vec<_> = expected.difference(actual).cloned().collect();
+    let extra: Vec<_> = actual.difference(expected).cloned().collect();
+    Err(BackupError::phase(
+        Phase::Verify,
+        format!(
+            "restored S3 prefix key set differs: {} missing ({}), {} unexpected ({})",
+            missing.len(),
+            summarize(&missing),
+            extra.len(),
+            summarize(&extra)
+        ),
+    ))
 }
 
 /// What one read-back reader hands the verifier.
@@ -2589,6 +2661,69 @@ mod tests {
         // A bucket that cannot hold or show a policy fails even with overwrite:
         // the restore would end on it.
         assert!(!check(DestinationPolicy::Unusable("501".into()), true));
+    }
+
+    fn destination(overwrite: bool) -> S3Destination {
+        let params: S3Params = serde_json::from_value(serde_json::json!({
+            "bucket": "test", "access_key": "a", "secret_key": "b", "overwrite": overwrite
+        }))
+        .expect("params");
+        S3Destination {
+            params,
+            headers: std::sync::Mutex::new(BTreeMap::new()),
+            scope: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// The `stream_in` of an `--overwrite` plan removes the stale keys its
+    /// preflight listed — once, and only for the range the preflight listed:
+    /// another plan's range, or a second apply, lists afresh.
+    #[test]
+    fn the_preflight_listing_serves_one_apply_of_the_same_range() {
+        let dest = destination(true);
+        let range = |after: &str| {
+            Some(KeyRange {
+                after: Some(after.into()),
+                upto: None,
+            })
+        };
+        let keys: BTreeSet<String> = ["a".to_string(), "b".to_string()].into();
+        dest.keep_scope(ListedScope {
+            range: range("k"),
+            keys: keys.clone(),
+        });
+        assert_eq!(dest.take_scope(range("m").as_ref()), None);
+        // A mismatch consumed it: nothing stale is ever reused.
+        assert_eq!(dest.take_scope(range("k").as_ref()), None);
+
+        dest.keep_scope(ListedScope {
+            range: range("k"),
+            keys: keys.clone(),
+        });
+        assert_eq!(dest.take_scope(range("k").as_ref()), Some(keys.clone()));
+        assert_eq!(dest.take_scope(range("k").as_ref()), None);
+
+        // A plan that is not a segment has no range.
+        dest.keep_scope(ListedScope { range: None, keys });
+        assert!(dest.take_scope(None).is_some());
+    }
+
+    #[test]
+    fn a_restored_key_set_that_differs_names_both_sides() {
+        let expected: BTreeSet<String> = ["p/a", "p/b"].map(String::from).into();
+        assert!(restored_key_set(&expected, &expected).is_ok());
+        let actual: BTreeSet<String> = ["p/b", "p/z"].map(String::from).into();
+        let error = restored_key_set(&expected, &actual)
+            .expect_err("differs")
+            .to_string();
+        assert!(
+            error.contains("1 missing") && error.contains("p/a"),
+            "{error}"
+        );
+        assert!(
+            error.contains("1 unexpected") && error.contains("p/z"),
+            "{error}"
+        );
     }
 
     #[tokio::test]

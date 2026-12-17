@@ -315,7 +315,9 @@ pub async fn stream_in(
     let preexisting = existing_target_databases(&boot.client, &payload).await?;
     let outcome = async {
         run_statements(&boot.client, &ddl.databases).await?;
-        restore_databases(params, &ddl, &payload, plan, src).await
+        let rows = restore_databases(params, &ddl, &payload, plan, src).await?;
+        make_durable(&boot.client).await;
+        Ok(rows)
     }
     .await;
     match outcome {
@@ -336,6 +338,37 @@ pub async fn stream_in(
             .collect();
             Ok(rows)
         }
+    }
+}
+
+/// What [`make_durable`] commits: a transactional message in the WAL, under
+/// a prefix of our own. Logical decoding consumers skip prefixes they do not
+/// know; nothing else reads it.
+const DURABLE_SQL: &str = "BEGIN; SET LOCAL synchronous_commit = on; \
+     SELECT pg_catalog.pg_logical_emit_message(true, 'rust-backup', 'restore loaded'); \
+     COMMIT";
+
+/// Flush the restore's WAL before the read-back certifies it.
+///
+/// Every restore session commits asynchronously (`synchronous_commit=off`,
+/// see `connect::destination_options`). One synchronous commit of a
+/// transaction that wrote WAL flushes the WAL through its own commit record —
+/// and so through every commit before it, in every database: the WAL is the
+/// cluster's. `pg_logical_emit_message` is that write: it changes no table and
+/// no catalog. Should the role not be allowed to call it, the run goes on with
+/// a warning: the WAL writer flushes asynchronous commits within three
+/// `wal_writer_delay`s (600 ms by default), long before a read-back of the
+/// restore ends.
+async fn make_durable(client: &Client) {
+    if let Err(error) = client.batch_execute(DURABLE_SQL).await {
+        // The transaction failed and is over: nothing to roll back.
+        tracing::warn!(
+            error = %crate::connect::describe_pg_error(&error),
+            "could not force the restore's WAL to disk with one synchronous commit; the \
+             server's WAL writer flushes it within moments on its own"
+        );
+    } else {
+        tracing::debug!("restore WAL flushed by one synchronous commit");
     }
 }
 
@@ -2141,6 +2174,9 @@ mod tests {
             allow_unsupported_objects: false,
             hot_backup: false,
             audit_jobs: None,
+            verify_jobs: None,
+            maintenance_work_mem: None,
+            work_mem: None,
             host: "localhost".into(),
             port: 5432,
             user: "postgres".into(),

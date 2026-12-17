@@ -139,6 +139,9 @@ async fn connect_inner(
          -c standard_conforming_strings=on",
     );
     options.push_str(&session_guard_options(read_only));
+    if !read_only {
+        options.push_str(&destination_options(params)?);
+    }
     cfg.options(&options);
     // A half-open peer (a NAT that forgot the flow, a host that vanished)
     // is invisible to a connection that is waiting for a reply: without
@@ -229,6 +232,77 @@ fn session_guard_options(read_only: bool) -> String {
         .concat()
     } else {
         String::from(" -c statement_timeout=0")
+    }
+}
+
+/// The destination's default `maintenance_work_mem`: the memory one index
+/// build sorts in. PostgreSQL's own default (64 MB) sends the build of a
+/// multi-gigabyte table's index to an external merge sort on disk — a
+/// destination whose disk the restore is already writing.
+pub const DEFAULT_MAINTENANCE_WORK_MEM: &str = "512MB";
+/// The destination's default `work_mem`, which foreign-key validation (an
+/// anti-join of the referencing table with the referenced one) and
+/// materialized-view refreshes use. PostgreSQL's own default is 4 MB.
+pub const DEFAULT_RESTORE_WORK_MEM: &str = "64MB";
+
+/// The startup options of a restore (destination, read-write) session.
+///
+/// * `synchronous_commit=off`: each of a restore's thousands of statements —
+///   every `COMMENT`, `GRANT`, `ALTER … OWNER`, constraint — is its own
+///   transaction, and a synchronous commit waits for its WAL flush: measured
+///   at ~9 ms a statement on a production restore, minutes of finalize spent
+///   in `fsync` on a disk the destination shares with everything else. Off,
+///   the WAL writer flushes in the background, and nothing is lost but the
+///   last fraction of a second before a crash of the destination — which
+///   fails the run anyway, before the read-back certifies anything. The
+///   restore ends with one synchronous commit ([`crate::dest`]'s
+///   `make_durable`) that flushes everything before the read-back starts.
+/// * `maintenance_work_mem` and `work_mem`: see [`DEFAULT_MAINTENANCE_WORK_MEM`]
+///   and [`DEFAULT_RESTORE_WORK_MEM`]; `server` keeps the server's value.
+///
+/// Session settings only: the server's configuration is never touched.
+pub(crate) fn destination_options(params: &PostgresParams) -> Result<String> {
+    let mut options = String::from(" -c synchronous_commit=off");
+    for (name, value, default) in [
+        (
+            "maintenance_work_mem",
+            params.maintenance_work_mem.as_deref(),
+            DEFAULT_MAINTENANCE_WORK_MEM,
+        ),
+        (
+            "work_mem",
+            params.work_mem.as_deref(),
+            DEFAULT_RESTORE_WORK_MEM,
+        ),
+    ] {
+        if let Some(size) = memory_setting(name, value, default)? {
+            options.push_str(&format!(" -c {name}={size}"));
+        }
+    }
+    Ok(options)
+}
+
+/// A memory size for a startup option: digits and one of PostgreSQL's units,
+/// nothing else — the options string is split on spaces, so a value with one
+/// would smuggle in another setting. `None` for `server`.
+fn memory_setting(name: &str, value: Option<&str>, default: &str) -> Result<Option<String>> {
+    let value = value.unwrap_or(default).trim();
+    if value.eq_ignore_ascii_case("server") {
+        return Ok(None);
+    }
+    let digits = value.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let unit = &value[digits.len()..];
+    let valid = (1..=10).contains(&digits.len())
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && digits.bytes().any(|b| b != b'0')
+        && matches!(unit, "kB" | "MB" | "GB" | "TB");
+    if valid {
+        Ok(Some(value.to_string()))
+    } else {
+        Err(BackupError::Config(format!(
+            "{name}={value:?} is not a PostgreSQL memory size such as 512MB or 2GB (units kB, \
+             MB, GB, TB), nor `server` to keep the server's own"
+        )))
     }
 }
 
@@ -1386,6 +1460,44 @@ mod tests {
         assert!(!temp_file_limit_forbids(""));
     }
 
+    /// A restore session commits asynchronously and sorts in more memory
+    /// than PostgreSQL's defaults; `server` keeps the server's own value, and
+    /// a value that is not a plain memory size never reaches the options
+    /// string, which is split on spaces.
+    #[test]
+    fn destination_options_commit_asynchronously_and_size_memory() {
+        let mut params: PostgresParams =
+            serde_json::from_value(serde_json::json!({"host": "h", "user": "u"})).expect("params");
+        let options = destination_options(&params).expect("defaults");
+        assert_eq!(
+            options,
+            " -c synchronous_commit=off -c maintenance_work_mem=512MB -c work_mem=64MB"
+        );
+        params.maintenance_work_mem = Some("2GB".into());
+        params.work_mem = Some("server".into());
+        assert_eq!(
+            destination_options(&params).expect("custom"),
+            " -c synchronous_commit=off -c maintenance_work_mem=2GB"
+        );
+        for bad in [
+            "",
+            "512",
+            "0MB",
+            "512mb",
+            "1.5GB",
+            "-1MB",
+            "512MB -c fsync=off",
+            "512\tMB",
+            "99999999999MB",
+        ] {
+            params.maintenance_work_mem = Some(bad.into());
+            assert!(
+                matches!(destination_options(&params), Err(BackupError::Config(_))),
+                "{bad:?} was accepted"
+            );
+        }
+    }
+
     #[test]
     fn destination_options_do_not_set_lock_timeout() {
         // The destination takes locks on purpose (DDL, REFRESH): a lock timeout
@@ -1469,6 +1581,9 @@ mod tests {
             allow_unsupported_objects: false,
             hot_backup: false,
             audit_jobs: None,
+            verify_jobs: None,
+            maintenance_work_mem: None,
+            work_mem: None,
             host,
             port: std::env::var("RUST_BACKUP_PG_PORT")
                 .ok()
@@ -1505,6 +1620,9 @@ mod tests {
             allow_unsupported_objects: false,
             hot_backup: false,
             audit_jobs: None,
+            verify_jobs: None,
+            maintenance_work_mem: None,
+            work_mem: None,
             host: "127.0.0.1".into(),
             port,
             user: "u".into(),

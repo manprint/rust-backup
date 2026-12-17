@@ -16,12 +16,16 @@ mod dest;
 mod immutability;
 mod introspect;
 mod model;
+mod readback;
 mod rowset;
 mod source;
 
 use connect::SourcePool;
-pub use connect::{parse_major, PgConnection, MIN_PG_MAJOR};
+pub use connect::{
+    parse_major, PgConnection, DEFAULT_MAINTENANCE_WORK_MEM, DEFAULT_RESTORE_WORK_MEM, MIN_PG_MAJOR,
+};
 pub use model::PgPlanPayload;
+pub use readback::{DEFAULT_VERIFY_JOBS, MAX_VERIFY_JOBS};
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -142,6 +146,26 @@ pub struct PostgresParams {
     /// on PostgreSQL 14+ a large table is split into block ranges.
     #[serde(default)]
     pub audit_jobs: Option<u32>,
+
+    /// Destination: connections per database the read-back of the restored
+    /// tables reads with (`--verify-jobs`, 1..=64, default 4). Tables are
+    /// spread over them, and on PostgreSQL 14+ a large table is split into
+    /// block ranges.
+    #[serde(default)]
+    pub verify_jobs: Option<u32>,
+
+    /// Destination: `maintenance_work_mem` of the restore's sessions, the
+    /// memory each index build sorts in (`--maintenance-work-mem`, default
+    /// [`DEFAULT_MAINTENANCE_WORK_MEM`]; `server` keeps the server's own).
+    #[serde(default)]
+    pub maintenance_work_mem: Option<String>,
+
+    /// Destination: `work_mem` of the restore's sessions, used by foreign-key
+    /// validation and materialized-view refreshes (`--work-mem`, default
+    /// [`DEFAULT_RESTORE_WORK_MEM`]; `server` keeps the server's own). The
+    /// source's sessions always use their own fixed value.
+    #[serde(default)]
+    pub work_mem: Option<String>,
 }
 
 /// How to handle row-count drift in regenerated materialized views.
@@ -171,6 +195,9 @@ impl std::fmt::Debug for PostgresParams {
             .field("allow_unsupported_objects", &self.allow_unsupported_objects)
             .field("hot_backup", &self.hot_backup)
             .field("audit_jobs", &self.audit_jobs)
+            .field("verify_jobs", &self.verify_jobs)
+            .field("maintenance_work_mem", &self.maintenance_work_mem)
+            .field("work_mem", &self.work_mem)
             .finish()
     }
 }
@@ -234,8 +261,13 @@ impl BackupModule for Module {
 
     async fn open_destination(&self, params: &TargetParams) -> Result<Box<dyn Destination>> {
         let pg_params: PostgresParams = params.deserialize()?;
+        let verify_jobs = readback::verify_jobs(pg_params.verify_jobs)?;
+        // Refused here, before anything connects, rather than by the first
+        // connection's startup packet.
+        connect::destination_options(&pg_params)?;
         Ok(Box::new(PostgresDestination {
             params: pg_params,
+            verify_jobs,
             created_databases: std::sync::Mutex::new(Vec::new()),
             table_rows: AtomicU64::new(0),
             derived_rows: AtomicU64::new(0),
@@ -322,6 +354,8 @@ impl Source for PostgresSource {
 /// PostgreSQL destination (restore).
 struct PostgresDestination {
     params: PostgresParams,
+    /// Connections per database the read-back reads with (`verify_jobs`).
+    verify_jobs: usize,
     /// Databases this run created, recorded while applying so that a failure
     /// after the load can still remove exactly them (`abandon`).
     created_databases: std::sync::Mutex<Vec<String>>,
@@ -409,7 +443,10 @@ impl Destination for PostgresDestination {
                 .cloned(),
         );
         if let Some(progress) = &progress {
-            progress.set_detail("reading the restored tables back");
+            progress.set_detail(&format!(
+                "reading the restored tables back ({} connection(s) per database)",
+                self.verify_jobs
+            ));
         }
         // Rows leave the source in heap order and the restored table is read
         // in its own, so the read-back is held against the row commitment of
@@ -420,10 +457,10 @@ impl Destination for PostgresDestination {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         let mut verifier = rowset::RowSetVerifier::new(evidence, expected);
-        // The read-back runs the source path against the destination, on its
-        // own read-only pool — it can never reach the source host.
+        // The read-back runs the source's reads against the destination, on
+        // its own read-only pool — it can never reach the source host.
         let read_back = SourcePool::read_back(self.params.clone());
-        source::stream_out(&read_back, plan, &mut verifier)
+        readback::read_back(&read_back, plan, self.verify_jobs, &mut verifier)
             .await
             .map_err(|error| {
                 BackupError::phase_src(
@@ -618,6 +655,9 @@ mod tests {
             allow_unsupported_objects: false,
             hot_backup: false,
             audit_jobs: None,
+            verify_jobs: None,
+            maintenance_work_mem: None,
+            work_mem: None,
         };
         let rendered = format!("{params:?}");
         assert!(!rendered.contains("hunter2"), "{rendered}");
@@ -648,6 +688,9 @@ mod tests {
             allow_unsupported_objects: false,
             hot_backup: false,
             audit_jobs: None,
+            verify_jobs: None,
+            maintenance_work_mem: None,
+            work_mem: None,
         })
     }
 

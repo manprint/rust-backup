@@ -30,6 +30,7 @@ pub mod module;
 pub mod plan;
 pub mod progress;
 pub mod session;
+mod timing;
 pub mod verification;
 pub mod wire;
 

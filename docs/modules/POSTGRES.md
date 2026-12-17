@@ -373,6 +373,41 @@ must all match. A verified item is recorded under its transport digest, so the
 payload BLAKE3 both peers print is still the transport's. The parser holds only
 a few header bytes; a row with a 1 GiB `bytea` is hashed as it streams.
 
+The read-back runs over `verify_jobs` connections per database (`--verify-jobs`,
+default 4, `readback.rs`), largest table first. On PostgreSQL 14+ a table whose
+heap is over 256 MiB is read in `ctid` block ranges, split exactly as the
+source's immutability audit splits it: the outer ranges are open, so every row
+is read once whatever the heap's size. Each part is its own binary `COPY` with
+its own header and trailer; since the commitment is a sum, the parts' digests
+and row counts add up and the framing is counted once (`RowSet::merge`), giving
+exactly the commitment of one read of the whole table. A part missing or read
+twice changes rows, bytes and digest, and fails the item.
+
+## Restore session settings (destination)
+
+Restore sessions — the read-write connections of the destination, never the
+source's and never the read-back's — start with:
+
+- `synchronous_commit=off`. Each post-data statement (owner, comment, grant,
+  constraint, index) is its own transaction, and a synchronous commit waits for
+  its WAL flush: about 9 ms each on a production restore of 56 000 statements
+  whose disk the load shared. Asynchronous commit changes durability only, not
+  visibility. When the load and post-data are done, `make_durable` (`dest.rs`)
+  commits one transaction synchronously after `pg_logical_emit_message(true,
+  'rust-backup', 'restore loaded')` — a WAL record that touches no table and no
+  catalog — which flushes the cluster's WAL through every earlier commit before
+  the read-back starts. A role that may not call it gets a warning; the WAL
+  writer flushes asynchronous commits within three `wal_writer_delay`s anyway.
+- `maintenance_work_mem` (default `512MB`, `--maintenance-work-mem`) and
+  `work_mem` (default `64MB`, `--work-mem`), so index builds, foreign-key
+  validation and materialized-view refreshes sort in memory rather than on the
+  destination's disk. `server` keeps the server's value. The value must be
+  digits and a unit (`kB`, `MB`, `GB`, `TB`) — the startup options are split on
+  spaces, so nothing else may reach them — and is checked when the destination
+  is opened, before any connection.
+
+The server's configuration is never changed.
+
 Every source and read-back connection still pins `extra_float_digits`,
 `DateStyle`, `IntervalStyle`, `TimeZone`, `bytea_output` and `lc_monetary`: the
 fingerprint renders rows as text (`md5(ROW(t.*)::text)`), and PostgreSQL 10

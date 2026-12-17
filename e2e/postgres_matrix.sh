@@ -530,7 +530,11 @@ run_transfer() { # src_port dst_port channel [abort|overwrite|source-only] [data
   if (( ${#EXTRA_DEST_ARGS[@]} > 0 )) && [[ "$mode" != "extension-version-default" ]]; then
     destination_args+=("${EXTRA_DEST_ARGS[@]}")
   fi
-  "$BIN" "${destination_args[@]}" >"$WORK/dst.log" 2>&1 &
+  # One block per read-back range: on PostgreSQL 14+ every fixture table of
+  # more than one heap block is read back in parts over several connections
+  # and merged (`readback.rs`), the path a table over 256 MiB takes.
+  RUST_BACKUP_PG_TEST_AUDIT_CHUNK_BYTES=8192 \
+    "$BIN" "${destination_args[@]}" >"$WORK/dst.log" 2>&1 &
   local dst_pid=$!; PIDS+=("$dst_pid")
 
   # Neither `wait` may be unbounded: a destination that dies before the
@@ -1056,6 +1060,29 @@ for CASE in "${CASES[@]}"; do
     pass_row "CONSTR-LINE"
   else
     fail_row "CONSTR-LINE" "the destination printed no 'constraints:' line"
+  fi
+
+  # Each side names where its transfer time went (1.7.1). `grep` without `-q`
+  # reads the whole pipe: an early exit would SIGPIPE `rb_strip_ansi` under
+  # pipefail.
+  if rb_strip_ansi <"$WORK/src.log" | grep -E 'transfer time [0-9hms]+: reading the source' >/dev/null &&
+    rb_strip_ansi <"$WORK/dst.log" | grep -E 'restore time [0-9hms]+: preparing' >/dev/null; then
+    pass_row "TIME-SPLIT"
+  else
+    fail_row "TIME-SPLIT" "a side printed no 'transfer time' / 'restore time' line"
+  fi
+  # The read-back splits the fixture's multi-block tables into block ranges
+  # on PostgreSQL 14+ (the destination runs with a one-block range), and
+  # reads every table whole before that.
+  if (( DESTINATION_MAJOR >= 14 )); then
+    split_pattern='read-back of database [^:]+: [0-9]+ table\(s\), [1-9][0-9]* of them split'
+  else
+    split_pattern='read-back of database [^:]+: [0-9]+ table\(s\), 0 of them split'
+  fi
+  if rb_strip_ansi <"$WORK/dst.log" | grep -E "$split_pattern" >/dev/null; then
+    pass_row "READBACK-SPLIT"
+  else
+    fail_row "READBACK-SPLIT" "no read-back line matching '$split_pattern'"
   fi
 
   # I-NOTEMP (test ID T-PG-FP2): the source must not spill. Nothing of a run
