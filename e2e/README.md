@@ -24,6 +24,7 @@ return non-zero on any failure.
 | `filesystem_disk_full.sh` | T-FS-ENOSPC | F2.4 | real ext4 ENOSPC, abort propagation, cleanup + immutability |
 | `bandwidth_netem.sh` | T-BW | 6 | asymmetric bandwidth/RTT, backpressure proof |
 | `s3_minio_test.sh` | T-S3-IMMUT, T-IMMUT-S3-LP, T-S3-SEG, T-S3-LISTING, T-S3-LISTING-SEG, T-S3-LISTING-REFUSE, T-S3-PROGRESSIVE-OLD-PEER | 5, 4.7 | MinIO 1:1 + a full run under a read-only policy, proven from `mc admin trace` and by a refused write; a progressive segmented run (cut while the bucket is listed); `--listing-only` (no `HeadObject` in the source trace, headers carried in the stream, single and segmented) and its mid-transfer refusal of a tagged object; a 1.6.1 destination (`ghcr.io/manprint/rust-backup:1.6.1`, `RB_E2E_OLD_IMAGE`) refusing a progressive run at preflight, writing nothing (skipped when the image cannot be pulled) |
+| `s3_stalled_requests.sh` | T-S3-STALL-TOKEN, T-S3-STALL-ALL | — | the destination reaches MinIO through a fault proxy: every `ListObjectsV2` with a continuation token and the first read-back `GetObject` left unanswered, upload bodies slowed past `RUST_BACKUP_S3_RESPONSE_TIMEOUT` — the segmented run verifies, the pages asked afresh from the last key, the GET retried, no upload cut; every listing left unanswered — the destination fails in bounded time naming the stalled level; source unchanged |
 | `s3_aws_test.sh` | — | 5 | credential-gated real AWS S3 smoke |
 | `resource_hygiene_check.sh` | T-HYGIENE | 8 | static guard: every e2e script parses, and each one only removes namespaces/containers it created. Run by `full_matrix.sh`; no Docker or sudo |
 | `full_matrix.sh` | — | 8 | non-privileged matrix; Docker DBs and sudo tests opt in |
@@ -33,7 +34,8 @@ The per-row catalogue behind the fidelity runners is
 `docs/testing/FILESYSTEM_MATRIX.md` (`M-FS-*`): case, minimum version or required
 privilege, fixture, expected outcome and oracle for every row the runners print.
 
-`relay_smoke.sh` needs only cargo and Python 3. `s3_minio_test.sh` needs Docker.
+`relay_smoke.sh` needs only cargo and Python 3. `s3_minio_test.sh` needs Docker;
+`s3_stalled_requests.sh` Docker and Python 3.
 The filesystem, transport, and bandwidth scripts need Linux `ip`, `iptables`, `tc`,
 and non-interactive sudo; invoke them as `sudo -n /abs/path/e2e/<script>.sh`.
 They require a fresh release binary, built by the invoking user with

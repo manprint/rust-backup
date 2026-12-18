@@ -23,8 +23,14 @@
 //! Every request is a `ListObjectsV2`: the module issues them through the
 //! [`PageFn`] its side provides (the source's read-only handle, or the
 //! destination's client).
+//!
+//! A page the server leaves unanswered for the response timeout is asked again
+//! as a fresh listing from the last name its level received, without the
+//! server's continuation token ([`fetch_page`]); after [`PAGE_ATTEMPTS`]
+//! unanswered requests the listing fails, naming the level.
 
 use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use futures_util::stream::{self, BoxStream, StreamExt};
@@ -42,6 +48,14 @@ const PAGES_AHEAD: usize = 2;
 
 /// The delimiter the levels are cut at.
 const DELIMITER: &str = "/";
+
+/// Requests one page gets before an unanswered listing fails: the one the
+/// listing stands at, then fresh ones.
+const PAGE_ATTEMPTS: u32 = 4;
+
+/// Pause before the second request for an unanswered page, doubled before each
+/// one after it.
+const PAGE_RETRY_PAUSE: Duration = Duration::from_secs(1);
 
 /// One object as the listing describes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,6 +137,8 @@ struct Ctx {
     /// Full keys `after < key <= upto`.
     range: Option<Arc<KeyRange>>,
     phase: Phase,
+    /// How long one request for a page may go unanswered.
+    page_timeout: Duration,
 }
 
 /// A level's listing, page by page, and the slot it holds while it runs
@@ -157,13 +173,32 @@ enum PendingState {
 
 /// Every object under `prefix` — limited to `range` (full keys) when given —
 /// in key order, listed level by level with up to `concurrency` requests in
-/// flight.
+/// flight, each page within the S3 response timeout.
 pub(crate) fn list(
     pages: PageFn,
     prefix: Option<&str>,
     range: Option<&KeyRange>,
     concurrency: usize,
     phase: Phase,
+) -> BoxStream<'static, Result<Listed>> {
+    list_within(
+        pages,
+        prefix,
+        range,
+        concurrency,
+        phase,
+        crate::response_timeout(),
+    )
+}
+
+/// [`list`], with each request for a page answered within `page_timeout`.
+fn list_within(
+    pages: PageFn,
+    prefix: Option<&str>,
+    range: Option<&KeyRange>,
+    concurrency: usize,
+    phase: Phase,
+    page_timeout: Duration,
 ) -> BoxStream<'static, Result<Listed>> {
     let concurrency = concurrency.max(1);
     let ctx = Ctx {
@@ -172,6 +207,7 @@ pub(crate) fn list(
         slots: Arc::new(Semaphore::new(concurrency * 2)),
         range: range.cloned().map(Arc::new),
         phase,
+        page_timeout,
     };
     let root = spawn_level(ctx.clone(), prefix.unwrap_or_default().to_owned(), None);
     flatten(ctx, root)
@@ -295,19 +331,21 @@ async fn list_level(ctx: &Ctx, prefix: &str, tx: &mpsc::Sender<Result<Vec<Entry>
         .range
         .as_ref()
         .and_then(|range| start_after(prefix, range.after.as_deref()));
-    let mut token = None;
+    let mut token: Option<String> = None;
+    // The last name — key or common prefix — the level has received.
+    let mut last: Option<String> = None;
     loop {
-        let page = {
-            let _permit = ctx.permits.acquire().await.map_err(|_| {
-                BackupError::phase(ctx.phase, "S3 listing stopped: request budget closed")
-            })?;
-            (ctx.pages)(PageRequest {
-                prefix: prefix.to_owned(),
-                start_after: start_after.clone(),
-                token,
-            })
-            .await?
-        };
+        let page = fetch_page(
+            ctx,
+            prefix,
+            start_after.as_deref(),
+            token.as_deref(),
+            last.as_deref(),
+        )
+        .await?;
+        if let Some(name) = last_name(&page) {
+            last = Some(name);
+        }
         let next = page.next.clone();
         let (names, past) = merge(page, ctx.range.as_deref());
         let entries: Vec<Entry> = names
@@ -338,6 +376,110 @@ async fn list_level(ctx: &Ctx, prefix: &str, tx: &mpsc::Sender<Result<Vec<Entry>
             _ => return Ok(()),
         };
     }
+}
+
+/// One page of level `prefix`, from a request the server answered within the
+/// page timeout.
+///
+/// The first request is the one the listing stands at: the level's start, or
+/// the server's continuation `token`. A request left unanswered is dropped,
+/// which closes its connection, and the page is asked again as a fresh
+/// listing from `last`, the last name the level received, without the token.
+/// A MinIO of 2022 whose cached listing had lost a block kept the request
+/// that carried that listing's token waiting for hours — it retried the
+/// missing block four times a second and never answered — while the same keys
+/// listed afresh came back at once. Whatever the fresh page repeats up to
+/// `last` (the common prefix `last` itself, rolled up again from the keys
+/// below it) is dropped, so the level still lists every name once. A page
+/// with no name before it is simply asked again as it was.
+///
+/// A request the server answers with an error fails the listing as before:
+/// the SDK has already retried what was transient.
+async fn fetch_page(
+    ctx: &Ctx,
+    prefix: &str,
+    start_after: Option<&str>,
+    token: Option<&str>,
+    last: Option<&str>,
+) -> Result<Page> {
+    let mut pause = PAGE_RETRY_PAUSE;
+    for attempt in 1..=PAGE_ATTEMPTS {
+        let resume = if attempt > 1 && token.is_some() {
+            last
+        } else {
+            None
+        };
+        let request = match resume {
+            Some(last) => PageRequest {
+                prefix: prefix.to_owned(),
+                start_after: Some(last.to_owned()),
+                token: None,
+            },
+            None => PageRequest {
+                prefix: prefix.to_owned(),
+                start_after: start_after.map(str::to_owned),
+                token: token.map(str::to_owned),
+            },
+        };
+        let answered = {
+            let _permit = ctx.permits.acquire().await.map_err(|_| {
+                BackupError::phase(ctx.phase, "S3 listing stopped: request budget closed")
+            })?;
+            tokio::time::timeout(ctx.page_timeout, (ctx.pages)(request)).await
+        };
+        match answered {
+            Ok(page) => {
+                let mut page = page?;
+                if let Some(last) = resume {
+                    page.objects.retain(|object| object.key.as_str() > last);
+                    page.prefixes.retain(|name| name.as_str() > last);
+                }
+                return Ok(page);
+            }
+            Err(_) if attempt < PAGE_ATTEMPTS => {
+                let how = if token.is_some() && last.is_some() {
+                    "afresh from the last key received, without the server's continuation token"
+                } else {
+                    "again"
+                };
+                tracing::warn!(
+                    level = %level_name(prefix),
+                    attempt,
+                    attempts = PAGE_ATTEMPTS,
+                    "S3 listing: the server left a page unanswered for {:.0?}; asking {how} in {pause:?}",
+                    ctx.page_timeout,
+                );
+                tokio::time::sleep(pause).await;
+                pause *= 2;
+            }
+            Err(_) => break,
+        }
+    }
+    Err(BackupError::phase(
+        ctx.phase,
+        format!(
+            "S3 listing of {} stalled: the server left {PAGE_ATTEMPTS} requests for the same page unanswered for {:.0?} each (raise RUST_BACKUP_S3_RESPONSE_TIMEOUT if it is only slow)",
+            level_name(prefix),
+            ctx.page_timeout,
+        ),
+    ))
+}
+
+/// A level as the messages name it.
+fn level_name(prefix: &str) -> String {
+    if prefix.is_empty() {
+        "the bucket root".to_owned()
+    } else {
+        format!("{prefix:?}")
+    }
+}
+
+/// The last name of a page: its last key or common prefix, whichever sorts
+/// later.
+fn last_name(page: &Page) -> Option<String> {
+    let key = page.objects.last().map(|object| object.key.as_str());
+    let prefix = page.prefixes.last().map(String::as_str);
+    key.max(prefix).map(str::to_owned)
 }
 
 /// Where a level's listing may start for a range whose lower bound is
@@ -727,5 +869,191 @@ mod tests {
         assert!(listed
             .iter()
             .any(|item| item.as_ref().is_err_and(|e| e.to_string().contains("boom"))));
+    }
+
+    /// `pages`, except that a request `stall` picks is never answered.
+    fn stalling(
+        pages: PageFn,
+        stall: impl Fn(&PageRequest) -> bool + Send + Sync + 'static,
+        stalled: Arc<AtomicUsize>,
+    ) -> PageFn {
+        Arc::new(move |request: PageRequest| {
+            if stall(&request) {
+                stalled.fetch_add(1, Ordering::SeqCst);
+                return Box::pin(futures_util::future::pending());
+            }
+            pages(request)
+        })
+    }
+
+    async fn collect_within(
+        pages: PageFn,
+        prefix: Option<&str>,
+        range: Option<&KeyRange>,
+    ) -> Vec<String> {
+        list_within(
+            pages,
+            prefix,
+            range,
+            8,
+            Phase::Verify,
+            Duration::from_secs(120),
+        )
+        .map(|listed| listed.unwrap().key)
+        .collect()
+        .await
+    }
+
+    /// The incident of a MinIO whose cached listing lost a block: every
+    /// request that carries a continuation token is left unanswered, every
+    /// fresh one is answered. Each page past a level's first is then asked
+    /// afresh from the last name received, and the listing is still the flat
+    /// one, key for key — for the whole bucket and for ranges, with pages
+    /// that end on a common prefix, which the fresh page repeats.
+    #[tokio::test(start_paused = true)]
+    async fn an_unanswered_page_is_asked_afresh_without_the_token() {
+        let owned = bucket();
+        let keys: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let sorted: Vec<String> = owned
+            .iter()
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let counters = || Arc::new(AtomicUsize::new(0));
+        let stalled = counters();
+        let pages = stalling(
+            server(&keys, 3, counters(), counters(), counters(), Duration::ZERO),
+            |request| request.token.is_some(),
+            Arc::clone(&stalled),
+        );
+        assert_eq!(collect_within(Arc::clone(&pages), None, None).await, sorted);
+        let unanswered = stalled.load(Ordering::SeqCst);
+        assert!(
+            unanswered > 10,
+            "{unanswered} requests were left unanswered"
+        );
+
+        for (after, upto) in [
+            (Some("filestore/0a/"), Some("filestore/1")),
+            (Some("a/"), None),
+            (Some("deep/3/a"), Some("filestore/05/0003")),
+            (None, Some("filestore/0e/0005")),
+        ] {
+            let range = KeyRange {
+                after: after.map(str::to_owned),
+                upto: upto.map(str::to_owned),
+            };
+            let expected: Vec<String> = sorted
+                .iter()
+                .filter(|key| range.contains(key))
+                .cloned()
+                .collect();
+            assert_eq!(
+                collect_within(Arc::clone(&pages), None, Some(&range)).await,
+                expected,
+                "range {range:?}"
+            );
+        }
+    }
+
+    /// A level's first page, which has no token to drop, is simply asked
+    /// again.
+    #[tokio::test(start_paused = true)]
+    async fn an_unanswered_first_page_is_asked_again() {
+        let owned = bucket();
+        let keys: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let counters = || Arc::new(AtomicUsize::new(0));
+        let stalled = counters();
+        let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let pages = stalling(
+            server(&keys, 3, counters(), counters(), counters(), Duration::ZERO),
+            move |request| {
+                request.prefix == "filestore/"
+                    && request.token.is_none()
+                    && first.swap(false, Ordering::SeqCst)
+            },
+            Arc::clone(&stalled),
+        );
+        let expected: Vec<String> = owned
+            .iter()
+            .filter(|key| key.starts_with("filestore/"))
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        assert_eq!(
+            collect_within(pages, Some("filestore/"), None).await,
+            expected
+        );
+        assert_eq!(stalled.load(Ordering::SeqCst), 1);
+    }
+
+    /// A page the server never answers fails the listing after
+    /// [`PAGE_ATTEMPTS`] requests, with an error that names its level; what
+    /// came before it was listed.
+    #[tokio::test(start_paused = true)]
+    async fn a_page_never_answered_fails_the_listing_naming_its_level() {
+        let counters = || Arc::new(AtomicUsize::new(0));
+        let stalled = counters();
+        let pages = stalling(
+            server(
+                &["a/1", "b/1", "b/2", "c/1"],
+                1000,
+                counters(),
+                counters(),
+                counters(),
+                Duration::ZERO,
+            ),
+            |request| request.prefix == "b/",
+            Arc::clone(&stalled),
+        );
+        let started = tokio::time::Instant::now();
+        let mut listing = list_within(pages, None, None, 4, Phase::Verify, Duration::from_secs(5));
+        let mut keys = Vec::new();
+        let error = loop {
+            match listing.next().await {
+                Some(Ok(listed)) => keys.push(listed.key),
+                Some(Err(error)) => break error,
+                None => panic!("the listing ended without the stalled level"),
+            }
+        };
+        assert_eq!(keys, ["a/1"]);
+        let message = error.to_string();
+        assert!(
+            message.contains("S3 listing of \"b/\" stalled")
+                && message.contains("4 requests")
+                && message.contains("RUST_BACKUP_S3_RESPONSE_TIMEOUT"),
+            "{message}"
+        );
+        assert_eq!(stalled.load(Ordering::SeqCst), PAGE_ATTEMPTS as usize);
+        // Four timeouts and the pauses between them (1 s, 2 s, 4 s): bounded.
+        let waited = started.elapsed();
+        assert!(
+            waited >= Duration::from_secs(27) && waited < Duration::from_secs(30),
+            "{waited:?}"
+        );
+    }
+
+    /// The last name of a page is its last key or common prefix, whichever
+    /// sorts later.
+    #[test]
+    fn the_last_name_of_a_page_is_its_greatest() {
+        let object = |key: &str| Listed {
+            key: key.to_owned(),
+            size: 0,
+            e_tag: String::new(),
+            last_modified: String::new(),
+            storage_class: None,
+        };
+        let page = |objects: &[&str], prefixes: &[&str]| Page {
+            objects: objects.iter().map(|key| object(key)).collect(),
+            prefixes: prefixes.iter().map(|name| name.to_string()).collect(),
+            next: None,
+        };
+        assert_eq!(last_name(&page(&[], &[])), None);
+        assert_eq!(last_name(&page(&["a", "c"], &["b/"])).as_deref(), Some("c"));
+        assert_eq!(last_name(&page(&["a"], &["b/"])).as_deref(), Some("b/"));
+        assert_eq!(last_name(&page(&[], &["b/"])).as_deref(), Some("b/"));
     }
 }

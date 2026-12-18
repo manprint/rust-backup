@@ -25,6 +25,7 @@ run env RUST_BACKUP_E2E_TLS=1 RUST_BACKUP_E2E_CARRIERS=4 bash e2e/relay_smoke.sh
 run bash e2e/session_two_targets.sh
 run bash e2e/fault_matrix.sh
 run bash e2e/s3_minio_test.sh
+run bash e2e/s3_stalled_requests.sh
 if [[ ${RUST_BACKUP_PRIVILEGED:-0} == 1 ]]; then
   run sudo -n "$root/e2e/filesystem_netns_test.sh"
   run sudo -n "$root/e2e/filesystem_matrix.sh"

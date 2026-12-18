@@ -19,3 +19,6 @@ aws-credential-types.workspace = true
 aws-sdk-s3.workspace = true
 tracing.workspace = true
 aws-types.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

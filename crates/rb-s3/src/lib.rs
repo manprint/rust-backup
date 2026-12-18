@@ -12,10 +12,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use aws_config::BehaviorVersion;
 use aws_credential_types::Credentials;
+use aws_sdk_s3::config::timeout::TimeoutConfig;
 use aws_sdk_s3::error::DisplayErrorContext;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart, ServerSideEncryption};
@@ -77,6 +79,46 @@ pub(crate) const REQUEST_CONCURRENCY: usize = 64;
 /// side — hours of waiting for a few gigabytes. Larger objects keep the
 /// streaming path (multipart on the destination), whose memory is one part.
 pub(crate) const PIPELINE_OBJECT_BYTES: u64 = PART_SIZE as u64;
+
+/// Default of [`response_timeout`].
+const DEFAULT_RESPONSE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How long an S3 request may wait for the first byte of its answer
+/// (`RUST_BACKUP_S3_RESPONSE_TIMEOUT`, whole seconds; `0` or text that is not a
+/// number fall back to the default, 120 s).
+///
+/// Without it a request the server never answered was waited for forever: a
+/// MinIO of 2022 whose cached listing had lost a block kept one
+/// `ListObjectsV2` of a segment's verification open for hours — the run stood
+/// at "verify 100 %" until the 24 h verification bound. An unanswered request
+/// now fails as a timeout, which the SDK retries on a new connection, and a
+/// listing page is asked again afresh (`listing.rs`).
+pub(crate) fn response_timeout() -> Duration {
+    parse_response_timeout(
+        std::env::var("RUST_BACKUP_S3_RESPONSE_TIMEOUT")
+            .ok()
+            .as_deref(),
+    )
+}
+
+fn parse_response_timeout(raw: Option<&str>) -> Duration {
+    raw.and_then(|seconds| seconds.trim().parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(DEFAULT_RESPONSE_TIMEOUT)
+}
+
+/// The timeouts of an upload (`PutObject`, `UploadPart`): no response timeout.
+///
+/// The SDK counts the response timeout from the start of the request, and an
+/// upload's request is its body: at the pace of a slow link a part would time
+/// out while it is still being sent, and a body already sent cannot be retried.
+/// A body that stops moving is caught by the SDK's stalled-stream protection
+/// instead.
+fn upload_timeouts() -> aws_sdk_s3::config::Builder {
+    aws_sdk_s3::config::Builder::new()
+        .timeout_config(TimeoutConfig::builder().disable_read_timeout().build())
+}
 
 /// Object bytes either side keeps in the pipeline at once, in KiB (the unit of
 /// the semaphore permits that enforce it): 64 MiB. The pipeline holds whole
@@ -556,6 +598,12 @@ pub(crate) async fn client(params: &S3Params) -> Client {
         params
             .path_style
             .unwrap_or_else(|| params.endpoint.is_some()),
+    );
+    // Merged into the SDK's defaults: the connect timeout stays as it is.
+    config = config.timeout_config(
+        TimeoutConfig::builder()
+            .read_timeout(response_timeout())
+            .build(),
     );
     Client::from_conf(config.build())
 }
@@ -1490,6 +1538,13 @@ async fn verify_restored_objects(
                 reading.await?;
             }
             read = &mut reading => {
+                if read.is_ok() {
+                    // The progress line stands at 100 % from here on: say
+                    // what the verdict still waits for.
+                    tracing::info!(
+                        "every restored object was read back; waiting for the listing of the destination scope, to compare the key sets"
+                    );
+                }
                 listing.await?;
                 read?;
             }
@@ -2259,6 +2314,8 @@ async fn put_whole_object(
         .set_metadata(Some(object.metadata.clone().into_iter().collect()))
         .content_length(body.len() as i64)
         .body(ByteStream::from(body))
+        .customize()
+        .config_override(upload_timeouts())
         .send()
         .await
         .map_err(|e| sdk_error(Phase::Apply, format!("put S3 object {key:?}"), e))?;
@@ -2292,6 +2349,8 @@ async fn upload_part(
         .part_number(number)
         .content_length(data.len() as i64)
         .body(ByteStream::from(data))
+        .customize()
+        .config_override(upload_timeouts())
         .send()
         .await
         .map_err(|e| sdk_error(Phase::Apply, format!("upload multipart part {number}"), e))?;
@@ -2537,6 +2596,59 @@ mod tests {
         assert!(resolve(&with_endpoint(None)));
         assert!(resolve(&with_endpoint(Some(true))));
         assert!(!resolve(&with_endpoint(Some(false))));
+    }
+
+    /// `RUST_BACKUP_S3_RESPONSE_TIMEOUT` is whole seconds; `0` and text that
+    /// is not a number fall back to the default, as the other timeouts do.
+    #[test]
+    fn the_response_timeout_reads_whole_seconds() {
+        assert_eq!(parse_response_timeout(None), DEFAULT_RESPONSE_TIMEOUT);
+        assert_eq!(parse_response_timeout(Some("30")), Duration::from_secs(30));
+        assert_eq!(parse_response_timeout(Some(" 7 ")), Duration::from_secs(7));
+        for fallback in ["0", "", "2m", "-1", "1.5"] {
+            assert_eq!(
+                parse_response_timeout(Some(fallback)),
+                DEFAULT_RESPONSE_TIMEOUT,
+                "{fallback:?}"
+            );
+        }
+    }
+
+    /// Every request of the client waits for an answer for the response
+    /// timeout at most, on top of the SDK's own connect timeout; an upload
+    /// overrides only the response timeout, which it does not have.
+    #[tokio::test]
+    async fn requests_wait_for_an_answer_for_the_response_timeout_and_uploads_do_not() {
+        let params = S3Params {
+            endpoint: Some("http://127.0.0.1:9".into()),
+            region: Some("eu-south-1".into()),
+            bucket: "b".into(),
+            prefix: None,
+            access_key: Some("access".into()),
+            secret_key: Some("secret".into()),
+            path_style: None,
+            create_bucket: false,
+            overwrite: false,
+            hot_backup: false,
+            listing_only: false,
+        };
+        let client = client(&params).await;
+        let timeouts = client
+            .config()
+            .timeout_config()
+            .cloned()
+            .expect("the client has timeouts");
+        assert_eq!(timeouts.read_timeout(), Some(response_timeout()));
+        assert!(timeouts.connect_timeout().is_some(), "{timeouts:?}");
+
+        let mut upload = upload_timeouts()
+            .build()
+            .timeout_config()
+            .cloned()
+            .expect("the upload override has timeouts");
+        upload.take_defaults_from(&timeouts);
+        assert_eq!(upload.read_timeout(), None, "{upload:?}");
+        assert_eq!(upload.connect_timeout(), timeouts.connect_timeout());
     }
 
     #[test]

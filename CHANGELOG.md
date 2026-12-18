@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased
+
+- **S3: no request waits forever.** A run to a MinIO of 2022 stood for hours
+  at `[segment 13/?] verify: reading the restored data back … (100.0%)  0 B/s`:
+  MinIO's cached listing had lost a block (`.metacache/…/part.1 returned
+  'file not found'`, four times a second), and it never answered the
+  `ListObjectsV2` of the segment's verification that carried that listing's
+  continuation token. Nothing bounded the wait but the 24 h verification
+  timeout.
+  - Every S3 request now waits for the first byte of its answer for
+    `RUST_BACKUP_S3_RESPONSE_TIMEOUT` seconds at most (default 120). A
+    request that times out is retried by the SDK on a new connection.
+  - A listing page left unanswered is asked again as a fresh listing from
+    the last key received (`start-after`), without the continuation token,
+    so the server does not go back to the broken cache; every name is still
+    listed once. Each retry logs a `WARN` naming the level; after four
+    unanswered requests for one page the run fails with `S3 listing of
+    "<level>" stalled: …`, instead of waiting.
+  - Uploads (`PutObject`, `UploadPart`) are exempt: the timeout counts from
+    the start of the request, and a part sent over a slow link would
+    otherwise time out while still being sent.
+  - When the read-back ends before the segment's listing, the destination
+    says it is waiting for that listing: the progress line stands at 100 %
+    from there.
+  - New e2e `s3_stalled_requests.sh` (in `full_matrix.sh`): MinIO behind a
+    fault proxy that leaves token pages and a read-back GET unanswered and
+    slows uploads, and one that answers no listing at all.
+
 ## 1.8.1
 
 - **PostgreSQL: roles that already exist on the destination get the source's
