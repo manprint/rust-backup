@@ -1,5 +1,69 @@
 # Changelog
 
+## Unreleased
+
+- **PostgreSQL: roles that already exist on the destination get the source's
+  state.** A restore into the official image started with
+  `POSTGRES_USER=odoo` failed after the whole transfer with
+  `catalog.roles["odoo"].replication source=false destination=true`. There,
+  `odoo` is the bootstrap superuser, with `REPLICATION` and `BYPASSRLS`; the
+  source's `createuser -s odoo` has neither. `CREATE ROLE` failing with
+  `duplicate_object` used to be swallowed, so the existing role kept its own
+  attributes.
+  - The destination now probes the plan's roles that exist and gives each
+    the source's attributes (`ALTER ROLE … WITH`), settings (`RESET ALL`,
+    then the source's), comment, and memberships among the plan's roles. On
+    PostgreSQL 16+ grants are matched by grantor, and the restore's own grant
+    is updated in place (`GRANT … WITH ADMIN x, INHERIT y, SET z`).
+    Passwords are never touched.
+  - The preflight names each existing role and what it will be given.
+  - Some fields are never changed, because changing them would break the
+    cluster or the restore:
+    - the restoring account and the bootstrap superuser keep `SUPERUSER`,
+      `LOGIN` and no expiry;
+    - a restoring account that is not a superuser also keeps what the restore
+      relies on.
+  - A kept field, or a change the server refuses, no longer fails the
+    restore. It is accepted by the read-back for that field only, and
+    reported as a `deviation:` on `RESTORE VERIFIED` and `BACKUP VERIFIED`.
+    Every other field, and every role the restore created, is compared
+    exactly as before.
+  - Roles and memberships are sorted the same way on both sides before the
+    comparison, whatever each cluster's collation.
+- **PostgreSQL: copied role and database settings cannot stop the restore.**
+  - Destination sessions start with `default_transaction_read_only=off`,
+    `lock_timeout=0`, `idle_in_transaction_session_timeout=0` and
+    `role=none`, plus `transaction_timeout=0` on 17+. Startup options outrank
+    `ALTER DATABASE/ROLE … SET`, so a copied `default_transaction_read_only =
+    on`, or a `lock_timeout` or `role` set on the restoring role, no longer
+    blocks the load.
+  - The read-back adds `role=none`.
+  - The source's sessions are unchanged.
+- **PostgreSQL: `--keep-uncertified` (destination,
+  `RUST_BACKUP_KEEP_UNCERTIFIED`).** By default a restore that is not
+  certified drops the databases it created. With the flag they are kept, each
+  named in an `ERROR` line that says whether it holds an INCOMPLETE copy
+  (failed load) or a complete but UNVERIFIED one (failed verdict). The run
+  still fails with its original exit code.
+- **Sessions: a failed target never interrupts the others.** `fail_fast`
+  used to abort every running target, so a PostgreSQL verify failure also
+  killed an S3 transfer in the same session.
+  - Now it only stops starting new targets. Running ones go to their end and
+    are certified.
+  - Targets left in the queue are reported as `not started`, in the status
+    board and in the final error.
+  - Without `fail_fast` every target is tried, also sequentially.
+  - A panicking target fails alone.
+  - The exit code is still that of the most severe failure.
+- **Tests.**
+  - `e2e/postgres_existing_roles.sh [MAJOR [DEST_MAJOR]]` (T-PG-ROLES,
+    T-PG-UNCERT). Verified on 10, 13, 16, 17, 18 and 19, and on 13→16 and
+    10→18. Added to the e2e workflow.
+  - `e2e/session_two_targets.sh` proves a running target survives
+    `fail_fast`.
+  - New unit tests: role reconciliation, guards, read-back acceptance, the
+    session scheduler and the status board.
+
 ## 1.8.0
 
 - **PostgreSQL: copy without some columns (`--omit-column`,

@@ -48,7 +48,7 @@ targets:
 |------|-----------|---------|--------------|
 | `--config <file.yml>` | `RUST_BACKUP_CONFIG` | — (obbligatorio) | percorso del file di sessione |
 | `--parallel-targets <n>` | `RUST_BACKUP_PARALLEL_TARGETS` | valore del file, altrimenti `1` | quanti target far girare contemporaneamente. Sovrascrive il valore del file; `1` significa esecuzione sequenziale nell'ordine scritto |
-| `--fail-fast` | `RUST_BACKUP_FAIL_FAST` | valore del file, altrimenti falso | al primo target fallito smette di avviarne altri e interrompe quelli in corso |
+| `--fail-fast` | `RUST_BACKUP_FAIL_FAST` | valore del file, altrimenti falso | al primo target fallito smette di avviarne altri; quelli già in corso arrivano comunque in fondo |
 | `-v`, `-vv` | — | `info` | verbosità |
 
 ## Schema completo del file
@@ -59,7 +59,7 @@ targets:
 # sorgente e destinazione dello stesso canale.
 parallel_targets: 2
 
-# Al primo fallimento non avvia altri target e interrompe quelli attivi.
+# Al primo fallimento non avvia altri target; quelli già avviati proseguono.
 fail_fast: true
 
 targets:
@@ -130,9 +130,18 @@ targets:
   host) e si vuole un ordine deterministico.
 - `parallel_targets: N > 1` → fino a N target contemporanei; appena uno finisce
   parte il successivo.
-- Con `fail_fast: true` il primo errore blocca gli avvii successivi e annulla i
-  target in corso. Senza, la sessione prova comunque tutti i target e riepiloga
-  alla fine.
+- Con `fail_fast: true` il primo errore blocca gli avvii successivi: i target
+  ancora in coda non partono e sono elencati come `not started (fail_fast: an
+  earlier target failed)`, nel riquadro di stato e nel messaggio finale
+  (`fail_fast: N target(s) not started (target …)`). I target **già in corso
+  non vengono mai interrotti**: arrivano in fondo, e un ripristino che stava
+  andando bene viene certificato. Fermarli a metà lascerebbe solo copie
+  parziali senza verifica — fino alla 1.8.0 un errore di PostgreSQL in
+  verifica annullava anche il trasferimento S3 della stessa sessione.
+- Senza `fail_fast` la sessione prova comunque tutti i target, anche in
+  sequenza (`parallel_targets: 1`), e riepiloga alla fine.
+- Un target che va in panico fallisce da solo, con il suo nome: gli altri
+  proseguono.
 
 Quando più target falliscono, la sessione esce con il codice del fallimento
 **più grave**, nell'ordine: sorgente modificata (`6`) → integrità/apply/verify

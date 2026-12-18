@@ -129,7 +129,7 @@ async fn gather_roles(client: &ReadOnlyClient) -> Result<Vec<PgRole>> {
 /// only `admin_option` restored `GRANT admin TO app WITH INHERIT FALSE` as a
 /// plain grant — which inherits — so the copy held wider privileges than the
 /// source.
-fn membership_options_projection(server_major: u32) -> &'static str {
+pub(crate) fn membership_options_projection(server_major: u32) -> &'static str {
     if server_major >= 16 {
         "am.inherit_option, am.set_option"
     } else {

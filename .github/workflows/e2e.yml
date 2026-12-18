@@ -170,6 +170,33 @@ jobs:
           MAJOR: ${{ matrix.major }}
         run: bash e2e/postgres_omit_columns.sh "$MAJOR"
 
+  postgres-existing-roles:
+    name: PostgreSQL existing roles and uncertified restores (${{ matrix.pair }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        # source:destination. 10: no grantor rows, the bootstrap superuser can
+        # be demoted; 13: the incident's container; 16: grants per grantor and
+        # a bootstrap superuser that cannot be demoted; 17+: transaction_timeout.
+        pair: ["10:10", "13:13", "16:16", "18:18", "13:16"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/release
+          key: ${{ runner.os }}-${{ runner.arch }}-e2e-pg-roles-${{ hashFiles('Cargo.lock') }}
+      - env:
+          PAIR: ${{ matrix.pair }}
+        run: bash e2e/postgres_existing_roles.sh "${PAIR%%:*}" "${PAIR##*:}"
+
   postgres-hot-backup:
     name: PostgreSQL hot backup under writes
     runs-on: ubuntu-24.04

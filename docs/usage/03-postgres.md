@@ -75,6 +75,7 @@ RUST_BACKUP_PASSWORD="$DEST_PG_PASSWORD" rust-backup postgres destination \
 | `--work-mem <dim>` | `RUST_BACKUP_WORK_MEM` | `64MB` | destinazione | `work_mem` delle sessioni di ripristino, usato dalla validazione delle chiavi esterne e dai `REFRESH MATERIALIZED VIEW`. `server` lascia il valore del server |
 | `--omit-column <[db.]schema.tabella.colonna>` | `RUST_BACKUP_OMIT_COLUMN` | nessuna | sorgente | copia la colonna come `NULL`: i suoi valori restano sulla sorgente. Ripetibile, o più colonne separate da virgola. Vedi [Copiare senza alcune colonne](#copiare-senza-alcune-colonne---omit-column) |
 | `--accept-omitted-columns[=bool]` | `RUST_BACKUP_ACCEPT_OMITTED_COLUMNS` | falso | destinazione | accetta un piano in cui la sorgente ha omesso delle colonne: vengono ripristinate `NULL` e riportate come `deviation:`. Senza, il preflight rifiuta il piano, anche con `--yes` |
+| `--keep-uncertified[=bool]` | `RUST_BACKUP_KEEP_UNCERTIFIED` | falso | destinazione | se il ripristino non viene certificato (verifica fallita, sorgente cambiata, trasferimento interrotto) **non** elimina i database che aveva creato: restano, ciascuno nominato in una riga `ERROR`, e l'esecuzione fallisce comunque. Vedi [Ripristino non certificato](#ripristino-non-certificato---keep-uncertified) |
 | `-P sslrootcert=<file.pem>` | — | nessuno | entrambi | CA privata per `require`/`verify-ca`/`verify-full` |
 | `-P allow_unsupported_objects=true` | — | falso | sorgente | accetta una copia *consapevolmente parziale* di un cluster che contiene oggetti non riproducibili (vedi sotto) |
 
@@ -118,6 +119,60 @@ rimasti indietro.
 Le **password dei ruoli non vengono mai lette né ripristinate**: dopo il restore i
 ruoli esistono ma vanno riconfigurati con le credenziali.
 
+### Ruoli già presenti sulla destinazione
+
+I ruoli sono del cluster, non di un database: la destinazione ne ha quasi
+sempre qualcuno del piano già prima del ripristino. Il caso tipico è il
+container avviato per il restore,
+
+```bash
+docker run -d -p 5432:5432 -e POSTGRES_USER=odoo -e POSTGRES_PASSWORD=odoo \
+  -e POSTGRES_DB=postgres postgres:13
+```
+
+in cui `odoo` è il **superutente di bootstrap** (creato da `initdb`, con tutti
+gli attributi, `REPLICATION` e `BYPASSRLS` compresi) ed è l'utente con cui gira
+il ripristino; il `odoo` della sorgente, creato con `createuser -s odoo`, è
+superutente ma senza `REPLICATION` né `BYPASSRLS`. Fino alla 1.8.0 il ruolo
+esistente restava com'era e la verifica falliva, dopo l'intero trasferimento,
+con `catalog.roles["odoo"].replication source=false destination=true`.
+
+Ora la destinazione legge i ruoli del piano che esistono già e dà a ciascuno
+lo stato della sorgente: attributi (`ALTER ROLE … WITH`), impostazioni
+(`ALTER ROLE … RESET ALL` e poi quelle della sorgente), commento e
+appartenenze ai ruoli del piano (revocate quelle che la sorgente non ha,
+concesse o corrette quelle che ha). Le password non vengono toccate. Il
+preflight elenca, prima della conferma, ogni ruolo esistente e cosa riceverà:
+
+```text
+INFO rb_core::session: 'odoo' exists (the cluster's bootstrap superuser, the account running the restore) — will be given the source's NOREPLICATION, NOBYPASSRLS check=role:odoo
+```
+
+Restano invece **come sono** sulla destinazione, perché toglierli
+renderebbe il cluster inutilizzabile:
+
+- per l'utente che esegue il ripristino e per il superutente di bootstrap:
+  `SUPERUSER`, `LOGIN` e l'assenza di scadenza (`VALID UNTIL`) — il ripristino
+  perderebbe i privilegi a metà, o il container il suo unico amministratore
+  (PostgreSQL 16+ rifiuta comunque di declassare il superutente di bootstrap);
+- per un utente di ripristino **non** superutente, anche ciò su cui il
+  ripristino si appoggia: `CREATEDB`, `CREATEROLE`, `INHERIT`, `BYPASSRLS`,
+  nessun `CONNECTION LIMIT`, e le sue appartenenze.
+
+Ognuna di queste eccezioni, e ogni modifica che il server rifiuta, **non fa
+fallire il ripristino**: è annunciata nel preflight (`check=role_kept`), scritta
+come `WARN` e riportata come `deviation:` nella riga `RESTORE VERIFIED` e in
+`BACKUP VERIFIED`, ed è accettata dalla verifica solo per quel campo di quel
+ruolo; tutto il resto del ruolo viene comunque confrontato. Esempio, con un
+`odoo` sorgente non superutente:
+
+```text
+deviation: role "odoo" keeps SUPERUSER (source: NOSUPERUSER): it is the account running the restore and the cluster's bootstrap superuser, which must stay a superuser — the restore would lose its privileges halfway, or the cluster its administrator
+```
+
+Un ruolo che il ripristino **crea** non ha eccezioni: deve rileggersi
+esattamente come sulla sorgente.
+
 Il contratto completo, con il dettaglio di partizionamento, ereditarietà,
 `reg*`, ACL e determinismo della rilettura, è in
 [docs/modules/POSTGRES.md](../modules/POSTGRES.md).
@@ -131,6 +186,18 @@ apre in più fino a `--audit-jobs` − 1 connessioni verso il database che sta
 leggendo (la connessione del database fa da prima), e le chiude a fine audit:
 con il default, al massimo 3 connessioni in più, da considerare in
 `max_connections` e nell'eventuale `CONNECTION LIMIT` del ruolo.
+
+Le sessioni di ripristino della destinazione fissano all'avvio, con opzioni
+che prevalgono su ogni `ALTER DATABASE/ROLE … SET`, le impostazioni che il
+ripristino stesso copia dalla sorgente e che lo fermerebbero:
+`default_transaction_read_only=off`, `statement_timeout=0`, `lock_timeout=0`,
+`idle_in_transaction_session_timeout=0`, `role=none` e, da PostgreSQL 17,
+`transaction_timeout=0`. Un database sorgente con `ALTER DATABASE … SET
+default_transaction_read_only = on`, o un ruolo sorgente con cui coincide
+l'utente di ripristino e che ha un `lock_timeout` o un `role` impostati, non
+blocca quindi più il caricamento. La rilettura di verifica gira anch'essa con
+`role=none` e senza `transaction_timeout`. Le sessioni della sorgente non
+cambiano: restano in sola lettura con le loro impostazioni di sempre.
 
 ### Quanto costa l'audit (`--audit-jobs`)
 
@@ -713,10 +780,13 @@ Conseguenze da mettere in conto:
 
 - non è un "riprova senza rischi": il contenuto precedente è già stato eliminato
   quando il trasferimento comincia;
-- se il ripristino fallisce a metà, il modulo rimuove anche ciò che aveva creato,
-  quindi il database resta **assente**, non a metà;
-- i **ruoli** creati da un'esecuzione fallita restano: vanno eliminati a mano se
-  il cluster deve tornare esattamente allo stato precedente.
+- se il ripristino fallisce — a metà del caricamento o dopo, alla verifica — il
+  modulo rimuove anche ciò che aveva creato, quindi il database resta
+  **assente**, non a metà né non verificato (a meno di `--keep-uncertified`,
+  vedi sotto);
+- i **ruoli** creati da un'esecuzione fallita restano, e quelli che esistevano
+  restano con gli attributi della sorgente: vanno sistemati a mano se il
+  cluster deve tornare esattamente allo stato precedente.
 
 Se il contenuto precedente deve sopravvivere a un tentativo fallito: fare prima
 uno snapshot proprio, oppure ripristinare su un nome di database nuovo e
@@ -733,6 +803,38 @@ overwrite non confermato viene rifiutato prima di toccare il cluster. Dettagli i
 rust-backup postgres destination --to coord:7835 --channel pg --host pg-dest.internal \
   --user postgres --admin --yes --overwrite --confirm-overwrite pg-dest.internal:5432
 ```
+
+## Ripristino non certificato (`--keep-uncertified`)
+
+Un ripristino è certificato solo dalla riga `RESTORE VERIFIED`. Quando manca —
+la rilettura non coincide (exit `5`), la sorgente è cambiata durante
+l'esecuzione (exit `6`), il trasferimento si interrompe — la destinazione per
+default **elimina i database che questa esecuzione aveva creato** (compresi
+quelli ricreati da `--overwrite`): blocca le nuove connessioni
+(`ALLOW_CONNECTIONS false`), termina le sessioni e li elimina (`DROP
+DATABASE`). Un database che non ha creato non viene mai toccato.
+
+Con `--keep-uncertified` (o `keep_uncertified: true` nel YAML) quei database
+**restano**, aperti alle connessioni, per ispezionarli o per capire cosa non
+torna. Ciascuno è nominato in una riga `ERROR`, e l'esecuzione fallisce
+comunque con lo stesso codice:
+
+```text
+ERROR the restore was not certified; the database this run created is KEPT (--keep-uncertified) and holds a complete but UNVERIFIED copy — do not use it as a backup; drop it with DROP DATABASE when done inspecting it database=rizzola
+ERROR restore failed; the partially restored database this run created is KEPT (--keep-uncertified) and holds an INCOMPLETE copy with no verification evidence — drop it with DROP DATABASE before retrying database=rizzola
+```
+
+La prima riga è il caso di una copia caricata per intero ma non verificata; la
+seconda di un caricamento interrotto, quindi **incompleto**. In nessuno dei due
+casi è un backup: va eliminato prima di riprovare (o si riprova con
+`--overwrite`).
+
+```bash
+rust-backup postgres destination --to coord:7835 --channel pg --host pg-dest.internal \
+  --user odoo --admin --yes --keep-uncertified
+```
+
+Il flag riguarda solo la destinazione; la sorgente non cambia comportamento.
 
 ## TLS verso PostgreSQL
 
@@ -835,6 +937,8 @@ Schema completo in [07 — Sessioni YAML](07-sessioni-yaml.md).
 | exit `3`, `pass --hot-backup to the destination` | la sorgente ha fatto un backup a caldo: aggiungere `--hot-backup` anche alla destinazione |
 | `temporary file size exceeds temp_file_limit (0kB)` (`rust-backup forbids temporary files on the source`) | un'istruzione del backup avrebbe scritto un file temporaneo sulla sorgente e il server l'ha fermata invece di riempire il disco (vedi [Spazio su disco della sorgente](#spazio-su-disco-della-sorgente)). Con le query attuali può succedere solo con un catalogo enorme, oltre i 64 MB di `work_mem` per una query sul catalogo: segnalarlo, con il messaggio completo |
 | exit `5` | la rilettura della destinazione non coincide: **il ripristino non è valido**, non usarlo |
+| exit `5`, `catalog.roles["odoo"].replication source=false destination=true` (o `bypassrls`) | release 1.8.0 o precedente con un ruolo già presente sulla destinazione (il superutente di un container `POSTGRES_USER=odoo`): aggiornare: dalla 1.8.1 il ruolo riceve gli attributi della sorgente. Vedi [Ruoli già presenti sulla destinazione](#ruoli-già-presenti-sulla-destinazione) |
+| `deviation: role "…" keeps …` nella riga `RESTORE VERIFIED` | un ruolo che esisteva già sulla destinazione è rimasto diverso dalla sorgente in quel solo campo, di proposito o perché il server ha rifiutato la modifica: il ripristino è valido, la riga dice cosa e perché |
 | exit `5`, `views[…].definition differs at character N` | la vista restaurata non si rende come la destinazione rende il testo della sorgente (ogni definizione viene ridisegnata sulla destinazione con una vista temporanea prima del confronto); il messaggio mostra le due parti attorno al primo carattere diverso e una riga `note:` elenca, con il motivo, ogni vista che non è stato possibile ridisegnare |
 | exit `5`, `constraints[…].definition` o `indexes[…].definition differs at character N` | un vincolo `CHECK`/`EXCLUDE` o un indice restaurato non si rende come la destinazione rende il testo della sorgente. La differenza di sola resa (`ARRAY['a'::character varying]::text[]` contro `'a'::character varying::text`, tipica di Odoo) è assorbita dalla 1.3.6 con una tabella temporanea di prova; se l'errore resta, la riga `note:` dice se la prova è fallita e perché |
 

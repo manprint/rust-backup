@@ -18,6 +18,7 @@ mod introspect;
 mod model;
 mod omit;
 mod readback;
+mod roles;
 mod rowset;
 mod source;
 
@@ -183,6 +184,16 @@ pub struct PostgresParams {
     /// Without it the preflight refuses such a plan, `--yes` or not.
     #[serde(default)]
     pub accept_omitted_columns: bool,
+
+    /// Destination: keep the databases of a restore that was not certified
+    /// (`--keep-uncertified`). By default a run that fails after creating a
+    /// database — mid-load, or after the load when the read-back says no —
+    /// drops the databases it created, so an uncertified copy is never left
+    /// looking like a good one. With this set they stay, each named in an
+    /// `ERROR` line as an uncertified copy for the operator to inspect, finish
+    /// by hand or drop. Nothing else changes: the run still fails.
+    #[serde(default)]
+    pub keep_uncertified: bool,
 }
 
 /// How to handle row-count drift in regenerated materialized views.
@@ -217,6 +228,7 @@ impl std::fmt::Debug for PostgresParams {
             .field("work_mem", &self.work_mem)
             .field("omit_columns", &self.omit_columns)
             .field("accept_omitted_columns", &self.accept_omitted_columns)
+            .field("keep_uncertified", &self.keep_uncertified)
             .finish()
     }
 }
@@ -302,6 +314,7 @@ impl BackupModule for Module {
             table_rows: AtomicU64::new(0),
             derived_rows: AtomicU64::new(0),
             matview_deviations: std::sync::Mutex::new(Vec::new()),
+            kept_roles: std::sync::Mutex::new(Vec::new()),
             row_sets: std::sync::Mutex::new(std::collections::BTreeMap::new()),
         }))
     }
@@ -400,6 +413,9 @@ struct PostgresDestination {
     table_rows: AtomicU64,
     derived_rows: AtomicU64,
     matview_deviations: std::sync::Mutex<Vec<String>>,
+    /// Fields of roles that existed before the restore, left as the
+    /// destination has them (`roles.rs`); the read-back accepts exactly these.
+    kept_roles: std::sync::Mutex<Vec<roles::Kept>>,
     /// Per item, the row commitment of what arrived, taken while applying and
     /// held against the read-back in `verify`.
     row_sets: std::sync::Mutex<std::collections::BTreeMap<u32, rowset::RowSet>>,
@@ -440,6 +456,10 @@ impl Destination for PostgresDestination {
             .matview_deviations
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = rows.matview_deviations;
+        *self
+            .kept_roles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = rows.kept_roles;
         // A poisoned lock here would mean another task panicked while holding
         // it; the restore itself is single-threaded, and losing the list would
         // only cost the cleanup, so the run is not failed for it.
@@ -469,7 +489,12 @@ impl Destination for PostgresDestination {
         if let Some(progress) = &progress {
             progress.set_detail("comparing the restored catalog with the plan");
         }
-        let mut catalog = dest::verify_catalog(&self.params, plan).await?;
+        let kept_roles = self
+            .kept_roles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let mut catalog = dest::verify_catalog(&self.params, plan, &kept_roles).await?;
         catalog.deviations.extend(
             self.matview_deviations
                 .lock()
@@ -705,6 +730,7 @@ mod tests {
             work_mem: None,
             omit_columns: Vec::new(),
             accept_omitted_columns: false,
+            keep_uncertified: false,
         };
         let rendered = format!("{params:?}");
         assert!(!rendered.contains("hunter2"), "{rendered}");
@@ -740,6 +766,7 @@ mod tests {
             work_mem: None,
             omit_columns: Vec::new(),
             accept_omitted_columns: false,
+            keep_uncertified: false,
         })
     }
 

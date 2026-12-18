@@ -128,8 +128,9 @@ use it to inspect what a run would copy, and to see what a module *refuses* to
 copy before committing to a window.
 
 `rust-backup run --config targets.yml --parallel-targets 4` drives several
-source/destination pairs from one YAML file; `--fail-fast` cancels the targets
-that have not started yet. Ready-made templates, one per module, are in
+source/destination pairs from one YAML file; `--fail-fast` skips the targets
+that have not started yet (reported as `not started`) and never interrupts the
+ones already running. Ready-made templates, one per module, are in
 `examples/`: `filesystem-session.yml`, `postgres-session.yml`,
 `mongodb-session.yml`, `s3-session.yml`, and `session.yml` for a mixed run.
 Replace `coordinator.example` and every `CHANGE_ME` before use.

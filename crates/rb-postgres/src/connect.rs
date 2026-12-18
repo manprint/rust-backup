@@ -59,7 +59,8 @@ pub struct PgConnection {
 impl PgConnection {
     /// Connect read-write (the destination/restore side).
     pub async fn connect(params: &PostgresParams, database: &str) -> Result<Self> {
-        let (client, server_version, server_major) = connect_inner(params, database, false).await?;
+        let (client, server_version, server_major) =
+            connect_inner(params, database, Session::Restore).await?;
         Ok(Self {
             client,
             server_version,
@@ -88,7 +89,18 @@ impl ReadOnlyConnection {
     /// Connect read-only. Used for every SOURCE connection (introspection,
     /// streaming, fingerprinting) and for the destination's own read-back.
     pub(crate) async fn connect(params: &PostgresParams, database: &str) -> Result<Self> {
-        let (client, server_version, server_major) = connect_inner(params, database, true).await?;
+        Self::open(params, database, Session::Source).await
+    }
+
+    /// A read-only connection of `session`: [`Session::Source`] or
+    /// [`Session::ReadBack`].
+    pub(crate) async fn open(
+        params: &PostgresParams,
+        database: &str,
+        session: Session,
+    ) -> Result<Self> {
+        let (client, server_version, server_major) =
+            connect_inner(params, database, session).await?;
         let client = ReadOnlyClient::new(client);
         let temp_files_forbidden = client.forbid_temp_files(server_major).await;
         Ok(Self {
@@ -100,13 +112,25 @@ impl ReadOnlyConnection {
     }
 }
 
+/// What a connection is for; decides its startup options.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Session {
+    /// The restore: read-write, on the destination.
+    Restore,
+    /// A source session: read-only.
+    Source,
+    /// The destination reading its own restore back: read-only.
+    ReadBack,
+}
+
 /// Connect to `database` using `params`, spawn the protocol driver, probe the
 /// server version, and reject majors below [`MIN_PG_MAJOR`].
 async fn connect_inner(
     params: &PostgresParams,
     database: &str,
-    read_only: bool,
+    session: Session,
 ) -> Result<(Client, String, u32)> {
+    let read_only = session != Session::Restore;
     require_supported_sslmode(&params.sslmode)?;
 
     let mut cfg = Config::new();
@@ -139,8 +163,10 @@ async fn connect_inner(
          -c standard_conforming_strings=on",
     );
     options.push_str(&session_guard_options(read_only));
-    if !read_only {
-        options.push_str(&destination_options(params)?);
+    match session {
+        Session::Restore => options.push_str(&destination_options(params)?),
+        Session::ReadBack => options.push_str(READ_BACK_OPTIONS),
+        Session::Source => {}
     }
     cfg.options(&options);
     // A half-open peer (a NAT that forgot the flow, a host that vanished)
@@ -165,6 +191,17 @@ async fn connect_inner(
             ),
         ));
     }
+    // See `session_guard_options`: a startup option naming a setting the
+    // server does not know is refused, so this one is set once connected. Not
+    // on a source session, which sends nothing but reads.
+    if session != Session::Source && server_major >= TRANSACTION_TIMEOUT_SINCE {
+        client
+            .query(DISABLE_TRANSACTION_TIMEOUT, &[])
+            .await
+            .map_err(|e| {
+                BackupError::phase_src(Phase::Connect, "disable transaction_timeout", e)
+            })?;
+    }
 
     Ok((client, server_version, server_major))
 }
@@ -178,6 +215,17 @@ async fn connect_inner(
 /// legitimately long. A destination session writes DDL and refreshes
 /// materialized views, both of which legitimately take locks and time, so it
 /// sets neither timeout.
+///
+/// A destination session also overrides, as startup options that outrank every
+/// `ALTER DATABASE/ROLE … SET`, the settings a restore copies from the source
+/// — the restore gives each database and role the source's settings, and the
+/// restoring account may be one of those roles — and that would stop the
+/// restore itself: `default_transaction_read_only=on` (every later write
+/// refused), `lock_timeout` and `idle_in_transaction_session_timeout` (DDL and
+/// `REFRESH` aborted halfway) and `role` (the restore running as another,
+/// weaker role). They are set to the server's defaults: no timeout, read-write,
+/// the login role. `transaction_timeout` (PostgreSQL 17+) is reset right after
+/// connecting, as older servers refuse it as a startup option.
 ///
 /// `idle_in_transaction_session_timeout=0` also overrides a server-wide value
 /// for a hot backup, whose snapshot transaction sits idle by design while the
@@ -231,9 +279,30 @@ fn session_guard_options(read_only: bool) -> String {
         ]
         .concat()
     } else {
-        String::from(" -c statement_timeout=0")
+        [
+            " -c statement_timeout=0",
+            " -c lock_timeout=0",
+            " -c idle_in_transaction_session_timeout=0",
+            " -c default_transaction_read_only=off",
+            " -c role=none",
+        ]
+        .concat()
     }
 }
+
+/// The first PostgreSQL major with `transaction_timeout`.
+const TRANSACTION_TIMEOUT_SINCE: u32 = 17;
+
+/// A transaction of the restore or of its read-back — one `COPY` of a large
+/// table — is legitimately long, whatever `transaction_timeout` the restore
+/// copied onto the role it runs as.
+const DISABLE_TRANSACTION_TIMEOUT: &str = "SET transaction_timeout = 0";
+
+/// The destination's read-back runs as the account that restored, whose
+/// settings the restore may just have made the source's: a `role` among them
+/// would read the restore back as another, weaker role. The other settings
+/// that matter are already pinned for every read-only session.
+const READ_BACK_OPTIONS: &str = " -c role=none";
 
 /// The destination's default `maintenance_work_mem`: the memory one index
 /// build sorts in. PostgreSQL's own default (64 MB) sends the build of a
@@ -1099,6 +1168,15 @@ impl SourcePool {
         self.read_back
     }
 
+    /// The kind of session this pool opens.
+    fn session(&self) -> Session {
+        if self.read_back {
+            Session::ReadBack
+        } else {
+            Session::Source
+        }
+    }
+
     pub(crate) fn params(&self) -> &PostgresParams {
         &self.params
     }
@@ -1116,7 +1194,7 @@ impl SourcePool {
                 "hot backup: no connection outside the snapshot may read the source",
             ));
         }
-        ReadOnlyConnection::connect(&self.params, database).await
+        ReadOnlyConnection::open(&self.params, database, self.session()).await
     }
 
     /// The connection for `database`, or for the bootstrap database when
@@ -1141,7 +1219,7 @@ impl SourcePool {
             ));
         }
         if existing.unwrap_or(true) {
-            let conn = ReadOnlyConnection::connect(&self.params, &name).await?;
+            let conn = ReadOnlyConnection::open(&self.params, &name, self.session()).await?;
             // On the freshly opened connection, before it is handed out: the
             // probe is two `SELECT`s and runs once per run. It also runs before
             // the snapshot transaction opens, because a failed probe is only a
@@ -1426,6 +1504,17 @@ mod tests {
         );
     }
 
+    /// A source session runs as its role is configured to; the restore and its
+    /// read-back run as the login role, whatever `role` the restore copied
+    /// onto it.
+    #[test]
+    fn only_destination_sessions_reset_the_role() {
+        assert!(!session_guard_options(true).contains("role="));
+        assert!(session_guard_options(false).contains(" -c role=none"));
+        assert_eq!(READ_BACK_OPTIONS, " -c role=none");
+        assert_eq!(DISABLE_TRANSACTION_TIMEOUT, "SET transaction_timeout = 0");
+    }
+
     /// A source session's catalog sorts stay in memory whatever the server's
     /// `work_mem`; the destination keeps the server's own.
     #[test]
@@ -1502,17 +1591,24 @@ mod tests {
     }
 
     #[test]
-    fn destination_options_do_not_set_lock_timeout() {
+    fn destination_options_disable_every_timeout_and_read_only_default() {
         // The destination takes locks on purpose (DDL, REFRESH): a lock timeout
         // there would abort legitimate work, and a read-only default would
-        // abort all of it.
+        // abort all of it. The restore copies the source's database and role
+        // settings, so each is overridden as a startup option, which outranks
+        // them.
         let options = session_guard_options(false);
-        assert!(options.contains("-c statement_timeout=0"), "{options}");
-        assert!(!options.contains("lock_timeout"), "{options}");
-        assert!(
-            !options.contains("default_transaction_read_only"),
-            "{options}"
-        );
+        for pin in [
+            " -c statement_timeout=0",
+            " -c lock_timeout=0",
+            " -c idle_in_transaction_session_timeout=0",
+            " -c default_transaction_read_only=off",
+            " -c role=none",
+        ] {
+            assert!(options.contains(pin), "{pin} missing from {options}");
+        }
+        assert!(!options.contains("lock_timeout=30s"), "{options}");
+        assert!(!options.contains("transaction_read_only=on"), "{options}");
         // The destination runs the plan's DDL and refreshes materialized views
         // under its own search path, exactly as before the source pinned one.
         assert!(!options.contains("search_path"), "{options}");
@@ -1589,6 +1685,7 @@ mod tests {
             work_mem: None,
             omit_columns: Vec::new(),
             accept_omitted_columns: false,
+            keep_uncertified: false,
             host,
             port: std::env::var("RUST_BACKUP_PG_PORT")
                 .ok()
@@ -1630,6 +1727,7 @@ mod tests {
             work_mem: None,
             omit_columns: Vec::new(),
             accept_omitted_columns: false,
+            keep_uncertified: false,
             host: "127.0.0.1".into(),
             port,
             user: "u".into(),

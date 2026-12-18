@@ -26,6 +26,8 @@ pub enum TargetState {
     Running,
     Verified,
     Failed,
+    /// Never started: an earlier target failed under `fail_fast`.
+    NotStarted,
 }
 
 struct Entry {
@@ -115,6 +117,7 @@ impl SessionBoard {
         let mut total = 0;
         let mut ready = 0;
         let mut failed = 0;
+        let mut not_started = 0;
         for entry in self.sources() {
             total += 1;
             let state = Self::state(entry);
@@ -122,6 +125,8 @@ impl SessionBoard {
                 ready += 1;
             } else if state == TargetState::Failed {
                 failed += 1;
+            } else if state == TargetState::NotStarted {
+                not_started += 1;
             } else {
                 return None;
             }
@@ -129,12 +134,17 @@ impl SessionBoard {
         if total == 0 {
             return None;
         }
-        Some(if failed == 0 {
+        Some(if failed == 0 && not_started == 0 {
             format!("ALL SOURCE PLANS READY ({ready}/{total}): start the destination now")
         } else {
+            let not_started = if not_started == 0 {
+                String::new()
+            } else {
+                format!(", {not_started} not started (fail_fast)")
+            };
             format!(
                 "SOURCE PLANS SETTLED: {ready}/{total} ready, {failed} failed before its plan \
-                 (see its error); the destination can start for the ready ones"
+                 (see its error){not_started}; the destination can start for the ready ones"
             )
         })
     }
@@ -170,6 +180,9 @@ impl SessionBoard {
             ),
             TargetState::Verified => "done (verified)".to_string(),
             TargetState::Failed => "FAILED (see its error)".to_string(),
+            TargetState::NotStarted => {
+                "not started (fail_fast: an earlier target failed)".to_string()
+            }
             TargetState::Running => match entry.role {
                 Role::Source if !entry.progress.plan_ready() => {
                     format!("preparing the plan ({})", stage.label())
@@ -303,6 +316,28 @@ mod tests {
         let status = board.status();
         assert!(status.contains("running (transfer)"), "{status}");
         assert!(status.contains("done (verified)"), "{status}");
+    }
+
+    #[test]
+    fn a_target_fail_fast_never_started_is_named_and_settles_the_count() {
+        let board = three_sources(1);
+        board.progress(0).set_stage(Stage::Handshake);
+        board.set_state(0, TargetState::Verified);
+        board.set_state(1, TargetState::Failed);
+        board.set_state(2, TargetState::NotStarted);
+        let line = board.plans_settled().expect("settled");
+        assert!(
+            line.contains("1/3 ready, 1 failed before its plan (see its error), 1 not started"),
+            "{line}"
+        );
+        let status = board.status();
+        assert!(
+            status.contains(
+                "target 2 filesystem/Source channel=fiera-fs: not started (fail_fast: an \
+                 earlier target failed)"
+            ),
+            "{status}"
+        );
     }
 
     #[test]

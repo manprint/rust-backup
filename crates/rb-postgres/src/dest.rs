@@ -42,6 +42,8 @@ pub struct DestProbe {
     /// `(extension, version)` pairs the destination can install, from
     /// `pg_available_extension_versions`.
     pub available_extensions: Vec<(String, String)>,
+    /// The plan's roles the destination already has.
+    pub roles: crate::roles::DestinationRoles,
 }
 
 /// What `--overwrite` puts at stake on this server, for the operator to confirm
@@ -63,7 +65,8 @@ pub(crate) fn overwrite_target(params: &PostgresParams) -> Option<OverwriteTarge
         effect: "each database of the plan that already exists on this server is DROPPED \
                  (its open sessions terminated first) and recreated from the source; \
                  databases the plan does not name are left alone, and the roles it names are \
-                 created or, when they exist, given the source's settings"
+                 created or, when they exist, given the source's attributes, settings and \
+                 memberships"
             .into(),
     })
 }
@@ -138,6 +141,8 @@ pub fn assess(
             "admin needs SUPERUSER, or both CREATEDB and CREATEROLE".to_string()
         },
     );
+
+    pf = assess_roles(pf, payload, &probe.roles);
 
     for db in &payload.databases {
         let exists = probe.existing_databases.contains(&db.name);
@@ -270,6 +275,9 @@ async fn probe_dest(params: &PostgresParams, payload: &PgPlanPayload) -> Result<
         .map(|r| (r.get::<_, String>(0), r.get::<_, String>(1)))
         .collect();
 
+    let roles =
+        crate::roles::probe(&conn.client, payload, conn.server_major, Phase::Validate).await?;
+
     Ok(DestProbe {
         dest_major: conn.server_major,
         is_super: row.get(0),
@@ -277,7 +285,68 @@ async fn probe_dest(params: &PostgresParams, payload: &PgPlanPayload) -> Result<
         createrole: row.get(2),
         existing_databases: existing,
         available_extensions,
+        roles,
     })
+}
+
+/// What the restore does to the plan's roles on this destination: which it
+/// creates, what it changes on those that exist, and what it leaves as the
+/// destination has them — each named, so the operator sees it before
+/// confirming. Leaving something is never a failure: it is reported as a
+/// deviation on the `RESTORE VERIFIED` line.
+fn assess_roles(
+    mut pf: Preflight,
+    payload: &PgPlanPayload,
+    dest: &crate::roles::DestinationRoles,
+) -> Preflight {
+    let plan = match crate::roles::reconcile(payload, dest) {
+        Ok(plan) => plan,
+        Err(error) => return pf.check("roles", false, error.to_string()),
+    };
+    if plan.created > 0 {
+        pf = pf.check(
+            "roles",
+            true,
+            format!("{} role(s) absent — will be created", plan.created),
+        );
+    }
+    for role in &payload.roles {
+        let Some(existing) = dest.existing.get(&role.name) else {
+            continue;
+        };
+        let mut who = Vec::new();
+        if existing.bootstrap {
+            who.push("the cluster's bootstrap superuser");
+        }
+        if role.name == dest.current_user {
+            who.push("the account running the restore");
+        }
+        let who = if who.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", who.join(", "))
+        };
+        let detail = match plan.changes.get(&role.name) {
+            Some(changes) => format!(
+                "'{}' exists{who} — will be given the source's {}",
+                role.name,
+                changes.join(", ")
+            ),
+            None => format!("'{}' exists{who} — kept, no change needed", role.name),
+        };
+        pf = pf.check(format!("role:{}", role.name), true, detail);
+    }
+    for kept in &plan.kept {
+        pf = pf.check(
+            "role_kept",
+            true,
+            format!(
+                "{} — left as the destination has it and reported as a deviation",
+                kept.message
+            ),
+        );
+    }
+    pf
 }
 
 // --- restore (apply) ---------------------------------------------------------
@@ -311,7 +380,15 @@ pub async fn stream_in(
     let bootstrap = restore_bootstrap_database(params, &payload);
     let boot = PgConnection::connect(params, &bootstrap).await?;
     let ddl = build_cluster_ddl(&payload, boot.server_major, params.extension_version)?;
-    run_statements(&boot.client, &ddl.roles).await?;
+    // Roles are cluster-wide: those the destination already has — its own
+    // bootstrap superuser first of all — are given the source's state, except
+    // what would leave the cluster unusable (`roles.rs`).
+    let existing_roles =
+        crate::roles::probe(&boot.client, &payload, boot.server_major, Phase::Apply).await?;
+    let role_plan = crate::roles::reconcile(&payload, &existing_roles)?;
+    let kept_roles =
+        crate::roles::apply(&boot.client, &payload, &existing_roles, role_plan).await?;
+    run_statements(&boot.client, &ddl.tablespaces).await?;
     if params.overwrite {
         for database in &payload.databases {
             drop_database_for_overwrite(&boot.client, &database.name).await?;
@@ -334,10 +411,17 @@ pub async fn stream_in(
     .await;
     match outcome {
         Err(error) => {
-            remove_partially_restored(&boot.client, &payload, &preexisting).await;
+            remove_partially_restored(
+                &boot.client,
+                &payload,
+                &preexisting,
+                params.keep_uncertified,
+            )
+            .await;
             Err(error)
         }
         Ok(mut rows) => {
+            rows.kept_roles = kept_roles;
             // What this run brought into existence, so a failure *after* the
             // load — a read-back that says no, or a source that mutated under
             // us — can still remove exactly that and nothing else.
@@ -387,8 +471,22 @@ async fn make_durable(client: &Client) {
 /// Drop the databases a failed run created, after the load already succeeded.
 /// Best effort, and loud about what it could not remove — the caller's error is
 /// the real outcome of the run.
+///
+/// With `keep_uncertified` nothing is dropped: each database is named in an
+/// `ERROR` line instead, and the run still fails.
 pub async fn abandon_created(params: &PostgresParams, created: &[String]) {
     if created.is_empty() {
+        return;
+    }
+    if params.keep_uncertified {
+        for name in created {
+            tracing::error!(
+                database = %name,
+                "the restore was not certified; the database this run created is KEPT \
+                 (--keep-uncertified) and holds a complete but UNVERIFIED copy — do not \
+                 use it as a backup; drop it with DROP DATABASE when done inspecting it"
+            );
+        }
         return;
     }
     // Never from inside a database that is about to be dropped.
@@ -435,6 +533,9 @@ pub struct RestoredRows {
     /// Databases this run created, in the order of the plan. Empty when every
     /// target database was already there.
     pub created_databases: Vec<String>,
+    /// Fields of roles that existed before the restore, left as the
+    /// destination has them; the read-back accepts exactly these.
+    pub kept_roles: Vec<crate::roles::Kept>,
     /// Per item, the order-independent commitment over the rows that arrived
     /// — byte-for-byte what the source sent. The read-back must reproduce it.
     pub(crate) row_sets: BTreeMap<u32, RowSet>,
@@ -507,6 +608,7 @@ async fn restore_databases(
         derived_rows,
         matview_deviations,
         created_databases: Vec::new(),
+        kept_roles: Vec::new(),
         row_sets,
     })
 }
@@ -798,13 +900,25 @@ fn databases_to_remove<'a>(
 /// complete. Best-effort by construction — the caller's error is the real
 /// outcome and must not be replaced by a cleanup failure — so every problem here
 /// is logged loudly and names the manual `DROP DATABASE` that finishes the job.
+/// With `keep` (`keep_uncertified`) nothing is dropped and each database is
+/// named in an `ERROR` line instead.
 async fn remove_partially_restored(
     client: &Client,
     payload: &PgPlanPayload,
     preexisting: &HashSet<String>,
+    keep: bool,
 ) {
     let targets = payload.databases.iter().map(|db| db.name.as_str());
     for name in databases_to_remove(targets, preexisting) {
+        if keep {
+            tracing::error!(
+                database = %name,
+                "restore failed; the partially restored database this run created is KEPT \
+                 (--keep-uncertified) and holds an INCOMPLETE copy with no verification \
+                 evidence — drop it with DROP DATABASE before retrying"
+            );
+            continue;
+        }
         match drop_database_for_overwrite(client, name).await {
             Ok(()) => tracing::warn!(
                 database = %name,
@@ -824,7 +938,15 @@ async fn remove_partially_restored(
 /// Re-introspect every restored database plus the selected cluster-global
 /// objects and compare them with the source plan. Planner estimates and server
 /// version strings are normalized because they are not restored state.
-pub async fn verify_catalog(params: &PostgresParams, plan: &BackupPlan) -> Result<CatalogProof> {
+///
+/// `kept_roles` are the fields of roles that existed before the restore and
+/// were left as the destination has them: exactly those are accepted, each
+/// reported as a deviation.
+pub async fn verify_catalog(
+    params: &PostgresParams,
+    plan: &BackupPlan,
+    kept_roles: &[crate::roles::Kept],
+) -> Result<CatalogProof> {
     let mut expected: PgPlanPayload = serde_json::from_value(plan.payload.clone())
         .map_err(|e| BackupError::phase(Phase::Verify, format!("bad plan payload: {e}")))?;
     let role_names: HashSet<_> = expected
@@ -899,6 +1021,7 @@ pub async fn verify_catalog(params: &PostgresParams, plan: &BackupPlan) -> Resul
     }
     normalize_catalog(&mut expected);
     normalize_catalog(&mut actual);
+    let mut deviations = crate::roles::accept_kept(&expected, &mut actual, kept_roles);
     // Under `--extension-version default` the restored version is allowed to
     // differ from the source's — and only that. Every other extension field
     // still has to match, so the comparison keeps the name and schema and
@@ -908,7 +1031,11 @@ pub async fn verify_catalog(params: &PostgresParams, plan: &BackupPlan) -> Resul
         &mut actual,
         destination_major == source_major,
     );
-    let deviations = reconcile_extension_versions(&expected, &mut actual, params.extension_version);
+    deviations.extend(reconcile_extension_versions(
+        &expected,
+        &mut actual,
+        params.extension_version,
+    ));
     let definition_probe_failures = if actual != expected {
         restate_differing_definitions(params, &mut expected, &actual).await?
     } else {
@@ -1760,6 +1887,17 @@ fn compact_json(value: &serde_json::Value) -> String {
 }
 
 fn normalize_catalog(payload: &mut PgPlanPayload) {
+    // The catalog lists roles by login and by name in the collation of the
+    // database it is read in, which need not be the same on both clusters.
+    crate::roles::sort_cluster_lists(payload);
+    // `VALID UNTIL 'infinity'` and no `VALID UNTIL` both mean "never expires".
+    // A role that existed with an expiry the source does not have is given
+    // `'infinity'`: `ALTER ROLE` cannot set it back to NULL.
+    for role in &mut payload.roles {
+        if role.valid_until.as_deref() == Some("infinity") {
+            role.valid_until = None;
+        }
+    }
     for database in &mut payload.databases {
         // A planner estimate, not user state: `relpages` differs between two
         // faithful copies of the same rows.
@@ -1969,18 +2107,12 @@ fn pre_copy_sql(meta: &ItemMeta) -> Option<String> {
     })
 }
 
+/// Run DDL in order; the first refusal fails the restore. Roles do not come
+/// through here: the destination may already have them, and `roles::apply`
+/// reconciles those instead of failing on them.
 async fn run_statements(client: &Client, stmts: &[String]) -> Result<()> {
     for stmt in stmts {
         if let Err(error) = client.batch_execute(stmt).await {
-            // Bootstrap roles such as `postgres` exist on every fresh cluster.
-            // Keep the restore idempotent there; subsequent ALTER/GRANT DDL still
-            // applies source settings where the destination account permits it.
-            if stmt.starts_with("CREATE ROLE ")
-                && error.code() == Some(&tokio_postgres::error::SqlState::DUPLICATE_OBJECT)
-            {
-                tracing::debug!(%stmt, "role already exists; retaining destination bootstrap role");
-                continue;
-            }
             return Err(BackupError::phase_src(
                 Phase::Apply,
                 format!("apply DDL: {stmt}"),
@@ -2178,6 +2310,13 @@ mod tests {
             // The shared fixture installs pgcrypto 1.3; a probe that did not
             // offer it would fail the extension check of every assess test.
             available_extensions: vec![("pgcrypto".to_string(), "1.3".to_string())],
+            roles: crate::roles::DestinationRoles {
+                current_user: "postgres".to_string(),
+                current_is_super: is_super,
+                grantor: "postgres".to_string(),
+                major,
+                ..Default::default()
+            },
         }
     }
 
@@ -2191,6 +2330,7 @@ mod tests {
             work_mem: None,
             omit_columns: Vec::new(),
             accept_omitted_columns: false,
+            keep_uncertified: false,
             host: "localhost".into(),
             port: 5432,
             user: "postgres".into(),
@@ -2336,6 +2476,72 @@ mod tests {
             .checks
             .iter()
             .any(|c| c.name == "database:appdb" && c.passed));
+    }
+
+    /// The roles the destination already has are named before the operator
+    /// confirms: what is changed on them, and what is kept and will be
+    /// reported — neither fails the preflight.
+    #[test]
+    fn the_preflight_names_what_happens_to_existing_roles() {
+        let mut payload = crate::model::test_fixture();
+        let odoo = crate::model::PgRole {
+            name: "odoo".into(),
+            superuser: false,
+            createdb: true,
+            inherit: true,
+            login: true,
+            connlimit: -1,
+            ..Default::default()
+        };
+        payload.roles.push(odoo.clone());
+        let mut probe = probe(16, true, true, true);
+        probe.roles.current_user = "odoo".into();
+        probe.roles.existing.insert(
+            "odoo".into(),
+            crate::roles::ExistingRole {
+                role: crate::model::PgRole {
+                    superuser: true,
+                    createrole: true,
+                    replication: true,
+                    bypassrls: true,
+                    ..odoo
+                },
+                bootstrap: true,
+            },
+        );
+        let pf = assess(&payload, &probe, false, 0, ExtensionVersionPolicy::Source);
+        assert!(pf.ok, "{:?}", pf.checks);
+        let detail = |name: &str| {
+            pf.checks
+                .iter()
+                .filter(|c| c.name == name)
+                .map(|c| c.detail.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            detail("roles"),
+            vec!["2 role(s) absent — will be created".to_string()]
+        );
+        assert_eq!(
+            detail("role:odoo"),
+            vec![
+                "'odoo' exists (the cluster's bootstrap superuser, the account running the \
+                 restore) — will be given the source's NOCREATEROLE, NOREPLICATION, NOBYPASSRLS"
+                    .to_string()
+            ]
+        );
+        let kept = detail("role_kept");
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert!(
+            kept[0].starts_with(
+                "role \"odoo\" keeps SUPERUSER (source: NOSUPERUSER): it is the \
+                                 account running the restore and the cluster's bootstrap \
+                                 superuser"
+            ),
+            "{}",
+            kept[0]
+        );
+        assert!(kept[0].ends_with("reported as a deviation"), "{}", kept[0]);
     }
 
     #[test]
@@ -2726,6 +2932,33 @@ mod tests {
             .batch_execute("DROP SCHEMA rb_defprobe CASCADE")
             .await
             .expect("cleanup");
+    }
+
+    #[test]
+    fn an_infinite_expiry_reads_back_as_no_expiry_and_a_real_one_still_differs() {
+        let role = |valid_until: Option<&str>| PgPlanPayload {
+            roles: vec![crate::model::PgRole {
+                name: "app".into(),
+                valid_until: valid_until.map(str::to_string),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut source = role(None);
+        let mut destination = role(Some("infinity"));
+        normalize_catalog(&mut source);
+        normalize_catalog(&mut destination);
+        assert_eq!(source, destination);
+
+        let mut source = role(Some("2030-01-01 00:00:00+00"));
+        let mut destination = role(Some("infinity"));
+        normalize_catalog(&mut source);
+        normalize_catalog(&mut destination);
+        let differences = catalog_differences(&source, &destination);
+        assert!(
+            differences.iter().any(|d| d.contains("valid_until")),
+            "{differences:?}"
+        );
     }
 
     #[test]

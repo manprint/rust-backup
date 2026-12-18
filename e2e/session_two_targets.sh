@@ -61,4 +61,50 @@ if timeout --foreground 15s "$RB_E2E_BIN" run --config "$work/fail-fast.yml" --f
   echo 'FAIL: fail-fast accepted invalid first target' >&2; exit 1
 fi
 [[ ! -e "$work/never-dst" ]]
-echo 'T-SESSION-2 passed: parallel pairs, progress, fail-fast'
+
+# T-SESSION-FAILFAST: a failed target never stops one that is running. The
+# slow pair is throttled to run for seconds; the broken source fails at once.
+# Under fail_fast the queued target is not started, and the slow pair still
+# finishes, verified.
+mkdir -p "$work/slow-src" "$work/slow-dst"
+rb_seed_filesystem_fixture "$work/slow-src" $((6 * 1024 * 1024 + 5))
+cat >"$work/fail-fast-running.yml" <<EOF
+parallel_targets: 3
+fail_fast: true
+targets:
+  - { module: filesystem, role: source, transport: { to: "127.0.0.1:$port", channel: slow, udp: false, max_rate: 1500000 }, params: { root: "$work/slow-src" } }
+  - { module: filesystem, role: destination, transport: { to: "127.0.0.1:$port", channel: slow, udp: false }, params: { root: "$work/slow-dst" }, auto_accept: true }
+  - { module: filesystem, role: source, transport: { to: "127.0.0.1:$port", channel: broken, udp: false }, params: { root: "$work/missing-src" } }
+  - { module: filesystem, role: destination, transport: { to: "127.0.0.1:$port", channel: queued, udp: false }, params: { root: "$work/queued-dst" }, auto_accept: true }
+EOF
+if timeout --foreground 90s env RUST_LOG=info "$RB_E2E_BIN" run --config "$work/fail-fast-running.yml" \
+  >"$work/fail-fast-running.log" 2>&1; then
+  echo 'FAIL: a session with a broken target succeeded' >&2; exit 1
+fi
+if [[ "$(rb_tree_digest "$work/slow-src")" != "$(rb_tree_digest "$work/slow-dst")" ]] ||
+  ! rb_assert_session_formal_verification "$work/fail-fast-running.log" 1 >/dev/null 2>&1 ||
+  ! rb_strip_ansi <"$work/fail-fast-running.log" | grep -F 'fail_fast: 1 target(s) not started (target 3)' >/dev/null ||
+  ! rb_strip_ansi <"$work/fail-fast-running.log" | grep -F 'not started (fail_fast: an earlier target failed)' >/dev/null ||
+  [[ -e "$work/queued-dst" ]]; then
+  echo 'FAIL: fail_fast interrupted a running target, or started a queued one' >&2
+  rb_strip_ansi <"$work/fail-fast-running.log" | tail -40 >&2
+  exit 1
+fi
+
+# T-SESSION-SEQUENTIAL: without fail_fast a sequential session tries every
+# target, and names each failure.
+cat >"$work/sequential.yml" <<EOF
+targets:
+  - { module: filesystem, role: source, transport: { to: "127.0.0.1:$port", channel: s1, udp: false }, params: { root: "$work/missing-1" } }
+  - { module: filesystem, role: source, transport: { to: "127.0.0.1:$port", channel: s2, udp: false }, params: { root: "$work/missing-2" } }
+EOF
+if timeout --foreground 60s "$RB_E2E_BIN" run --config "$work/sequential.yml" >"$work/sequential.log" 2>&1; then
+  echo 'FAIL: a sequential session of broken targets succeeded' >&2; exit 1
+fi
+if ! rb_strip_ansi <"$work/sequential.log" | grep -F '2 target(s) failed' >/dev/null ||
+  ! rb_strip_ansi <"$work/sequential.log" | grep -E 'target 1 \(filesystem/Source\)' >/dev/null; then
+  echo 'FAIL: the sequential session stopped at its first failure' >&2
+  rb_strip_ansi <"$work/sequential.log" | tail -20 >&2
+  exit 1
+fi
+echo 'T-SESSION-2 passed: parallel pairs, progress, fail-fast, running targets kept, sequential tries all'

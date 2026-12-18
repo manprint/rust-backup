@@ -107,6 +107,7 @@ commentata nel file `--env-file`).
 | `RUST_BACKUP_WORK_MEM` | `--work-mem` | postgres (destinazione) |
 | `RUST_BACKUP_OMIT_COLUMN` | `--omit-column` | postgres (sorgente); più colonne separate da virgola |
 | `RUST_BACKUP_ACCEPT_OMITTED_COLUMNS` | `--accept-omitted-columns` | postgres (destinazione) |
+| `RUST_BACKUP_KEEP_UNCERTIFIED` | `--keep-uncertified` | postgres (destinazione) |
 
 I parametri senza flag dedicato (`sslrootcert`, `allow_unsupported_objects`,
 `allow_skipped_namespaces`, `create_bucket`, `preserve_ownership`) **non** hanno

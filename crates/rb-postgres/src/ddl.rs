@@ -26,8 +26,13 @@ use rb_core::error::{BackupError, Phase, Result};
 /// Cluster-wide DDL split by the connection it must run on.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ClusterDdl {
-    /// Run on the bootstrap connection BEFORE creating databases.
+    /// Roles, their settings and comments, then memberships, for a cluster
+    /// that has none of them yet. The restore runs the same statements through
+    /// `roles::reconcile`, which adapts them to the roles the destination
+    /// already has. Run on the bootstrap connection BEFORE creating databases.
     pub roles: Vec<String>,
+    /// `CREATE TABLESPACE`, after the roles that own them.
+    pub tablespaces: Vec<String>,
     /// `CREATE DATABASE` (+ per-db GUCs); run on the bootstrap connection.
     pub databases: Vec<String>,
     /// Per-database object DDL; each runs on a connection to that database.
@@ -904,9 +909,7 @@ pub fn build_cluster_ddl(
     for m in &payload.memberships {
         roles.push(grant_membership(m));
     }
-    for t in &payload.tablespaces {
-        roles.push(create_tablespace(t));
-    }
+    let tablespaces = payload.tablespaces.iter().map(create_tablespace).collect();
 
     let mut databases = Vec::new();
     for d in &payload.databases {
@@ -925,6 +928,7 @@ pub fn build_cluster_ddl(
 
     Ok(ClusterDdl {
         roles,
+        tablespaces,
         databases,
         per_database,
     })
@@ -2271,10 +2275,8 @@ mod tests {
             .roles
             .iter()
             .any(|s| s.starts_with("GRANT \"readers\" TO")));
-        assert!(ddl
-            .roles
-            .iter()
-            .any(|s| s.starts_with("CREATE TABLESPACE \"fast\"")));
+        assert!(ddl.tablespaces[0].starts_with("CREATE TABLESPACE \"fast\""));
+        assert!(ddl.roles.iter().all(|s| !s.contains("TABLESPACE")));
 
         assert!(ddl.databases[0].starts_with("CREATE DATABASE \"appdb\""));
         assert!(ddl

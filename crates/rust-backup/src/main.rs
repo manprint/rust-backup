@@ -317,6 +317,16 @@ struct ModuleParamArgs {
         require_equals = true
     )]
     accept_omitted_columns: Option<bool>,
+    /// postgres destination: keep the databases of a restore that was not certified instead of dropping them; each is named in an ERROR line and the run still fails.
+    #[arg(
+        long = "keep-uncertified",
+        env = "RUST_BACKUP_KEEP_UNCERTIFIED",
+        value_parser = boolish(),
+        num_args = 0..=1,
+        default_missing_value = "true",
+        require_equals = true
+    )]
+    keep_uncertified: Option<bool>,
 
     /// Extra module params as key=value (repeatable); overrides typed flags.
     #[arg(short = 'P', long = "param")]
@@ -466,6 +476,7 @@ impl ModuleParamArgs {
         put_bool("allow_atime_updates", self.allow_atime_updates);
         put_bool("hot_backup", self.hot_backup);
         put_bool("accept_omitted_columns", self.accept_omitted_columns);
+        put_bool("keep_uncertified", self.keep_uncertified);
         // The switch is spelled in the negative; the parameter is not.
         put_bool(
             "preserve_ownership",
@@ -979,105 +990,158 @@ async fn run_session(
     {
         tracing::warn!("{warning}");
     }
-    if cfg.parallel_targets <= 1 {
-        return run_session_sequential(reg, &cfg).await;
-    }
-    run_session_parallel(reg, &cfg).await
+    run_session_targets(reg, &cfg).await
 }
 
-async fn run_session_sequential(reg: &ModuleRegistry, cfg: &SessionConfig) -> anyhow::Result<()> {
-    for (i, t) in cfg.targets.iter().enumerate() {
-        tracing::info!(target = i, module = %t.module, role = ?t.role, "session target");
-        let m = reg
-            .get(&t.module)
-            .ok_or_else(|| anyhow!("unknown module '{}'", t.module))?;
-        let params = TargetParams(t.params.clone());
-        execute(
-            &m,
-            t.role,
-            &t.transport,
-            &params,
-            &Acceptance::of(t),
-            Progress::default(),
-        )
-        .await
-        .with_context(|| format!("target {i} ({}/{:?})", t.module, t.role))?;
-    }
-    Ok(())
-}
-
-async fn run_session_parallel(reg: &ModuleRegistry, cfg: &SessionConfig) -> anyhow::Result<()> {
-    use tokio::task::JoinSet;
-    let mut pending = cfg.targets.iter().cloned().enumerate();
-    let mut running = JoinSet::new();
-    let mut errors = Vec::new();
-    let board = board::SessionBoard::new(&cfg.targets, cfg.parallel_targets);
-    let monitor = board.spawn_monitor();
-    loop {
-        while running.len() < cfg.parallel_targets {
-            let Some((i, target)) = pending.next() else {
-                break;
-            };
-            let module = reg
-                .get(&target.module)
-                .ok_or_else(|| anyhow!("unknown module '{}'", target.module))?;
-            let board = board.clone();
-            running.spawn(async move {
+/// Run the session's targets, `parallel_targets` at a time (one: in the order
+/// written). A failed target never interrupts another one: a transfer in
+/// flight runs to its own end — a restore stopped halfway is worse than either
+/// outcome — and without `fail_fast` every target is tried. `fail_fast` only
+/// stops starting the targets still waiting, which are then reported as not
+/// started.
+async fn run_session_targets(reg: &ModuleRegistry, cfg: &SessionConfig) -> anyhow::Result<()> {
+    let parallel = cfg.parallel_targets.max(1);
+    let board = board::SessionBoard::new(&cfg.targets, parallel);
+    // One target at a time logs its own progress; the board adds nothing until
+    // several run at once.
+    let monitor = (parallel > 1).then(|| board.spawn_monitor());
+    let outcome = schedule(
+        cfg.targets.len(),
+        parallel,
+        cfg.fail_fast,
+        &board,
+        |i| {
+            let target = cfg.targets[i].clone();
+            let module = reg.get(&target.module);
+            let progress = board.progress(i);
+            async move {
+                let module = module.ok_or_else(|| anyhow!("unknown module '{}'", target.module))?;
                 let params = TargetParams(target.params.clone());
                 tracing::info!(target = i, module = %target.module, role = ?target.role, "session target");
-                board.set_state(i, board::TargetState::Running);
-                let outcome = execute(
+                execute(
                     &module,
                     target.role,
                     &target.transport,
                     &params,
                     &Acceptance::of(&target),
-                    board.progress(i),
+                    progress,
                 )
                 .await
-                .with_context(|| format!("target {i} ({}/{:?})", target.module, target.role));
-                board.set_state(
-                    i,
-                    if outcome.is_ok() {
-                        board::TargetState::Verified
-                    } else {
-                        board::TargetState::Failed
-                    },
-                );
-                outcome
-            });
+                .with_context(|| format!("target {i} ({}/{:?})", target.module, target.role))
+            }
+        },
+    )
+    .await;
+    if let Some(monitor) = monitor {
+        monitor.abort();
+    }
+    if cfg.targets.len() > 1 {
+        tracing::info!("{}", board.status());
+    }
+    session_result(outcome)
+}
+
+/// What a session did with its targets.
+#[derive(Debug, Default)]
+struct SessionOutcome {
+    /// Every failure, in the order the targets ended.
+    errors: Vec<anyhow::Error>,
+    /// Targets never started because an earlier one failed under `fail_fast`.
+    not_started: Vec<usize>,
+}
+
+/// Run targets `0..count` in order, at most `parallel` at a time, each through
+/// `run`. Every target that starts runs to its end: a failure is recorded,
+/// never propagated to the others. Under `fail_fast` the first failure stops
+/// the targets not started yet; they are marked so on the board.
+async fn schedule<F, Fut>(
+    count: usize,
+    parallel: usize,
+    fail_fast: bool,
+    board: &board::SessionBoard,
+    run: F,
+) -> SessionOutcome
+where
+    F: Fn(usize) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
+{
+    use tokio::task::JoinSet;
+    let mut running = JoinSet::new();
+    let mut indices = std::collections::HashMap::new();
+    let mut next = 0;
+    let mut stop = false;
+    let mut outcome = SessionOutcome::default();
+    loop {
+        while !stop && running.len() < parallel.max(1) && next < count {
+            board.set_state(next, board::TargetState::Running);
+            let handle = running.spawn(run(next));
+            indices.insert(handle.id(), next);
+            next += 1;
         }
-        let Some(result) = running.join_next().await else {
+        let Some(joined) = running.join_next_with_id().await else {
             break;
         };
-        match result {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                errors.push(error);
-                if cfg.fail_fast {
-                    running.abort_all();
-                    break;
-                }
-            }
+        let (index, result) = match joined {
+            Ok((id, result)) => (indices.remove(&id), result),
+            // A panic inside one target: that target failed, nothing else.
             Err(error) => {
-                errors.push(anyhow!("target task failed: {error}"));
-                if cfg.fail_fast {
-                    running.abort_all();
-                    break;
+                let index = indices.remove(&error.id());
+                let label = index.map_or_else(String::new, |i| format!("target {i}: "));
+                (index, Err(anyhow!("{label}target task failed: {error}")))
+            }
+        };
+        let state = if result.is_ok() {
+            board::TargetState::Verified
+        } else {
+            board::TargetState::Failed
+        };
+        if let Some(index) = index {
+            board.set_state(index, state);
+        }
+        if let Err(error) = result {
+            outcome.errors.push(error);
+            if fail_fast && !stop {
+                stop = true;
+                for waiting in next..count {
+                    board.set_state(waiting, board::TargetState::NotStarted);
+                }
+                if next < count {
+                    tracing::warn!(
+                        running = running.len(),
+                        not_started = count - next,
+                        "fail_fast: a target failed — the targets not started yet will not \
+                         start; those already running continue to their end"
+                    );
                 }
             }
         }
     }
-    while let Some(result) = running.join_next().await {
-        if let Ok(Err(error)) = result {
-            errors.push(error);
-        }
-    }
-    monitor.abort();
-    tracing::info!("{}", board.status());
+    // Marked on the board when `fail_fast` stopped them.
+    outcome.not_started = (next..count).collect();
+    outcome
+}
+
+/// The session's exit: success when every target succeeded, otherwise the most
+/// severe failure, naming every failed and every not-started target.
+fn session_result(outcome: SessionOutcome) -> anyhow::Result<()> {
+    let SessionOutcome {
+        errors,
+        not_started,
+    } = outcome;
     if errors.is_empty() {
         return Ok(());
     }
+    let not_started = (!not_started.is_empty()).then(|| {
+        format!(
+            "fail_fast: {} target(s) not started ({})",
+            not_started.len(),
+            not_started
+                .iter()
+                .map(|i| format!("target {i}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    });
     // Preserve a TYPED error. Collapsing the failures into a formatted string
     // lost both the exit-code classification (`downcast_ref::<BackupError>`
     // survives `context`, a fresh `anyhow!` does not) and every cause below the
@@ -1085,7 +1149,11 @@ async fn run_session_parallel(reg: &ModuleRegistry, cfg: &SessionConfig) -> anyh
     // reported exit 1 and no reason at all.
     let total = errors.len();
     if total == 1 {
-        return Err(most_severe(errors));
+        let worst = most_severe(errors);
+        return Err(match not_started {
+            Some(line) => worst.context(line),
+            None => worst,
+        });
     }
     // Every failure is named: a summary that showed only the most severe one
     // hid, say, a filesystem target that never paired behind a postgres
@@ -1096,8 +1164,11 @@ async fn run_session_parallel(reg: &ModuleRegistry, cfg: &SessionConfig) -> anyh
         .collect();
     let worst = most_severe(errors);
     Err(worst.context(format!(
-        "{total} target(s) failed:\n{}\nthe exit code is the most severe one's",
-        listed.join("\n")
+        "{total} target(s) failed:\n{}{}\nthe exit code is the most severe one's",
+        listed.join("\n"),
+        not_started
+            .map(|line| format!("\n{line}"))
+            .unwrap_or_default()
     )))
 }
 
@@ -1670,6 +1741,197 @@ mod tests {
             "the cause must survive: {rendered}"
         );
         assert!(rendered.contains("target 0"), "{rendered}");
+    }
+
+    fn session_board(count: usize, parallel: usize) -> board::SessionBoard {
+        let targets: Vec<rb_core::config::TargetSpec> = (0..count)
+            .map(|i| {
+                serde_json::from_value(serde_json::json!({
+                    "module": "filesystem",
+                    "role": "destination",
+                    "transport": { "to": "127.0.0.1:7835", "channel": format!("c{i}") },
+                }))
+                .expect("target spec")
+            })
+            .collect();
+        board::SessionBoard::new(&targets, parallel)
+    }
+
+    /// What a scheduled fake target saw: which targets started, and whether a
+    /// long one ran to its end.
+    #[derive(Default)]
+    struct Seen {
+        started: std::sync::Mutex<Vec<usize>>,
+        finished: std::sync::Mutex<Vec<usize>>,
+        running: std::sync::atomic::AtomicUsize,
+        most_at_once: std::sync::atomic::AtomicUsize,
+    }
+
+    /// A fake target: `fails` fail after `delay_ms`, the others succeed.
+    fn fake_target(
+        seen: &Arc<Seen>,
+        fails: &'static [usize],
+        delay_ms: fn(usize) -> u64,
+    ) -> impl Fn(usize) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send>>
+    {
+        use std::sync::atomic::Ordering;
+        let seen = Arc::clone(seen);
+        move |i| {
+            let seen = Arc::clone(&seen);
+            Box::pin(async move {
+                seen.started.lock().expect("lock").push(i);
+                let now = seen.running.fetch_add(1, Ordering::SeqCst) + 1;
+                seen.most_at_once.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms(i))).await;
+                seen.running.fetch_sub(1, Ordering::SeqCst);
+                if fails.contains(&i) {
+                    return Err(anyhow!("target {i} failed"));
+                }
+                seen.finished.lock().expect("lock").push(i);
+                Ok(())
+            })
+        }
+    }
+
+    /// The production failure: the postgres target failed its verify under
+    /// `fail_fast`, and the S3 transfer running beside it was killed. A
+    /// running target now always runs to its end; only the ones still
+    /// waiting are not started.
+    #[tokio::test]
+    async fn fail_fast_never_interrupts_a_running_target() {
+        let seen = Arc::new(Seen::default());
+        let board = session_board(4, 2);
+        let outcome = schedule(
+            4,
+            2,
+            true,
+            &board,
+            fake_target(&seen, &[0], |i| if i == 0 { 10 } else { 300 }),
+        )
+        .await;
+        assert_eq!(*seen.started.lock().expect("lock"), vec![0, 1]);
+        assert_eq!(
+            *seen.finished.lock().expect("lock"),
+            vec![1],
+            "target 1 ran to its end"
+        );
+        assert_eq!(outcome.errors.len(), 1);
+        assert_eq!(outcome.not_started, vec![2, 3]);
+        let status = board.status();
+        assert!(
+            status.contains("target 0 filesystem/Destination channel=c0: FAILED"),
+            "{status}"
+        );
+        assert!(status.contains("channel=c1: done (verified)"), "{status}");
+        assert!(
+            status.contains("channel=c3: not started (fail_fast"),
+            "{status}"
+        );
+        let error = session_result(outcome).expect_err("failed");
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains("fail_fast: 2 target(s) not started (target 2, target 3)"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("target 0 failed"), "{rendered}");
+    }
+
+    /// Without `fail_fast` every target is tried, also one at a time — the
+    /// sequential session stopped at the first failure, against its docs.
+    #[tokio::test]
+    async fn without_fail_fast_every_target_runs_also_sequentially() {
+        for parallel in [1, 2] {
+            let seen = Arc::new(Seen::default());
+            let board = session_board(3, parallel);
+            let outcome = schedule(
+                3,
+                parallel,
+                false,
+                &board,
+                fake_target(&seen, &[0, 1], |_| 5),
+            )
+            .await;
+            let mut started = seen.started.lock().expect("lock").clone();
+            started.sort_unstable();
+            assert_eq!(started, vec![0, 1, 2], "parallel={parallel}");
+            assert_eq!(*seen.finished.lock().expect("lock"), vec![2]);
+            assert_eq!(outcome.errors.len(), 2);
+            assert!(outcome.not_started.is_empty());
+            assert!(
+                seen.most_at_once.load(std::sync::atomic::Ordering::SeqCst) <= parallel,
+                "parallel={parallel}"
+            );
+            let rendered = format!("{:#}", session_result(outcome).expect_err("failed"));
+            assert!(rendered.contains("2 target(s) failed"), "{rendered}");
+            assert!(!rendered.contains("not started"), "{rendered}");
+        }
+    }
+
+    #[tokio::test]
+    async fn sequential_fail_fast_does_not_start_the_rest() {
+        let seen = Arc::new(Seen::default());
+        let board = session_board(3, 1);
+        let outcome = schedule(3, 1, true, &board, fake_target(&seen, &[0], |_| 5)).await;
+        assert_eq!(*seen.started.lock().expect("lock"), vec![0]);
+        assert_eq!(outcome.not_started, vec![1, 2]);
+        assert_eq!(
+            seen.most_at_once.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_that_succeeds_reports_nothing() {
+        let seen = Arc::new(Seen::default());
+        let board = session_board(3, 2);
+        let outcome = schedule(3, 2, true, &board, fake_target(&seen, &[], |_| 1)).await;
+        assert!(session_result(outcome).is_ok());
+        assert_eq!(seen.finished.lock().expect("lock").len(), 3);
+    }
+
+    /// A panic inside one target fails that target alone, under its index.
+    #[tokio::test]
+    async fn a_panicking_target_fails_alone() {
+        let board = session_board(2, 2);
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done = Arc::clone(&finished);
+        let outcome = schedule(2, 2, true, &board, move |i| {
+            let done = Arc::clone(&done);
+            async move {
+                if i == 0 {
+                    panic!("boom");
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+        })
+        .await;
+        assert!(finished.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(outcome.errors.len(), 1);
+        let rendered = format!("{:#}", outcome.errors[0]);
+        assert!(
+            rendered.starts_with("target 0: target task failed"),
+            "{rendered}"
+        );
+        assert!(board.status().contains("channel=c0: FAILED"));
+    }
+
+    /// The exit code of a session with targets not started is still the most
+    /// severe failure's.
+    #[test]
+    fn not_started_targets_keep_the_failure_type() {
+        use rb_core::BackupError;
+        let outcome = SessionOutcome {
+            errors: vec![
+                anyhow::Error::new(BackupError::SourceMutated("changed".into()))
+                    .context("target 0 (postgres/Source)"),
+            ],
+            not_started: vec![1],
+        };
+        let error = session_result(outcome).expect_err("failed");
+        assert_eq!(exit_code(&error), 6);
+        assert!(format!("{error:#}").contains("fail_fast: 1 target(s) not started (target 1)"));
     }
 
     /// A module that can only restore one carrier must not be handed four.
@@ -2321,6 +2583,46 @@ targets:
         let typed: rb_postgres::PostgresParams = params.deserialize().expect("typed params");
         assert!(typed.accept_omitted_columns);
         assert!(typed.omit_columns.is_empty());
+    }
+
+    /// `--keep-uncertified` reaches a postgres destination as
+    /// `keep_uncertified`, off unless given; `=false` is an explicit false
+    /// (which beats a YAML `true`, like every boolean flag).
+    #[test]
+    fn keep_uncertified_reaches_the_postgres_destination() {
+        let typed = |extra: &[&str]| -> (Option<serde_json::Value>, bool) {
+            let mut args = vec![
+                "rust-backup",
+                "postgres",
+                "destination",
+                "--to",
+                "coord:7835",
+                "--channel",
+                "c1",
+                "--host",
+                "db",
+                "--user",
+                "admin",
+            ];
+            args.extend_from_slice(extra);
+            let Cmd::Postgres(a) = parse(&args).cmd else {
+                panic!("expected postgres subcommand")
+            };
+            let (_, params, _) =
+                resolve_target(&a, "postgres", Role::Destination).expect("resolve");
+            let raw = params.0.get("keep_uncertified").cloned();
+            let typed: rb_postgres::PostgresParams = params.deserialize().expect("typed params");
+            (raw, typed.keep_uncertified)
+        };
+        assert_eq!(typed(&[]), (None, false));
+        assert_eq!(
+            typed(&["--keep-uncertified"]),
+            (Some(serde_json::Value::Bool(true)), true)
+        );
+        assert_eq!(
+            typed(&["--keep-uncertified=false"]),
+            (Some(serde_json::Value::Bool(false)), false)
+        );
     }
 
     /// The CLI value wins over a YAML underlay, like every other module param.

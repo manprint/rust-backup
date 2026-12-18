@@ -56,6 +56,72 @@ source does not have. The destination restores in dependency order: roles and da
 pre-data DDL, streamed table data, then post-data constraints/indexes, sequences
 and grants. Source reads are read-only; data streams straight into the tunnel.
 
+## Roles that already exist on the destination
+
+Roles are cluster-wide, so a destination nearly always has some of the plan's
+roles before the restore — first of all its bootstrap superuser. The official
+image started with `POSTGRES_USER=odoo` makes `odoo` the role `initdb` creates
+(OID 10), with every attribute, `REPLICATION` and `BYPASSRLS` included; the
+source's `odoo`, made with `createuser -s odoo`, has neither. Up to 1.8.0 a
+role that existed kept whatever it had — `CREATE ROLE` failing with
+`duplicate_object` was swallowed and nothing else was emitted — so the restore
+moved every byte and then failed the read-back with
+`catalog.roles["odoo"].replication source=false destination=true`.
+
+The role phase (`roles.rs`) now runs in three steps:
+
+1. **Probe.** Read the plan's roles that exist on the destination, flagging
+   the bootstrap superuser, the restoring account and whether it is a
+   superuser; on PostgreSQL 16+ also the memberships among the plan's roles,
+   one row per grantor. The preflight runs the same probe and reports each
+   existing role (`check=role:<name>`) and what it will be given.
+2. **Reconcile.** `CREATE ROLE` for an absent role; for an existing one, one
+   `ALTER ROLE … WITH <attribute>` per attribute that differs (a missing
+   `VALID UNTIL` is given as `'infinity'`), `ALTER ROLE … RESET ALL` and the
+   source's settings, the comment (or `IS NULL`), and the memberships among
+   the plan's roles: one the source does not have is revoked (`GRANTED BY` its
+   grantor on 16+), one it has is granted or given the source's options. On
+   16+ the restore's own grant is updated in place with `GRANT … WITH ADMIN x,
+   INHERIT y, SET z` — `REVOKE ADMIN OPTION FOR` refuses with `dependent
+   privileges exist` when the grantor is the member itself, which is what a
+   superuser's grant to the bootstrap superuser is — and another grantor's row
+   that differs is revoked. Passwords are never touched.
+3. **Apply and re-probe.** Each statement runs on its own. One the server
+   refuses (for instance PostgreSQL 16+ refusing to demote the bootstrap
+   superuser) does not fail the restore: the field it was for is recorded as
+   kept. A closed connection or a non-server error still fails it. Afterwards
+   the roles are probed again and every field that still differs from the
+   source is recorded as kept too.
+
+**Guarded fields.** A few changes would break the cluster or the restore
+itself, and are never attempted:
+
+- the restoring account and the bootstrap superuser keep `SUPERUSER`, `LOGIN`
+  and no expiry: the restore would lose its privileges halfway, or the cluster
+  its administrator;
+- a restoring account that is not a superuser also keeps `CREATEDB`,
+  `CREATEROLE`, `INHERIT`, `BYPASSRLS`, an unlimited connection limit and its
+  memberships — what the restore runs on.
+
+**How a kept field is certified.** Each kept field is a `Kept { field,
+message }`. The preflight names it (`check=role_kept`), the role phase logs it
+as a `WARN`, and the read-back accepts the destination's value for **exactly
+that field of that role** (`accept_kept`): the expected value is copied over
+the actual one before the comparison, and the field is reported as a
+`deviation:` on `RESTORE VERIFIED` and `BACKUP VERIFIED`. Every other field
+of the role, and every role the restore created, must read back exactly as on
+the source. Setting values are never logged, only their names.
+
+Before the comparison both catalogs' roles and memberships are sorted by a
+byte order of their own: the two clusters may
+collate names differently, and an `ORDER BY` in the catalog query would make
+the same set compare as different.
+
+The live proof is `e2e/postgres_existing_roles.sh` (T-PG-ROLES-*): a
+`POSTGRES_USER=odoo` destination with pre-existing roles whose attributes,
+settings, comments and memberships differ from the source's, on every major and
+cross-major.
+
 ## Extension versions
 
 An extension is restored at the source's exact version. The destination's
@@ -203,6 +269,22 @@ the server the restore was writing to has gone away — an `ERROR` line names th
 database and the `DROP DATABASE` that finishes the job, and the original
 failure, not the cleanup, is what the process reports and exits with.
 
+Two paths reach it. A failure while loading drops in `stream_in`
+(`remove_partially_restored`: `restore failed; removed the partially restored
+database this run created`). A failure after the load — the read-back differs
+(exit `5`), the source changed (exit `6`), the peer went away before the
+verdict — drops in `Destination::abandon` (`abandon_created`: `the restore was
+not certified; removed the database this run created`), which the session calls
+whenever an applied restore ends without `RESTORE VERIFIED`.
+
+**`keep_uncertified`** (`--keep-uncertified`, destination only) keeps those
+databases instead, open to connections, for inspection. Each is named in an
+`ERROR` line that says which kind of copy it holds — `KEPT (--keep-uncertified)
+and holds an INCOMPLETE copy with no verification evidence` from a failed load,
+`KEPT (--keep-uncertified) and holds a complete but UNVERIFIED copy` from a
+failed verdict — and the run still fails with the original error and exit
+code. Neither is a backup; the operator drops it.
+
 `SIGINT`/`SIGTERM` take the same path. The signal makes the destination's
 chunk stream fail, the restore unwinds as on any other error and drops what it
 created, and the process waits for that — up to 30 s — before it exits with
@@ -229,7 +311,8 @@ case in `e2e/fault_matrix.sh`:
 
 The rule behind the table: a database this run **created** never survives a run
 that did not print `RESTORE VERIFIED`, whether the failure happened while
-loading or after it. A database that was already there is never removed by a
+loading or after it — unless `keep_uncertified` asked for it, and then it is
+named in an `ERROR` line. A database that was already there is never removed by a
 failure — without `--overwrite` the run never wrote to it, and with
 `--overwrite` it was dropped before the restore began.
 
@@ -458,6 +541,17 @@ source's and never the read-back's — start with:
   catalog — which flushes the cluster's WAL through every earlier commit before
   the read-back starts. A role that may not call it gets a warning; the WAL
   writer flushes asynchronous commits within three `wal_writer_delay`s anyway.
+- `statement_timeout=0`, `lock_timeout=0`,
+  `idle_in_transaction_session_timeout=0`, `default_transaction_read_only=off`,
+  `role=none` and, on PostgreSQL 17+, `transaction_timeout=0` (a `SET` after
+  connecting: it is not a startup option before 17). The restore copies the
+  source's `ALTER DATABASE/ROLE … SET`, and the restoring account may be one of
+  those roles (the `odoo` of a `POSTGRES_USER=odoo` container). Startup
+  options outrank both, so a copied `default_transaction_read_only = on` on a
+  database, or a `lock_timeout`, `role` or `transaction_timeout` on the
+  restoring role, cannot stop the load or the post-data that follows. The
+  read-back sessions add `role=none` and, on 17+, `transaction_timeout=0` to
+  their read-only pins; the source's sessions send nothing extra.
 - `maintenance_work_mem` (default `512MB`, `--maintenance-work-mem`) and
   `work_mem` (default `64MB`, `--work-mem`), so index builds, foreign-key
   validation and materialized-view refreshes sort in memory rather than on the
@@ -608,8 +702,10 @@ Source sessions carry `lock_timeout=30s`: a table somebody else holds under
 of waiting for a lock that may never be released. They do **not** bound
 `statement_timeout` (a `COPY` of a large table is legitimately long) and set
 `idle_in_transaction_session_timeout=0`, since the module opens no long
-transactions of its own. Destination sessions set neither timeout: DDL and
-`REFRESH MATERIALIZED VIEW` take locks and time on purpose.
+transactions of its own. Destination sessions set every timeout to `0`
+explicitly, overriding what the copied role and database settings would
+impose: DDL and `REFRESH MATERIALIZED VIEW` take locks and time on purpose
+(see *Restore session settings*).
 
 Both sides enable TCP keepalives (idle 30 s, interval 10 s, 3 retries), so a
 peer that disappears without closing its socket surfaces as a failed run rather
@@ -762,8 +858,15 @@ previous contents must survive a failed attempt.
 - The grantor of a membership (`GRANTED BY`, PostgreSQL 16+) is not captured:
   the restoring account becomes the grantor.
 - Roles are cluster-wide and are **not** rolled back. The destination removes the
-  databases a failed restore created, but roles it created stay behind; drop them
-  by hand if the cluster must be returned to its exact prior state.
+  databases a failed restore created, but roles it created stay behind, and
+  roles that existed keep the source's attributes, settings and memberships it
+  gave them; restore them by hand if the cluster must be returned to its exact
+  prior state.
+- A role that existed on the destination may keep a field the source does not
+  have — by design for the restoring account and the bootstrap superuser, or
+  because the server refused the change. Each one is a named `deviation:`,
+  never a silent difference (see *Roles that already exist on the
+  destination*).
 - The source account needs `SELECT` or `USAGE` on every sequence.
   `pg_sequences.last_value` is NULL both for a sequence that was never called
   and for one the role may not read, and `GRANT SELECT ON ALL TABLES` does not
