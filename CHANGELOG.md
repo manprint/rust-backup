@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.8.1
 
 - **PostgreSQL: roles that already exist on the destination get the source's
   state.** A restore into the official image started with
