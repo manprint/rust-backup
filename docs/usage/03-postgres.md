@@ -73,6 +73,8 @@ RUST_BACKUP_PASSWORD="$DEST_PG_PASSWORD" rust-backup postgres destination \
 | `--verify-jobs <n>` | `RUST_BACKUP_VERIFY_JOBS` | `4` | destinazione | connessioni per database con cui la verifica rilegge le tabelle ripristinate (1–64). Vedi [Velocità del ripristino](#velocità-del-ripristino-e-della-verifica) |
 | `--maintenance-work-mem <dim>` | `RUST_BACKUP_MAINTENANCE_WORK_MEM` | `512MB` | destinazione | `maintenance_work_mem` delle sessioni di ripristino: la memoria in cui ogni `CREATE INDEX` ordina. `server` lascia il valore del server |
 | `--work-mem <dim>` | `RUST_BACKUP_WORK_MEM` | `64MB` | destinazione | `work_mem` delle sessioni di ripristino, usato dalla validazione delle chiavi esterne e dai `REFRESH MATERIALIZED VIEW`. `server` lascia il valore del server |
+| `--omit-column <[db.]schema.tabella.colonna>` | `RUST_BACKUP_OMIT_COLUMN` | nessuna | sorgente | copia la colonna come `NULL`: i suoi valori restano sulla sorgente. Ripetibile, o più colonne separate da virgola. Vedi [Copiare senza alcune colonne](#copiare-senza-alcune-colonne---omit-column) |
+| `--accept-omitted-columns[=bool]` | `RUST_BACKUP_ACCEPT_OMITTED_COLUMNS` | falso | destinazione | accetta un piano in cui la sorgente ha omesso delle colonne: vengono ripristinate `NULL` e riportate come `deviation:`. Senza, il preflight rifiuta il piano, anche con `--yes` |
 | `-P sslrootcert=<file.pem>` | — | nessuno | entrambi | CA privata per `require`/`verify-ca`/`verify-full` |
 | `-P allow_unsupported_objects=true` | — | falso | sorgente | accetta una copia *consapevolmente parziale* di un cluster che contiene oggetti non riproducibili (vedi sotto) |
 
@@ -238,10 +240,113 @@ deviation: extension rbtest restored at version 1.1 (source 1.0)
   tali (una destinazione che li avesse validati avrebbe dovuto rifiutare righe
   che la sorgente contiene legittimamente).
 - `deviation:` — compare solo quando qualcosa è stato ricostruito in modo
-  dichiaratamente non identico; oggi solo con `--extension-version default`.
+  dichiaratamente non identico: con `--extension-version default` e per ogni
+  colonna omessa con `--omit-column`. Una copia con deviazioni termina con
+  `completion="completed with warnings"`.
 
 Le stesse informazioni escono anche come campi strutturati dell'evento
 `PostgreSQL destination read-back verified`, per chi raccoglie i log.
+
+## Copiare senza alcune colonne (`--omit-column`)
+
+Un ambiente di collaudo raramente ha bisogno di tutti i byte della produzione.
+Spesso una sola colonna di documenti (per esempio i PDF di
+`muk_dms_file.content_binary` in Odoo) pesa quanto il resto del cluster,
+mentre all'applicazione servono le altre colonne della stessa tabella.
+`--omit-column` copia quella colonna come `NULL`:
+
+```bash
+# sorgente: i PDF restano sulla sorgente
+rust-backup postgres source ... --database rizzola \
+  --omit-column public.muk_dms_file.content_binary
+
+# destinazione: deve accettare esplicitamente una copia senza quelle colonne
+rust-backup postgres destination ... --admin --yes --accept-omitted-columns
+```
+
+In una sessione YAML:
+
+```yaml
+  - module: postgres
+    role: source
+    params:
+      database: rizzola
+      omit_columns:
+        - public.muk_dms_file.content_binary
+  - module: postgres
+    role: destination
+    params:
+      accept_omitted_columns: true
+```
+
+Come funziona:
+
+- **Nome della colonna.** Si scrive `schema.tabella.colonna`, che vale per ogni
+  database del piano che ha quella tabella, oppure `database.schema.tabella.colonna`.
+  - I nomi si leggono come in SQL: senza virgolette diventano minuscoli; un
+    nome con maiuscole o con un punto va tra virgolette doppie
+    (`'"Schema"."Tabella".colonna'`).
+  - `--omit-column` è ripetibile e accetta più colonne separate da virgola,
+    come `RUST_BACKUP_OMIT_COLUMN`.
+  - Dato da riga di comando o da variabile d'ambiente, l'elenco **sostituisce**
+    quello del YAML.
+- **Colonna o tabella assente: nessun effetto.** La copia procede intera e la
+  sorgente lo scrive nel log:
+  `omit_columns entry … names no column of the databases in this plan; nothing is omitted for it`.
+  Così un errore di battitura si vede.
+- **Cosa resta sulla sorgente.** Durante l'analisi la sorgente legge la tabella
+  una volta per misurare la colonna. Legge solo le intestazioni dei valori:
+  non tocca TOAST, non ordina e non scrive file temporanei. Poi scrive nel log:
+  `omitting column rizzola.public.muk_dms_file.content_binary: 775550 value(s), 6.53 GiB, stay on the source`.
+  - Il piano mostra la tabella come `partial_table`, con la stima dei byte
+    già ridotta, e il riepilogo dice quante colonne sono omesse.
+  - I valori non escono mai dalla sorgente: il `COPY` legge `NULL` al loro
+    posto.
+- **La destinazione deve acconsentire.** Senza `--accept-omitted-columns` il
+  preflight fallisce (check `omitted_columns`) e non viene scritto nulla, anche
+  con `--yes`.
+  - Una destinazione precedente alla 1.8.0 non conosce il tipo di elemento e
+    rifiuta il piano al preflight con
+    `unknown postgres item kind partial_table`, senza scrivere nulla.
+- **La verifica lo dimostra, non lo assume.**
+  - La rilettura legge la colonna così come è stata ripristinata, non il
+    `NULL` inviato dalla sorgente.
+  - Un conteggio sulla destinazione controlla che nessuna riga vi contenga un
+    valore.
+  - Ogni colonna omessa compare come `deviation:` nella riga
+    `RESTORE VERIFIED`, su entrambi i lati:
+    ```text
+    deviation: column rizzola.public.muk_dms_file.content_binary omitted by the source (omit_columns): restored as NULL, 775550 value(s), 6.53 GiB, not copied
+    ```
+- **L'audit di immutabilità non cambia.** Legge l'intera tabella, colonne
+  omesse comprese: la garanzia che la sorgente sia rimasta intatta è la stessa.
+
+Si può omettere solo una colonna da cui non dipende nient'altro. L'analisi
+rifiuta, spiegando il motivo, una colonna che:
+
+- è `NOT NULL`, chiave primaria compresa;
+- è generata;
+- appartiene a una tabella partizionata o a una partizione;
+- è usata da un indice, da un vincolo (`UNIQUE`, `CHECK`, chiave esterna), da
+  una vista materializzata, da una colonna generata o da una sequenza.
+
+Il motivo è che la destinazione ricostruirebbe quegli oggetti da `NULL`, oppure
+il ripristino fallirebbe. Una vista semplice e il `DEFAULT` della colonna
+stessa non contano. Esempio di rifiuto:
+
+```text
+[Analyze] omit_columns: column rizzola.public.muk_dms_file.checksum cannot be omitted: index public.muk_dms_file_checksum_index depend(s) on it, ...
+```
+
+Cosa considerare prima di usarlo:
+
+- In destinazione la colonna esiste ma è vuota. L'applicazione vede i record
+  senza contenuto: per Odoo anteprima e download dei documenti non
+  funzionano.
+- Le colonne derivate dal contenuto, come `checksum` e `size`, restano quelle
+  della sorgente.
+- Omettere una colonna **non anonimizza**: le altre colonne contengono ancora
+  i dati di produzione.
 
 ## Backup a caldo (`--hot-backup`)
 

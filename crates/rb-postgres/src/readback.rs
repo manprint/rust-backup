@@ -212,7 +212,7 @@ async fn read_unit(
 }
 
 /// The read-back queries of one database, largest first. Only an ordinary
-/// table (`relkind = 'r'`, so with a heap of its own) that `heap` sizes over
+/// table, partial or not (`relkind = 'r'`, so with a heap of its own) that `heap` sizes over
 /// `chunk_bytes` is split; a partitioned parent, an extension's configuration
 /// rows and every item of a server before PostgreSQL 14 are read whole.
 fn units(items: &[DataItem], heap: Option<&HeapLayout>, chunk_bytes: u64) -> Vec<Unit> {
@@ -220,7 +220,7 @@ fn units(items: &[DataItem], heap: Option<&HeapLayout>, chunk_bytes: u64) -> Vec
     for item in items {
         let qual = format!("{}.{}", item.meta.schema, item.meta.table);
         let ranges = match heap.and_then(|heap| {
-            (item.meta.kind == "table")
+            (item.meta.kind == "table" || item.meta.kind == crate::omit::PARTIAL_TABLE)
                 .then(|| heap.bytes.get(&qual).map(|bytes| (heap, *bytes)))
                 .flatten()
         }) {
@@ -261,6 +261,7 @@ mod tests {
                 only: false,
                 condition: None,
                 expected_rows: None,
+                omitted: Vec::new(),
             },
             bytes,
         }

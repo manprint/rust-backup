@@ -22,6 +22,7 @@ use rb_core::wire::CHUNK_SIZE;
 
 use crate::connect::{describe_pg_error, SourcePool};
 use crate::ddl::{quote_ident, quote_qualified};
+use crate::omit::{OmittedColumn, PARTIAL_TABLE};
 
 /// The per-item COPY descriptor carried in `PlanItem::meta` (set by `build_plan`,
 /// consumed by both source `stream_out` and destination `stream_in`).
@@ -54,6 +55,10 @@ pub(crate) struct ItemMeta {
     /// as an unverified restore rather than treating as zero.
     #[serde(default)]
     pub(crate) expected_rows: Option<u64>,
+    /// For a [`PARTIAL_TABLE`]: the columns of `columns` the source reads as
+    /// `NULL` (`omit_columns`, see `omit.rs`).
+    #[serde(default)]
+    pub(crate) omitted: Vec<OmittedColumn>,
 }
 
 fn default_kind() -> String {
@@ -63,7 +68,7 @@ fn default_kind() -> String {
 /// Item kinds this build can stream. Kept next to [`ItemMeta`] because both
 /// sides read it: the source to pick the COPY shape, the destination to refuse
 /// a plan written by a newer build (I-FAILCLOSED).
-pub(crate) const DATA_ITEM_KINDS: [&str; 2] = ["table", "extension_config"];
+pub(crate) const DATA_ITEM_KINDS: [&str; 3] = ["table", "extension_config", PARTIAL_TABLE];
 
 /// Stream every data-bearing item of `plan` into `sink`. Does NOT close the sink
 /// (the session calls `finish` once all items are done).
@@ -106,17 +111,27 @@ pub async fn stream_out(
 
 /// Build the binary `COPY … TO STDOUT` statement for an item. Uses an explicit
 /// column list (so it matches the destination's `COPY … FROM STDIN` column list)
-/// unless none were captured.
+/// unless none were captured. A partial table's omitted columns are read as
+/// `NULL`: their values never leave the source.
 fn copy_out_sql(meta: &ItemMeta) -> String {
-    copy_out_sql_in(meta, (None, None))
+    copy_sql(meta, (None, None), true)
 }
 
-/// [`copy_out_sql`] restricted to the heap blocks `[from, to)` of a table —
-/// the destination's read-back of one part of a large table (`readback.rs`).
-/// An open bound reads to the end of the heap, so ranges whose outer bounds
-/// are open cover every row once, whatever the heap's size. An extension's
-/// configuration rows are never split, and ignore `blocks`.
+/// The destination's read-back of an item, or of the heap blocks `[from, to)`
+/// of a large table (`readback.rs`). It reads every column as it is stored —
+/// an omitted one too, so the read-back proves the restored column holds the
+/// `NULL`s that arrived. An open bound reads to the end of the heap, so ranges
+/// whose outer bounds are open cover every row once, whatever the heap's size.
+/// An extension's configuration rows are never split, and ignore `blocks`.
 pub(crate) fn copy_out_sql_in(meta: &ItemMeta, blocks: (Option<u64>, Option<u64>)) -> String {
+    copy_sql(meta, blocks, false)
+}
+
+/// `omit`: read a partial table's omitted columns as `NULL` (the source), or
+/// as stored (the read-back). A binary `COPY` sends a `NULL` as a field of
+/// length -1 whatever its type, so both read the same bytes for a restored
+/// column that holds only `NULL`s.
+fn copy_sql(meta: &ItemMeta, blocks: (Option<u64>, Option<u64>), omit: bool) -> String {
     let qual = quote_qualified(&meta.schema, &meta.table);
     let within = [
         blocks.0.map(|from| format!("ctid >= '({from},0)'::tid")),
@@ -155,10 +170,19 @@ pub(crate) fn copy_out_sql_in(meta: &ItemMeta, blocks: (Option<u64>, Option<u64>
         let only = if meta.only { "ONLY " } else { "" };
         format!("COPY (SELECT FROM {only}{qual}{within}) TO STDOUT (FORMAT binary)")
     } else {
+        let omitted = |column: &String| {
+            omit && meta.kind == PARTIAL_TABLE && meta.omitted.iter().any(|o| o.name == *column)
+        };
         let cols = meta
             .columns
             .iter()
-            .map(|c| quote_ident(c))
+            .map(|c| {
+                if omitted(c) {
+                    format!("NULL AS {}", quote_ident(c))
+                } else {
+                    quote_ident(c)
+                }
+            })
             .collect::<Vec<_>>()
             .join(", ");
         // `ONLY` for an inheritance parent; never for a partitioned one, whose
@@ -255,6 +279,7 @@ mod tests {
             only: false,
             condition: None,
             expected_rows: None,
+            omitted: Vec::new(),
         };
         assert_eq!(
             copy_out_sql(&m),
@@ -284,6 +309,7 @@ mod tests {
             only: true,
             condition: None,
             expected_rows: None,
+            omitted: Vec::new(),
         };
         assert_eq!(
             copy_out_sql(&m),
@@ -305,6 +331,7 @@ mod tests {
             only: false,
             condition: Some("WHERE k >= 1000".into()),
             expected_rows: None,
+            omitted: Vec::new(),
         };
         assert_eq!(
             copy_out_sql(&m),
@@ -334,11 +361,50 @@ mod tests {
             only: true,
             condition: None,
             expected_rows: None,
+            omitted: Vec::new(),
         };
         assert_eq!(
             copy_out_sql(&m),
             "COPY (SELECT \"id\" FROM ONLY \"app\".\"log\") TO STDOUT (FORMAT binary)"
         );
+    }
+
+    /// A partial table's source read sends `NULL` in an omitted column's
+    /// place, keeping the column list the destination loads with; its
+    /// read-back reads the column as restored. Only a partial table omits:
+    /// a `table` item never does, whatever its meta says.
+    #[test]
+    fn a_partial_table_is_read_without_its_omitted_columns_and_read_back_whole() {
+        let m = ItemMeta {
+            kind: PARTIAL_TABLE.into(),
+            database: "d".into(),
+            schema: "public".into(),
+            table: "files".into(),
+            columns: vec!["id".into(), "content".into(), "name".into()],
+            only: false,
+            condition: None,
+            expected_rows: None,
+            omitted: vec![OmittedColumn {
+                name: "content".into(),
+                values: 2,
+                bytes: 10,
+            }],
+        };
+        assert_eq!(
+            copy_out_sql(&m),
+            "COPY (SELECT \"id\", NULL AS \"content\", \"name\" FROM \"public\".\"files\") \
+             TO STDOUT (FORMAT binary)"
+        );
+        assert_eq!(
+            copy_out_sql_in(&m, (Some(8), None)),
+            "COPY (SELECT \"id\", \"content\", \"name\" FROM \"public\".\"files\" \
+             WHERE ctid >= '(8,0)'::tid) TO STDOUT (FORMAT binary)"
+        );
+        let table = ItemMeta {
+            kind: "table".into(),
+            ..m
+        };
+        assert!(!copy_out_sql(&table).contains("NULL"));
     }
 
     /// Every shape `copy_out_sql` builds passes the read-only guard, with
@@ -354,6 +420,7 @@ mod tests {
             only,
             condition: condition.map(str::to_string),
             expected_rows: None,
+            omitted: Vec::new(),
         };
         let columns = ["id", "delete", "md5", "set_config"];
         let shapes = [
@@ -371,13 +438,27 @@ mod tests {
                 Some("WHERE NOT (srid BETWEEN 2000 AND 2217 OR srid BETWEEN 2219 AND 2220)"),
             ),
         ];
-        for meta in &shapes {
-            let sql = copy_out_sql(meta);
-            assert!(
-                crate::connect::guard_read_only(&sql).is_ok(),
-                "refused: {sql}"
-            );
+        let partial = ItemMeta {
+            kind: PARTIAL_TABLE.into(),
+            omitted: vec![OmittedColumn {
+                name: "set_config".into(),
+                values: 1,
+                bytes: 1,
+            }],
+            ..meta("table", &columns, true, None)
+        };
+        for meta in shapes.iter().chain([&partial]) {
+            for sql in [
+                copy_out_sql(meta),
+                copy_out_sql_in(meta, (Some(1), Some(2))),
+            ] {
+                assert!(
+                    crate::connect::guard_read_only(&sql).is_ok(),
+                    "refused: {sql}"
+                );
+            }
         }
+        assert!(copy_out_sql(&partial).contains("NULL AS \"set_config\""));
         // A registered condition is the extension's own SQL, evaluated by the
         // backup role: one that calls a function outside the allowlist is
         // refused, naming it, rather than run (documented in POSTGRES.md).

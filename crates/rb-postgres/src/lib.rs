@@ -16,6 +16,7 @@ mod dest;
 mod immutability;
 mod introspect;
 mod model;
+mod omit;
 mod readback;
 mod rowset;
 mod source;
@@ -166,6 +167,22 @@ pub struct PostgresParams {
     /// source's sessions always use their own fixed value.
     #[serde(default)]
     pub work_mem: Option<String>,
+
+    /// Source: columns read as `NULL` instead of their values, each
+    /// `[database.]schema.table.column` (`--omit-column`). Their values never
+    /// leave the source; the destination restores the column empty, and only
+    /// when it accepts such a copy (`accept_omitted_columns`). An entry that
+    /// names no column of the plan omits nothing. A column that is NOT NULL,
+    /// generated, of a partitioned table, or that an index, constraint,
+    /// materialized view or other column depends on is refused at analysis.
+    #[serde(default)]
+    pub omit_columns: Vec<String>,
+
+    /// Destination: accept a plan that omits columns, restoring them as
+    /// `NULL` and reporting each as a deviation (`--accept-omitted-columns`).
+    /// Without it the preflight refuses such a plan, `--yes` or not.
+    #[serde(default)]
+    pub accept_omitted_columns: bool,
 }
 
 /// How to handle row-count drift in regenerated materialized views.
@@ -198,6 +215,8 @@ impl std::fmt::Debug for PostgresParams {
             .field("verify_jobs", &self.verify_jobs)
             .field("maintenance_work_mem", &self.maintenance_work_mem)
             .field("work_mem", &self.work_mem)
+            .field("omit_columns", &self.omit_columns)
+            .field("accept_omitted_columns", &self.accept_omitted_columns)
             .finish()
     }
 }
@@ -246,6 +265,7 @@ impl BackupModule for Module {
         let pg_params: PostgresParams = params.deserialize()?;
         let hot = pg_params.hot_backup;
         let audit_jobs = rb_core::module::audit_jobs(pg_params.audit_jobs)?;
+        let omit = omit::parse_specs(&pg_params.omit_columns)?;
         let pool = if hot {
             SourcePool::snapshot(pg_params)
         } else {
@@ -255,6 +275,7 @@ impl BackupModule for Module {
             pool,
             hot,
             audit_jobs,
+            omit,
             baseline: std::sync::Mutex::new(None),
         }))
     }
@@ -265,6 +286,15 @@ impl BackupModule for Module {
         // Refused here, before anything connects, rather than by the first
         // connection's startup packet.
         connect::destination_options(&pg_params)?;
+        // Easy to put under the wrong target of a session: the copy would then
+        // be whole while its operator expects it not to be.
+        if !pg_params.omit_columns.is_empty() {
+            tracing::warn!(
+                "omit_columns is a source parameter and the destination ignores it: the source \
+                 decides which columns it leaves out ({})",
+                pg_params.omit_columns.join(", ")
+            );
+        }
         Ok(Box::new(PostgresDestination {
             params: pg_params,
             verify_jobs,
@@ -287,6 +317,8 @@ struct PostgresSource {
     hot: bool,
     /// Connections per database the immutability audit reads with.
     audit_jobs: usize,
+    /// The columns to read as `NULL` (`omit_columns`).
+    omit: Vec<omit::ColumnSpec>,
     /// What the last fingerprint read, handed to the analysis that follows
     /// it: the session fingerprints the source and analyzes it straight
     /// after. The plan is then built from exactly the catalog and row counts
@@ -328,6 +360,9 @@ impl Source for PostgresSource {
         // of every table. After a fingerprint, the counts it took are used.
         introspect::gather_row_counts(&self.pool, &mut payload, &known).await?;
         let mut plan = introspect::build_plan(&payload, introspect::now_rfc3339());
+        // After the plan is built from the whole catalog, and never inside
+        // the fingerprint: the immutability audit keeps reading every column.
+        omit::apply(&self.pool, &payload, &mut plan, &self.omit).await?;
         if self.hot {
             plan.mode = BackupMode::HotSnapshot;
         }
@@ -470,6 +505,16 @@ impl Destination for PostgresDestination {
                 )
             })?;
         verifier.finish().await?;
+        // What the plan says the source left out is checked, not taken on
+        // trust: every omitted column holds only `NULL`s.
+        let partial = omit::partial_tables(plan)?;
+        if !partial.is_empty() {
+            if let Some(progress) = &progress {
+                progress.set_detail("checking that the omitted columns were restored empty");
+            }
+            omit::verify_left_null(&read_back, &partial).await?;
+            catalog.deviations.extend(omit::deviations(&partial));
+        }
         let mut detail =
             "PostgreSQL catalog and deterministic binary COPY read-back match".to_string();
         // A deviation is not a failure, but it must reach the operator's
@@ -658,6 +703,8 @@ mod tests {
             verify_jobs: None,
             maintenance_work_mem: None,
             work_mem: None,
+            omit_columns: Vec::new(),
+            accept_omitted_columns: false,
         };
         let rendered = format!("{params:?}");
         assert!(!rendered.contains("hunter2"), "{rendered}");
@@ -691,6 +738,8 @@ mod tests {
             verify_jobs: None,
             maintenance_work_mem: None,
             work_mem: None,
+            omit_columns: Vec::new(),
+            accept_omitted_columns: false,
         })
     }
 

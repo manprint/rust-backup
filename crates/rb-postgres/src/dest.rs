@@ -73,13 +73,19 @@ pub async fn validate(params: &PostgresParams, plan: &BackupPlan) -> Result<Pref
     let payload: PgPlanPayload = serde_json::from_value(plan.payload.clone())
         .map_err(|e| BackupError::phase(Phase::Validate, format!("bad plan payload: {e}")))?;
     check_item_kinds(plan)?;
+    let partial = crate::omit::partial_tables(plan)?;
     let probe = probe_dest(params, &payload).await?;
-    Ok(assess(
+    let pf = assess(
         &payload,
         &probe,
         params.overwrite,
         plan.estimated_bytes,
         params.extension_version,
+    );
+    Ok(crate::omit::preflight(
+        pf,
+        &partial,
+        params.accept_omitted_columns,
     ))
 }
 
@@ -292,6 +298,12 @@ pub async fn stream_in(
 ) -> Result<RestoredRows> {
     let payload: PgPlanPayload = serde_json::from_value(plan.payload.clone())
         .map_err(|e| BackupError::phase(Phase::Apply, format!("bad plan payload: {e}")))?;
+    // The preflight already refused a copy without some columns that was not
+    // accepted; checked again before anything is written.
+    crate::omit::require_consent(
+        &crate::omit::partial_tables(plan)?,
+        params.accept_omitted_columns,
+    )?;
 
     // 1. Cluster scope: roles, then databases.
     // When overwriting `postgres` (or another configured bootstrap database),
@@ -2177,6 +2189,8 @@ mod tests {
             verify_jobs: None,
             maintenance_work_mem: None,
             work_mem: None,
+            omit_columns: Vec::new(),
+            accept_omitted_columns: false,
             host: "localhost".into(),
             port: 5432,
             user: "postgres".into(),
@@ -2998,6 +3012,7 @@ mod tests {
             only: false,
             condition: None,
             expected_rows: None,
+            omitted: Vec::new(),
         };
         assert_eq!(
             copy_in_sql(&m),
@@ -3027,6 +3042,7 @@ mod tests {
             only: false,
             condition: Some("WHERE k >= 1000".into()),
             expected_rows: None,
+            omitted: Vec::new(),
         };
         assert_eq!(
             pre_copy_sql(&m).as_deref(),
@@ -3058,6 +3074,7 @@ mod tests {
             only: false,
             condition: None,
             expected_rows: None,
+            omitted: Vec::new(),
         };
         assert_eq!(
             pre_copy_sql(&m).as_deref(),

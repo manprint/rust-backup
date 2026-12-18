@@ -524,7 +524,7 @@ const DENY_WORDS: [&str; 33] = [
 /// `search_path` is pinned to `pg_catalog` (see [`session_guard_options`]).
 /// Adding a function means adding it here, and
 /// `every_statement_the_source_sends_passes_the_guard` fails until then.
-const ALLOWED_FUNCTIONS: [&str; 30] = [
+const ALLOWED_FUNCTIONS: [&str; 33] = [
     "ARRAY_AGG",
     "COL_DESCRIPTION",
     "COUNT",
@@ -540,6 +540,8 @@ const ALLOWED_FUNCTIONS: [&str; 30] = [
     "OBJ_DESCRIPTION",
     "OCTET_LENGTH",
     "PG_BACKEND_PID",
+    "PG_COLUMN_SIZE",
+    "PG_DESCRIBE_OBJECT",
     "PG_ENCODING_TO_CHAR",
     "PG_GET_CONSTRAINTDEF",
     "PG_GET_EXPR",
@@ -554,6 +556,7 @@ const ALLOWED_FUNCTIONS: [&str; 30] = [
     "PG_TABLESPACE_LOCATION",
     "PG_TOTAL_RELATION_SIZE",
     "SHOBJ_DESCRIPTION",
+    "SUM",
     "UNNEST",
 ];
 
@@ -1584,6 +1587,8 @@ mod tests {
             verify_jobs: None,
             maintenance_work_mem: None,
             work_mem: None,
+            omit_columns: Vec::new(),
+            accept_omitted_columns: false,
             host,
             port: std::env::var("RUST_BACKUP_PG_PORT")
                 .ok()
@@ -1623,6 +1628,8 @@ mod tests {
             verify_jobs: None,
             maintenance_work_mem: None,
             work_mem: None,
+            omit_columns: Vec::new(),
+            accept_omitted_columns: false,
             host: "127.0.0.1".into(),
             port,
             user: "u".into(),
@@ -1897,6 +1904,7 @@ mod tests {
             ("immutability.rs", include_str!("immutability.rs")),
             ("introspect.rs", include_str!("introspect.rs")),
             ("lib.rs", include_str!("lib.rs")),
+            ("omit.rs", include_str!("omit.rs")),
             ("source.rs", include_str!("source.rs")),
         ] {
             // The production code only: the tests feed the guard refusals on

@@ -300,6 +300,23 @@ struct ModuleParamArgs {
     /// postgres destination: work_mem of the restore's sessions, for foreign-key validation and materialized-view refreshes (default 64MB; `server` keeps the server's).
     #[arg(long = "work-mem", env = "RUST_BACKUP_WORK_MEM")]
     work_mem: Option<String>,
+    /// postgres source: copy a column as NULL, its values left on the source ([database.]schema.table.column; repeatable or comma-separated). The destination must accept it with --accept-omitted-columns.
+    #[arg(
+        long = "omit-column",
+        env = "RUST_BACKUP_OMIT_COLUMN",
+        value_delimiter = ','
+    )]
+    omit_column: Vec<String>,
+    /// postgres destination: accept a plan whose source omitted columns; they are restored as NULL and reported as deviations.
+    #[arg(
+        long = "accept-omitted-columns",
+        env = "RUST_BACKUP_ACCEPT_OMITTED_COLUMNS",
+        value_parser = boolish(),
+        num_args = 0..=1,
+        default_missing_value = "true",
+        require_equals = true
+    )]
+    accept_omitted_columns: Option<bool>,
 
     /// Extra module params as key=value (repeatable); overrides typed flags.
     #[arg(short = 'P', long = "param")]
@@ -420,6 +437,19 @@ impl ModuleParamArgs {
         if let Some(jobs) = self.verify_jobs {
             m.insert("verify_jobs".into(), Value::Number(jobs.into()));
         }
+        // Given at all, the list replaces a YAML one rather than adding to it,
+        // like every other module param.
+        if !self.omit_column.is_empty() {
+            m.insert(
+                "omit_columns".into(),
+                Value::Array(
+                    self.omit_column
+                        .iter()
+                        .map(|column| Value::String(column.clone()))
+                        .collect(),
+                ),
+            );
+        }
         // A bool folds whenever it was actually given, in either direction, so
         // an explicit `false` overrides a YAML `true` like every other field.
         let mut put_bool = |k: &str, v: Option<bool>| {
@@ -435,6 +465,7 @@ impl ModuleParamArgs {
         put_bool("preserve_xattr", self.preserve_xattr);
         put_bool("allow_atime_updates", self.allow_atime_updates);
         put_bool("hot_backup", self.hot_backup);
+        put_bool("accept_omitted_columns", self.accept_omitted_columns);
         // The switch is spelled in the negative; the parameter is not.
         put_bool(
             "preserve_ownership",
@@ -2229,6 +2260,67 @@ targets:
         assert_eq!(typed.verify_jobs, Some(8));
         assert_eq!(typed.maintenance_work_mem.as_deref(), Some("1GB"));
         assert_eq!(typed.work_mem.as_deref(), Some("server"));
+    }
+
+    /// `--omit-column` reaches a postgres source as `omit_columns`, repeated
+    /// or comma-separated, and `--accept-omitted-columns` a destination as
+    /// `accept_omitted_columns`; neither is set unless given.
+    #[test]
+    fn omitted_column_flags_reach_the_postgres_module() {
+        let cli = parse(&[
+            "rust-backup",
+            "postgres",
+            "source",
+            "--to",
+            "coord:7835",
+            "--channel",
+            "c1",
+            "--host",
+            "db",
+            "--user",
+            "ro",
+            "--omit-column",
+            "public.muk_dms_file.content_binary",
+            "--omit-column",
+            "rizzola.public.a.b,public.c.d",
+        ]);
+        let Cmd::Postgres(a) = cli.cmd else {
+            panic!("expected postgres subcommand")
+        };
+        let (_, params, _) = resolve_target(&a, "postgres", Role::Source).expect("resolve");
+        let typed: rb_postgres::PostgresParams = params.deserialize().expect("typed params");
+        assert_eq!(
+            typed.omit_columns,
+            [
+                "public.muk_dms_file.content_binary",
+                "rizzola.public.a.b",
+                "public.c.d"
+            ]
+        );
+        assert!(!typed.accept_omitted_columns);
+
+        let cli = parse(&[
+            "rust-backup",
+            "postgres",
+            "destination",
+            "--to",
+            "coord:7835",
+            "--channel",
+            "c1",
+            "--host",
+            "db",
+            "--user",
+            "admin",
+            "--accept-omitted-columns",
+        ]);
+        let Cmd::Postgres(a) = cli.cmd else {
+            panic!("expected postgres subcommand")
+        };
+        let (_, params, _) = resolve_target(&a, "postgres", Role::Destination).expect("resolve");
+        assert!(params.0.get("omit_columns").is_none());
+        let typed: rb_postgres::PostgresParams = params.deserialize().expect("typed params");
+        assert!(typed.accept_omitted_columns);
+        assert!(typed.omit_columns.is_empty());
     }
 
     /// The CLI value wins over a YAML underlay, like every other module param.

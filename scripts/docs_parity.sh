@@ -69,6 +69,7 @@ OWNERSHIP = {
         "--host", "--port", "--user", "--password", "--database", "--sslmode",
         "--admin", "--overwrite", "--extension-version", "--hot-backup",
         "--audit-jobs", "--verify-jobs", "--maintenance-work-mem", "--work-mem",
+        "--omit-column", "--accept-omitted-columns",
     ],
     "04-mongodb.md": [
         "--host", "--port", "--user", "--password", "--database",

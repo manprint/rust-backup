@@ -145,6 +145,31 @@ jobs:
           MAJOR: ${{ matrix.major }}
         run: bash e2e/postgres_no_temp_files.sh "$MAJOR"
 
+  postgres-omit-columns:
+    name: PostgreSQL omitted columns (${{ matrix.major }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        # 10: the oldest supported catalog; 17: a current one.
+        major: ["10", "17"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/release
+          key: ${{ runner.os }}-${{ runner.arch }}-e2e-pg-omit-${{ hashFiles('Cargo.lock') }}
+      - env:
+          MAJOR: ${{ matrix.major }}
+        run: bash e2e/postgres_omit_columns.sh "$MAJOR"
+
   postgres-hot-backup:
     name: PostgreSQL hot backup under writes
     runs-on: ubuntu-24.04

@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+- **PostgreSQL: copy without some columns (`--omit-column`,
+  `--accept-omitted-columns`).**
+  - **Source.** A column named `[database.]schema.table.column` is read as
+    `NULL`, so its values never leave the host. A test environment can then
+    take production without, for example, Odoo's document bodies
+    (`muk_dms_file.content_binary`).
+    - The table's plan item becomes a `partial_table`. It names each omitted
+      column with the values and bytes that stay behind, measured in one scan
+      that does not read TOAST.
+    - An entry that names no column of the plan omits nothing, and the log
+      says so.
+    - Analysis refuses a column it cannot omit and names the reason: one that
+      is NOT NULL, generated, or in a partitioned table, or that an index,
+      constraint, materialized view, generated column or sequence depends
+      on.
+  - **Destination.** It accepts such a plan only with
+    `--accept-omitted-columns`; without it the preflight refuses, `--yes` or
+    not. A destination before 1.8.0 refuses the plan at preflight
+    (`unknown postgres item kind partial_table`). Nothing is written in
+    either case.
+  - **Verification.** The read-back reads the restored column as stored, and a
+    count proves that no row holds a value in it. Each column is reported as a
+    `deviation:` of `RESTORE VERIFIED`, on both peers.
+  - **Immutability audit.** Unchanged: it still reads every column.
+  - **Read-only guard.** The function allowlist gains `sum`, `pg_column_size`
+    and `pg_describe_object`.
+  - New e2e test: `postgres_omit_columns.sh`, run in CI on PostgreSQL 10 and 17.
+
 - **A destination's refusal of a plan it cannot read is no longer lost.** It
   was sent and the process exited at once, so the source could see the plan
   stream end without an answer (`expected PlanAck, got None`) instead of the

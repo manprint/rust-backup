@@ -383,6 +383,66 @@ and row counts add up and the framing is counted once (`RowSet::merge`), giving
 exactly the commitment of one read of the whole table. A part missing or read
 twice changes rows, bytes and digest, and fails the item.
 
+## Omitted columns (`omit_columns`)
+
+The source can leave columns behind (`--omit-column
+[database.]schema.table.column`, `omit.rs`). This is for a copy that does not
+need them, such as a test environment that has no use for production's
+document bodies.
+
+**What the source does.**
+- **Analysis.**
+  - Each named column is checked against the catalog.
+  - It is measured with one scan of its table:
+    `count(col), sum(pg_column_size(col))`. `pg_column_size` reads a value's
+    header, so out-of-line values are not fetched from TOAST, and an
+    aggregate without `GROUP BY` writes no temporary file.
+  - The table's item becomes a `partial_table`. Its meta lists every omitted
+    column with its non-NULL values and stored bytes, and its size estimate
+    drops by those bytes.
+- **Transfer.** The `COPY` reads `NULL AS "col"` in place of the column and
+  keeps the column list the destination loads with, so the values never
+  leave the source.
+- **Immutability audit.** It is built from the catalog, not from the plan, so
+  it still reads every column.
+- **An entry that matches no column** omits nothing and is logged.
+- **Only the named table.** A classic `INHERITS` parent is read `FROM ONLY`,
+  so omitting one of its columns does not omit it in its children: each child
+  is its own item and needs its own entry.
+- **Wrong peer.** `omit_columns` given to a destination is ignored with a
+  warning, since the source alone decides what it sends.
+
+**What can be omitted.** Analysis refuses, naming the reason, a column that:
+- is `NOT NULL`;
+- is generated;
+- belongs to a partitioned table or a partition;
+- has a `pg_depend` dependent: an index, a constraint, a materialized view's
+  rule, another column's generation expression, an owned sequence or
+  extended statistics.
+
+The restore would either fail on such a column or rebuild those objects from
+`NULL`s. Two dependents are ignored: the column's own default, unused since the
+source sends `NULL` explicitly, and a plain view's rule, since a plain view holds
+no data.
+
+**What the destination does.**
+- **Consent.** It accepts a `partial_table` only with `accept_omitted_columns`.
+  Without it the preflight check `omitted_columns` fails, and `stream_in`
+  checks the same before writing anything. An older destination does not know
+  the item kind and refuses the plan at preflight (`unknown postgres item
+  kind partial_table`).
+- **Read-back.** It reads the restored column as stored, not as `NULL AS`.
+  The row commitment therefore proves the column holds the `NULL`s that
+  arrived.
+- **NULL count.** `count(*) ... WHERE col IS NOT NULL` must be 0, so a source
+  that sent values it declared omitted fails verification instead of being
+  reported as having left them behind.
+- **Report.** Each column is one `deviation:` line, carrying the plan's value
+  count and size.
+
+The guard's function allowlist gained `sum`, `pg_column_size` and
+`pg_describe_object` for this. All three only read.
+
 ## Restore session settings (destination)
 
 Restore sessions — the read-write connections of the destination, never the
