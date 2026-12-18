@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.8.0
 
 - **PostgreSQL: copy without some columns (`--omit-column`,
   `--accept-omitted-columns`).**
