@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.9.1
 
 - **S3: a listing slow under its own load no longer fails the analysis.** A
   1.9.0 `run` with an S3 source (`--listing-only`, `--hot-backup`) failed

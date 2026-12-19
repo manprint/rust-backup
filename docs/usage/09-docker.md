@@ -36,11 +36,11 @@ Tag disponibili:
 |-----|-----------|
 | `latest` | ultimo commit del ramo `main` |
 | `dev` | ultimo commit del ramo `dev` |
-| `1.9.0`, `1.9` | rilascio corrispondente al tag `v1.9.0` (`1.9` segue l'ultimo 1.9.x) |
-| `v1.9.0` | il tag Git così com'è |
+| `1.9.1`, `1.9` | rilascio corrispondente al tag `v1.9.1` (`1.9` segue l'ultimo 1.9.x) |
+| `v1.9.1` | il tag Git così com'è |
 | `sha-<commit>` | build di un commit specifico |
 
-In produzione fissare una versione (`1.9.0`): `latest` e `dev` si spostano con
+In produzione fissare una versione (`1.9.1`): `latest` e `dev` si spostano con
 i rispettivi rami. Sorgente e destinazione devono girare la stessa release.
 
 ```bash
@@ -163,7 +163,7 @@ arbitrari. Entrambi i lati girano quindi come root, con le sole capability
 necessarie:
 
 ```bash
-IMAGE=ghcr.io/manprint/rust-backup:1.9.0
+IMAGE=ghcr.io/manprint/rust-backup:1.9.1
 SECRET=/etc/rust-backup/coordination.secret
 
 # sorgente: leggere tutto (DAC_READ_SEARCH) senza toccare l'atime (FOWNER)
