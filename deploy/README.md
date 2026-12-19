@@ -170,6 +170,24 @@ Il nome da scrivere è quello che la conferma mostra:
 
 Dettagli: [02 — Trasporto](../docs/usage/02-trasporto.md#conferma-delloverwrite---overwrite).
 
+### Ripristino best effort (pericoloso)
+
+Quando una copia verificata non è ottenibile (per esempio una destinazione
+PostgreSQL più vecchia della sorgente), in `<modulo>.env`:
+
+```bash
+RUST_BACKUP_DANGEROUS_SKIP_VERIFY=true
+```
+
+La destinazione ripristina tutto ciò che può, registra ogni fallimento e
+prosegue, non rimuove nulla di ciò che ha scritto e non rilegge niente: il
+modulo esce `0` con `status="unverified"` e un rapporto di ciò che è fallito.
+**Non è una copia certificata.** Le guardie (un database, una collection o un
+oggetto che esistono già, una root non vuota) rifiutano comunque il piano
+senza `RUST_BACKUP_OVERWRITE`. La sorgente non cambia: va bene la stessa di
+sempre, dalla 1.9.0. Dettagli:
+[Ripristino best effort](../docs/usage/README.md#ripristino-best-effort---dangerous-skip-verify).
+
 ## Esecuzione
 
 ```bash

@@ -194,6 +194,15 @@ pub struct PostgresParams {
     /// by hand or drop. Nothing else changes: the run still fails.
     #[serde(default)]
     pub keep_uncertified: bool,
+
+    /// Destination: restore best effort (`--dangerous-skip-verify`). Nothing
+    /// is read back. A statement, role change or table load the destination
+    /// refuses is recorded and the restore goes on with the next; nothing it
+    /// created is dropped, whatever happens. The run is reported NOT VERIFIED,
+    /// with every failure listed at its end. What `--overwrite` replaces is
+    /// still replaced only with `--overwrite`.
+    #[serde(default)]
+    pub dangerous_skip_verify: bool,
 }
 
 /// How to handle row-count drift in regenerated materialized views.
@@ -229,6 +238,7 @@ impl std::fmt::Debug for PostgresParams {
             .field("omit_columns", &self.omit_columns)
             .field("accept_omitted_columns", &self.accept_omitted_columns)
             .field("keep_uncertified", &self.keep_uncertified)
+            .field("dangerous_skip_verify", &self.dangerous_skip_verify)
             .finish()
     }
 }
@@ -308,6 +318,9 @@ impl BackupModule for Module {
             );
         }
         Ok(Box::new(PostgresDestination {
+            failures: pg_params
+                .dangerous_skip_verify
+                .then(rb_core::best_effort::Failures::new),
             params: pg_params,
             verify_jobs,
             created_databases: std::sync::Mutex::new(Vec::new()),
@@ -419,6 +432,8 @@ struct PostgresDestination {
     /// Per item, the row commitment of what arrived, taken while applying and
     /// held against the read-back in `verify`.
     row_sets: std::sync::Mutex<std::collections::BTreeMap<u32, rowset::RowSet>>,
+    /// The ledger of a best-effort restore (`--dangerous-skip-verify`).
+    failures: Option<rb_core::best_effort::Failures>,
 }
 
 #[async_trait]
@@ -437,12 +452,16 @@ impl Destination for PostgresDestination {
         self.params.hot_backup
     }
 
+    fn best_effort(&self) -> Option<rb_core::best_effort::Failures> {
+        self.failures.clone()
+    }
+
     fn overwrite_target(&self) -> Option<OverwriteTarget> {
         dest::overwrite_target(&self.params)
     }
 
     async fn stream_in(&self, plan: &BackupPlan, src: &mut dyn ChunkSource) -> Result<()> {
-        let rows = dest::stream_in(&self.params, plan, src).await?;
+        let rows = dest::stream_in(&self.params, plan, src, self.failures.as_ref()).await?;
         self.table_rows.store(rows.table_rows, Ordering::Relaxed);
         // Poisoning would mean a panic elsewhere; the verifier then finds no
         // commitment and fails closed, so the value is taken either way.
@@ -473,6 +492,11 @@ impl Destination for PostgresDestination {
     /// the source changed under us): what is on disk looks complete and is not
     /// certified, so it goes.
     async fn abandon(&self) {
+        // A best-effort restore removes nothing it wrote (the session never
+        // asks it to; refused here too).
+        if self.failures.is_some() {
+            return;
+        }
         let created = match self.created_databases.lock() {
             Ok(created) => created.clone(),
             Err(_) => return,
@@ -731,6 +755,7 @@ mod tests {
             omit_columns: Vec::new(),
             accept_omitted_columns: false,
             keep_uncertified: false,
+            dangerous_skip_verify: false,
         };
         let rendered = format!("{params:?}");
         assert!(!rendered.contains("hunter2"), "{rendered}");
@@ -767,6 +792,7 @@ mod tests {
             omit_columns: Vec::new(),
             accept_omitted_columns: false,
             keep_uncertified: false,
+            dangerous_skip_verify: false,
         })
     }
 

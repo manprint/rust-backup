@@ -128,7 +128,8 @@ enum Read {
         blake3: String,
     },
     /// A hot backup's file that could not be read as planned: removed,
-    /// replaced by something else, or resized since the walk.
+    /// replaced by something else, or resized since the walk; or, for a
+    /// destination that restores best effort, one that could not be read.
     Skip { item_id: u32, reason: String },
 }
 
@@ -176,10 +177,23 @@ pub(crate) async fn stream_out(
         });
     }
     let allow_atime_updates = params.allow_atime_updates;
+    let giving_up = GivingUp {
+        live,
+        // The destination restores best effort: a file that cannot be read is
+        // given up, not a failure of the run.
+        unreadable: sink.best_effort(),
+    };
     let (tx, mut rx) = tokio::sync::mpsc::channel(READ_AHEAD);
     let (spare_tx, spare_rx) = std::sync::mpsc::channel();
     let reader = tokio::task::spawn_blocking(move || {
-        read_files(&root, allow_atime_updates, live, &files, &tx, &spare_rx)
+        read_files(
+            &root,
+            allow_atime_updates,
+            giving_up,
+            &files,
+            &tx,
+            &spare_rx,
+        )
     });
     let sent = send_files(&mut rx, sink, &spare_tx).await;
     // A reader still ahead of a failed sink is blocked on the full channel;
@@ -226,19 +240,31 @@ async fn send_files(
     Ok(())
 }
 
+/// Which files the reader gives up instead of failing the run.
+#[derive(Clone, Copy)]
+struct GivingUp {
+    /// A hot backup's: a file removed, replaced or resized since the walk.
+    live: bool,
+    /// For a destination that restores best effort (`--dangerous-skip-verify`):
+    /// a file that cannot be opened or read. The tree is only read either way.
+    unreadable: bool,
+}
+
 /// The reader thread. Returns `Ok` when the async side hung up: that side
 /// carries the reason.
 fn read_files(
     root: &Path,
     allow_atime_updates: bool,
-    live: bool,
+    giving_up: GivingUp,
     files: &[Planned],
     tx: &tokio::sync::mpsc::Sender<Read>,
     spare: &std::sync::mpsc::Receiver<Vec<u8>>,
 ) -> Result<()> {
+    let live = giving_up.live;
     let mut tree = Tree::open(root, allow_atime_updates, Phase::Transfer)?;
     let mut unused = None;
-    // A hot backup's file that is no longer what its plan entry says.
+    // A file given up: no longer what its plan entry says (a hot backup), or
+    // unreadable (a best-effort destination).
     let skip = |file: &Planned, why: String| Read::Skip {
         item_id: file.item_id,
         reason: format!("file {:?} {why}", file.path),
@@ -251,6 +277,13 @@ fn read_files(
                     .blocking_send(skip(file, format!("changed: {error}")))
                     .is_err()
                 {
+                    return Ok(());
+                }
+                continue;
+            }
+            Err(unreadable) if giving_up.unreadable => {
+                let why = format!("could not be read: {}", unreadable.into_error());
+                if tx.blocking_send(skip(file, why)).is_err() {
                     return Ok(());
                 }
                 continue;
@@ -276,7 +309,18 @@ fn read_files(
                 .take()
                 .or_else(|| spare.try_recv().ok())
                 .unwrap_or_else(|| vec![0_u8; CHUNK_SIZE]);
-            let len = reader.fill(&mut buf)?;
+            let len = match reader.fill(&mut buf) {
+                Ok(len) => len,
+                Err(error) if giving_up.unreadable => {
+                    unused = Some(buf);
+                    let why = format!("could not be read past byte {offset}: {error}");
+                    if tx.blocking_send(skip(file, why)).is_err() {
+                        return Ok(());
+                    }
+                    continue 'files;
+                }
+                Err(error) => return Err(error),
+            };
             if len == 0 {
                 unused = Some(buf);
                 break;

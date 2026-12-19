@@ -147,6 +147,16 @@ source audit, timeout, or acknowledgement failures produce a non-zero exit and
 never print verified completion. See each module document for the exact
 restorable contract and its explicit exclusions.
 
+The one deliberate exception is asked for on the destination:
+`--dangerous-skip-verify` (every module) restores **best effort** when a
+certified copy cannot be had — an older PostgreSQL than the source, objects the
+destination refuses. Every failure is recorded and gone past, nothing the run
+wrote is removed, nothing is read back; both peers print `… COMPLETED — NOT
+VERIFIED` and a report of what failed, and exit `0` with `status="unverified"`.
+The source stays read-only and audited as in any other run, and what the
+destination already holds still refuses the plan without `--overwrite`
+([details](docs/usage/README.md#ripristino-best-effort---dangerous-skip-verify)).
+
 Before the transport opens, each side checks that its own backend is reachable
 with the configured parameters and fails at once (exit `7`) when it is not, so
 a wrong endpoint is not discovered only after the source has analyzed
@@ -180,6 +190,10 @@ is skipped — named, counted by both peers, not in the copy — instead of
 failing the run. Every item that is copied is verified as strictly as in a cold
 run ([`docs/IMMUTABILITY.md`](docs/IMMUTABILITY.md#hot-backup-the-one-opt-out)).
 A 1:1 copy still needs the application stopped and a cold run.
+
+`--dangerous-skip-verify` changes nothing here: it is the destination's alone,
+and the source is read-only and audited as in any other run
+([`docs/IMMUTABILITY.md`](docs/IMMUTABILITY.md#a-best-effort-destination---dangerous-skip-verify)).
 
 Give the source a least-privilege account anyway, so the *server* refuses a
 write even if this program were wrong:

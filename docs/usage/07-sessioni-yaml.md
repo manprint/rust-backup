@@ -91,6 +91,14 @@ targets:
       # postgres, mongodb, filesystem, solo sorgente: letture parallele
       # dell'audit di immutabilità (1..=64, default 4)
       audit_jobs: 4
+      # solo postgres, solo destinazione: tiene i database di un ripristino
+      # non certificato invece di eliminarli (l'esecuzione fallisce comunque)
+      keep_uncertified: false
+      # tutti i moduli, solo destinazione: PERICOLOSO — ripristino best effort,
+      # mai verificato: ogni fallimento è registrato e si prosegue, nulla di
+      # ciò che è scritto viene rimosso, un rapporto finale elenca i fallimenti;
+      # il target finisce "done, NOT VERIFIED" e conta come riuscito
+      dangerous_skip_verify: false
 
     auto_accept: false         # true = come --yes; ignorato sul lato sorgente
     # solo destinazione con overwrite: true — come --confirm-overwrite: il nome
@@ -179,7 +187,11 @@ Gli stati possibili sono:
 - `PLAN READY, waiting for the destination`
 - `running (<fase>)`
 - `done (verified)`
+- `done, NOT VERIFIED (--dangerous-skip-verify: see its report)`: ripristino
+  best effort arrivato alla fine; conta come riuscito (non fa scattare
+  `fail_fast`), ma non è una copia certificata
 - `FAILED (see its error)`
+- `not started (fail_fast: an earlier target failed)`
 
 Se `parallel_targets` è minore del numero di target sorgente, all'avvio compare
 un `WARN`: i piani non possono essere tutti pronti nello stesso momento, perché

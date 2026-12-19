@@ -319,6 +319,9 @@ impl RowSetVerifier {
             constraints_not_valid: 0,
             deviations: Vec::new(),
             items_skipped: self.evidence.skipped.len() as u64,
+            unverified: false,
+            failures: 0,
+            failure_lines: Vec::new(),
         })
     }
 

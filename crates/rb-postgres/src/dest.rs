@@ -22,11 +22,12 @@ use rb_core::module::OverwriteTarget;
 use rb_core::plan::{human_bytes, BackupPlan, Preflight};
 use rb_core::progress::Stage;
 
-use crate::ddl::{build_cluster_ddl, create_database, quote_ident, quote_qualified};
+use crate::ddl::{build_cluster_ddl_tolerating, create_database, quote_ident, quote_qualified};
 use crate::model::PgPlanPayload;
 use crate::rowset::{RowSet, RowSetHasher};
 use crate::source::{ItemMeta, DATA_ITEM_KINDS};
 use crate::{ExtensionVersionPolicy, MatviewCountMismatch, PgConnection, PostgresParams};
+use rb_core::best_effort::{tolerate, Failures};
 
 /// Facts gathered from the destination needed to assess the plan.
 #[derive(Debug, Clone, Default)]
@@ -154,7 +155,9 @@ pub fn assess(
         } else {
             format!("'{}' already exists (use --overwrite to replace)", db.name)
         };
-        pf = pf.check(format!("database:{}", db.name), ok, detail);
+        // A guard: a database the destination holds is replaced only with
+        // `--overwrite`, best effort or not.
+        pf = pf.guard(format!("database:{}", db.name), ok, detail);
 
         match create_database(db, probe.dest_major) {
             Ok(_) => {
@@ -360,10 +363,16 @@ fn assess_roles(
 /// autocommit. Per-database apply is autocommit too in this phase; wrapping each
 /// database in a transaction is a documented refinement. Verified end-to-end by
 /// the postgres e2e (live restore is not runnable in a DB-less CI).
+///
+/// A best-effort restore (`failures`, `--dangerous-skip-verify`) records every
+/// statement, role change and table load the server refuses and goes on with
+/// the next; it never drops what it created. Only a connection that is gone,
+/// or a broken stream, still ends it.
 pub async fn stream_in(
     params: &PostgresParams,
     plan: &BackupPlan,
     src: &mut dyn ChunkSource,
+    failures: Option<&Failures>,
 ) -> Result<RestoredRows> {
     let payload: PgPlanPayload = serde_json::from_value(plan.payload.clone())
         .map_err(|e| BackupError::phase(Phase::Apply, format!("bad plan payload: {e}")))?;
@@ -379,19 +388,37 @@ pub async fn stream_in(
     // run cluster DDL from a database that is not itself being replaced.
     let bootstrap = restore_bootstrap_database(params, &payload);
     let boot = PgConnection::connect(params, &bootstrap).await?;
-    let ddl = build_cluster_ddl(&payload, boot.server_major, params.extension_version)?;
+    let ddl = build_cluster_ddl_tolerating(
+        &payload,
+        boot.server_major,
+        params.extension_version,
+        failures,
+    )?;
     // Roles are cluster-wide: those the destination already has — its own
     // bootstrap superuser first of all — are given the source's state, except
     // what would leave the cluster unusable (`roles.rs`).
     let existing_roles =
         crate::roles::probe(&boot.client, &payload, boot.server_major, Phase::Apply).await?;
-    let role_plan = crate::roles::reconcile(&payload, &existing_roles)?;
-    let kept_roles =
-        crate::roles::apply(&boot.client, &payload, &existing_roles, role_plan).await?;
-    run_statements(&boot.client, &ddl.tablespaces).await?;
+    let kept_roles = match tolerate(
+        failures,
+        || "roles".to_string(),
+        crate::roles::reconcile(&payload, &existing_roles),
+    )? {
+        Some(role_plan) => {
+            crate::roles::apply(&boot.client, &payload, &existing_roles, role_plan, failures)
+                .await?
+        }
+        None => Vec::new(),
+    };
+    run_statements_tolerating(&boot.client, &ddl.tablespaces, failures).await?;
     if params.overwrite {
         for database in &payload.databases {
-            drop_database_for_overwrite(&boot.client, &database.name).await?;
+            let dropped = drop_database_for_overwrite(&boot.client, &database.name).await;
+            tolerate(
+                failures,
+                || format!("replace database {}", quote_ident(&database.name)),
+                dropped,
+            )?;
         }
     }
 
@@ -403,13 +430,19 @@ pub async fn stream_in(
     // reconnecting is precisely what a dying destination cannot do.
     let preexisting = existing_target_databases(&boot.client, &payload).await?;
     let outcome = async {
-        run_statements(&boot.client, &ddl.databases).await?;
-        let rows = restore_databases(params, &ddl, &payload, plan, src).await?;
+        run_statements_tolerating(&boot.client, &ddl.databases, failures).await?;
+        let rows = restore_databases(params, &ddl, &payload, plan, src, failures).await?;
         make_durable(&boot.client).await;
         Ok(rows)
     }
     .await;
     match outcome {
+        // A best-effort restore keeps whatever it got to.
+        Err(error) if failures.is_some() => Err(error),
+        Ok(mut rows) if failures.is_some() => {
+            rows.kept_roles = kept_roles;
+            Ok(rows)
+        }
         Err(error) => {
             remove_partially_restored(
                 &boot.client,
@@ -550,26 +583,65 @@ async fn restore_databases(
     payload: &PgPlanPayload,
     plan: &BackupPlan,
     src: &mut dyn ChunkSource,
+    failures: Option<&Failures>,
 ) -> Result<RestoredRows> {
     // 2. Per-database structure; keep each connection for the data load.
     let mut conns: HashMap<String, PgConnection> = HashMap::new();
     for dbddl in &ddl.per_database {
-        let conn = PgConnection::connect(params, &dbddl.name).await?;
+        // A database a best-effort restore could not create cannot be
+        // connected to: recorded, and its tables' loads with it.
+        let connected = PgConnection::connect(params, &dbddl.name).await;
+        let Some(conn) = tolerate(
+            failures,
+            || {
+                format!(
+                    "connect to database {} (none of its objects or tables is restored)",
+                    quote_ident(&dbddl.name)
+                )
+            },
+            connected,
+        )?
+        else {
+            continue;
+        };
         let split = dbddl.after_extensions.min(dbddl.pre_data.len());
-        run_statements(&conn.client, &dbddl.pre_data[..split]).await?;
+        run_statements_tolerating(&conn.client, &dbddl.pre_data[..split], failures).await?;
         if let Some(database) = payload.databases.iter().find(|db| db.name == dbddl.name) {
             let same_major = conn.server_major == payload.server_major;
-            reapply_extension_functions(&conn.client, conn.server_major, database, same_major)
-                .await?;
+            let reapplied =
+                reapply_extension_functions(&conn.client, conn.server_major, database, same_major)
+                    .await;
+            if tolerate(
+                failures,
+                || {
+                    format!(
+                        "extension functions of database {}",
+                        quote_ident(&dbddl.name)
+                    )
+                },
+                reapplied,
+            )?
+            .is_none()
+            {
+                // Whatever the failure left open: the next statement must
+                // not run in an aborted transaction.
+                let _ = conn.client.batch_execute("ROLLBACK").await;
+            }
         }
-        run_statements(&conn.client, &dbddl.pre_data[split..]).await?;
+        run_statements_tolerating(&conn.client, &dbddl.pre_data[split..], failures).await?;
         conns.insert(dbddl.name.clone(), conn);
     }
 
     // 3. Bulk data: one linear pass over the chunk stream, each item routed to a
     //    COPY … FROM STDIN on its database connection.
     let metas = item_metas(plan)?;
-    let (table_rows, row_sets) = apply_data(&conns, &metas, src).await?;
+    let (table_rows, row_sets) = match failures {
+        None => apply_data(&conns, &metas, src).await?,
+        Some(failures) => (
+            apply_data_best_effort(params, &mut conns, &metas, src, failures).await?,
+            BTreeMap::new(),
+        ),
+    };
 
     // 4. Per-database post_data. Index builds and constraint validation run
     //    here, after the last byte arrived, and can take longer than the load
@@ -587,12 +659,20 @@ async fn restore_databases(
     for dbddl in &ddl.per_database {
         if let Some(conn) = conns.get(&dbddl.name) {
             for stmt in &dbddl.post_data {
-                run_statements(&conn.client, std::slice::from_ref(stmt)).await?;
+                run_statements_tolerating(&conn.client, std::slice::from_ref(stmt), failures)
+                    .await?;
                 if let Some(progress) = &progress {
                     progress.work_step();
                 }
             }
         }
+    }
+    // A best-effort restore checks nothing, materialized views included.
+    if failures.is_some() {
+        return Ok(RestoredRows {
+            table_rows,
+            ..RestoredRows::default()
+        });
     }
     if let Some(progress) = &progress {
         progress.set_detail("counting the rows of refreshed materialized views");
@@ -2111,20 +2191,263 @@ fn pre_copy_sql(meta: &ItemMeta) -> Option<String> {
 /// through here: the destination may already have them, and `roles::apply`
 /// reconciles those instead of failing on them.
 async fn run_statements(client: &Client, stmts: &[String]) -> Result<()> {
+    run_statements_tolerating(client, stmts, None).await
+}
+
+/// [`run_statements`]; a best-effort restore (`failures`) records each
+/// statement the server refuses and runs the next. A connection that is gone
+/// still fails it: nothing after it could run.
+async fn run_statements_tolerating(
+    client: &Client,
+    stmts: &[String],
+    failures: Option<&Failures>,
+) -> Result<()> {
     for stmt in stmts {
-        if let Err(error) = client.batch_execute(stmt).await {
-            return Err(BackupError::phase_src(
-                Phase::Apply,
+        let Err(error) = client.batch_execute(stmt).await else {
+            continue;
+        };
+        match failures {
+            Some(failures) if refused(&error) => failures.record(
                 format!("apply DDL: {stmt}"),
-                error,
-            ));
+                crate::connect::describe_pg_error(&error),
+            ),
+            _ => {
+                return Err(BackupError::phase_src(
+                    Phase::Apply,
+                    format!("apply DDL: {stmt}"),
+                    error,
+                ))
+            }
         }
     }
     Ok(())
 }
 
+/// Whether the server refused one statement and the session is still usable
+/// — not a connection that is gone, nor a broken protocol.
+fn refused(error: &tokio_postgres::Error) -> bool {
+    error.as_db_error().is_some() && !error.is_closed()
+}
+
+/// [`apply_data`] for a best-effort restore: a table the destination cannot
+/// load — no such table, no connection to its database, a row the server
+/// refuses, a row count that differs — is recorded and the stream goes on
+/// with the next table. Whatever a refused `COPY` had loaded is rolled back
+/// by the server; nothing else is removed. Rows are not hashed: nothing is
+/// read back. A database connection that is lost, or left out of step by a
+/// `COPY` refused before it started, is opened again. Returns the rows
+/// written.
+async fn apply_data_best_effort(
+    params: &PostgresParams,
+    conns: &mut HashMap<String, PgConnection>,
+    metas: &HashMap<u32, ItemMeta>,
+    src: &mut dyn ChunkSource,
+    failures: &Failures,
+) -> Result<u64> {
+    let mut rows_total: u64 = 0;
+    loop {
+        let (item_id, first) = match src.next().await? {
+            ChunkEvent::End => break,
+            // Recorded by the session: the source gave it up.
+            ChunkEvent::ItemSkipped { .. } | ChunkEvent::ItemEnd { .. } => continue,
+            chunk @ ChunkEvent::Chunk { item_id, .. } => (item_id, chunk),
+        };
+        let mut events = rb_core::channel::ItemEvents::new(src, item_id);
+        let mut refused_at_start = false;
+        let loaded = load_item(
+            conns,
+            metas,
+            item_id,
+            first,
+            &mut events,
+            &mut refused_at_start,
+        )
+        .await;
+        let error = match loaded {
+            Ok(rows) => {
+                rows_total = rows_total.saturating_add(rows);
+                continue;
+            }
+            Err(error) => error,
+        };
+        // Nothing further can arrive once the stream itself failed.
+        if events.channel_failed() {
+            return Err(error);
+        }
+        let name = metas.get(&item_id).map_or_else(
+            || format!("item {item_id}"),
+            |meta| format!("table {}", quote_qualified(&meta.schema, &meta.table)),
+        );
+        failures.record_error(name, &error);
+        if !events.discard_rest().await {
+            return Err(error);
+        }
+        let Some(database) = metas.get(&item_id).map(|meta| meta.database.as_str()) else {
+            continue;
+        };
+        let lost = conns
+            .get(database)
+            .is_some_and(|conn| conn.client.is_closed());
+        if refused_at_start || lost {
+            reconnect(params, conns, database, failures).await;
+        }
+    }
+    Ok(rows_total)
+}
+
+/// Open `database`'s connection again for a best-effort restore. A `COPY`
+/// the server refuses before it starts leaves the client out of step with
+/// the server (the extended-protocol `Sync` it sent with the statement is
+/// answered twice), and the next statement on it fails as "connection
+/// closed": the connection is replaced, not reused. One that cannot be
+/// opened is recorded, and the database's remaining tables are recorded as
+/// they arrive.
+async fn reconnect(
+    params: &PostgresParams,
+    conns: &mut HashMap<String, PgConnection>,
+    database: &str,
+    failures: &Failures,
+) {
+    drop(conns.remove(database));
+    match PgConnection::connect(params, database).await {
+        Ok(conn) => {
+            // What the database's own pre_data set on the connection it
+            // replaces.
+            if let Err(error) = conn
+                .client
+                .batch_execute("SET check_function_bodies = false")
+                .await
+            {
+                failures.record_error(
+                    format!(
+                        "reopen the connection to database {}",
+                        quote_ident(database)
+                    ),
+                    &error,
+                );
+            }
+            conns.insert(database.to_string(), conn);
+        }
+        Err(error) => failures.record_error(
+            format!(
+                "reopen the connection to database {} (its remaining tables, indexes, \
+                 constraints and grants are not restored)",
+                quote_ident(database)
+            ),
+            &error,
+        ),
+    }
+}
+
+/// Load one table, starting at its `first` chunk, through `COPY … FROM STDIN`.
+/// Returns the rows written. An error leaves the rest of the item unread;
+/// `refused_at_start` says the server refused the `COPY` itself, which leaves
+/// the connection out of step (see [`reconnect`]).
+async fn load_item(
+    conns: &HashMap<String, PgConnection>,
+    metas: &HashMap<u32, ItemMeta>,
+    item_id: u32,
+    first: ChunkEvent,
+    events: &mut rb_core::channel::ItemEvents<'_>,
+    refused_at_start: &mut bool,
+) -> Result<u64> {
+    let meta = metas.get(&item_id).ok_or_else(|| {
+        BackupError::phase(Phase::Apply, format!("data for unknown item {item_id}"))
+    })?;
+    let conn = conns.get(&meta.database).ok_or_else(|| {
+        BackupError::phase(
+            Phase::Apply,
+            format!("no connection to database '{}'", meta.database),
+        )
+    })?;
+    if let Some(sql) = pre_copy_sql(meta) {
+        conn.client
+            .batch_execute(&sql)
+            .await
+            .map_err(|e| BackupError::phase_src(Phase::Apply, format!("pre-copy: {sql}"), e))?;
+    }
+    // A table whose CREATE TABLE the destination refused, or a column it
+    // lacks, is found by a plain query first: refused there, it says why in
+    // the server's own words, and the connection stays in step.
+    conn.client
+        .batch_execute(&probe_sql(meta))
+        .await
+        .map_err(|e| {
+            BackupError::phase_src(
+                Phase::Apply,
+                "the table is not on the destination as the plan has it",
+                e,
+            )
+        })?;
+    let sql = copy_in_sql(meta);
+    let sink = match conn.client.copy_in::<_, Bytes>(&sql).await {
+        Ok(sink) => sink,
+        Err(e) => {
+            *refused_at_start = true;
+            return Err(BackupError::phase_src(
+                Phase::Apply,
+                format!("copy_in {}.{}", meta.schema, meta.table),
+                e,
+            ));
+        }
+    };
+    let mut sink = Box::pin(sink);
+    let mut event = first;
+    loop {
+        match event {
+            ChunkEvent::Chunk { data, .. } => {
+                sink.send(Bytes::from(data))
+                    .await
+                    .map_err(|e| BackupError::phase_src(Phase::Apply, "copy_in send", e))?;
+            }
+            ChunkEvent::ItemEnd { .. } => break,
+            ChunkEvent::ItemSkipped { reason, .. } => {
+                // Dropping the sink unfinished aborts the COPY.
+                return Err(BackupError::phase(
+                    Phase::Apply,
+                    format!("given up by the source mid-table: {reason}"),
+                ));
+            }
+            ChunkEvent::End => {
+                return Err(BackupError::phase(
+                    Phase::Apply,
+                    "the stream ended before the table did",
+                ))
+            }
+        }
+        if events.ended() {
+            break;
+        }
+        event = events.next().await?;
+    }
+    let rows = sink
+        .as_mut()
+        .finish()
+        .await
+        .map_err(|e| BackupError::phase_src(Phase::Apply, "copy_in finish", e))?;
+    check_expected_rows(
+        &format!("{}.{}", meta.schema, meta.table),
+        meta.expected_rows,
+        rows,
+    )?;
+    Ok(rows)
+}
+
 /// `COPY … FROM STDIN (FORMAT binary)` mirroring the source's `COPY … TO STDOUT`,
 /// so the binary stream loads back verbatim.
+/// A query that reads nothing from `meta`'s table and fails as its `COPY`
+/// would if the table, or one of its columns, is not there.
+fn probe_sql(meta: &ItemMeta) -> String {
+    let qual = quote_qualified(&meta.schema, &meta.table);
+    let cols = meta
+        .columns
+        .iter()
+        .map(|c| quote_ident(c))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("SELECT {cols} FROM ONLY {qual} LIMIT 0")
+}
+
 fn copy_in_sql(meta: &ItemMeta) -> String {
     let qual = quote_qualified(&meta.schema, &meta.table);
     if meta.columns.is_empty() {
@@ -2331,6 +2654,7 @@ mod tests {
             omit_columns: Vec::new(),
             accept_omitted_columns: false,
             keep_uncertified: false,
+            dangerous_skip_verify: false,
             host: "localhost".into(),
             port: 5432,
             user: "postgres".into(),
@@ -3371,6 +3695,53 @@ mod tests {
             allowed.ok,
             "--overwrite must allow restoring over existing db"
         );
+    }
+
+    /// A best-effort restore goes past a failed check, never past a guard:
+    /// an existing database is replaced only with `--overwrite`.
+    #[test]
+    fn an_existing_database_is_a_guard_and_other_checks_are_not() {
+        let payload = crate::model::test_fixture();
+        let mut p = probe(16, true, true, true);
+        p.existing_databases.insert("appdb".to_string());
+        let blocked = assess(&payload, &p, false, 0, ExtensionVersionPolicy::Source);
+        assert!(
+            blocked.overridable_failures().is_none(),
+            "an existing database is never gone past: {blocked:?}"
+        );
+
+        // An older destination fails a check a best-effort restore goes past.
+        let older = probe(payload.server_major - 1, true, true, true);
+        let preflight = assess(&payload, &older, false, 0, ExtensionVersionPolicy::Source);
+        assert!(!preflight.ok);
+        let overridable = preflight.overridable_failures().expect("no guard failed");
+        assert!(
+            overridable
+                .iter()
+                .any(|check| check.name == "server_version"),
+            "{overridable:?}"
+        );
+    }
+
+    /// The best-effort DDL records what it cannot render instead of refusing
+    /// the restore; without a ledger the same payload is refused.
+    #[test]
+    fn best_effort_ddl_records_an_older_destination_and_goes_on() {
+        let payload = crate::model::test_fixture();
+        let older = payload.server_major - 1;
+        crate::ddl::build_cluster_ddl(&payload, older, ExtensionVersionPolicy::Source)
+            .expect_err("refused without a ledger");
+        let failures = Failures::new();
+        let ddl = build_cluster_ddl_tolerating(
+            &payload,
+            older,
+            ExtensionVersionPolicy::Source,
+            Some(&failures),
+        )
+        .expect("best effort goes on");
+        assert_eq!(failures.total(), 1);
+        assert!(failures.since(0).1[0].contains("server version"));
+        assert_eq!(ddl.per_database.len(), payload.databases.len());
     }
 
     #[test]

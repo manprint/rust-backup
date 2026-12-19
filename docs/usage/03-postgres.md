@@ -76,6 +76,7 @@ RUST_BACKUP_PASSWORD="$DEST_PG_PASSWORD" rust-backup postgres destination \
 | `--omit-column <[db.]schema.tabella.colonna>` | `RUST_BACKUP_OMIT_COLUMN` | nessuna | sorgente | copia la colonna come `NULL`: i suoi valori restano sulla sorgente. Ripetibile, o più colonne separate da virgola. Vedi [Copiare senza alcune colonne](#copiare-senza-alcune-colonne---omit-column) |
 | `--accept-omitted-columns[=bool]` | `RUST_BACKUP_ACCEPT_OMITTED_COLUMNS` | falso | destinazione | accetta un piano in cui la sorgente ha omesso delle colonne: vengono ripristinate `NULL` e riportate come `deviation:`. Senza, il preflight rifiuta il piano, anche con `--yes` |
 | `--keep-uncertified[=bool]` | `RUST_BACKUP_KEEP_UNCERTIFIED` | falso | destinazione | se il ripristino non viene certificato (verifica fallita, sorgente cambiata, trasferimento interrotto) **non** elimina i database che aveva creato: restano, ciascuno nominato in una riga `ERROR`, e l'esecuzione fallisce comunque. Vedi [Ripristino non certificato](#ripristino-non-certificato---keep-uncertified) |
+| `--dangerous-skip-verify[=bool]` | `RUST_BACKUP_DANGEROUS_SKIP_VERIFY` | falso | destinazione | **pericoloso**: ripristino *best effort*, mai verificato. Ogni istruzione, tabella o controllo di preflight che fallisce viene registrato e il ripristino prosegue; nulla di ciò che ha scritto viene rimosso; alla fine un rapporto elenca cosa è fallito, exit `0` con `status="unverified"`. La sorgente resta in sola lettura e sottoposta all'audit. Vedi [Ripristino best effort](#ripristino-best-effort---dangerous-skip-verify) |
 | `-P sslrootcert=<file.pem>` | — | nessuno | entrambi | CA privata per `require`/`verify-ca`/`verify-full` |
 | `-P allow_unsupported_objects=true` | — | falso | sorgente | accetta una copia *consapevolmente parziale* di un cluster che contiene oggetti non riproducibili (vedi sotto) |
 
@@ -835,6 +836,63 @@ rust-backup postgres destination --to coord:7835 --channel pg --host pg-dest.int
 ```
 
 Il flag riguarda solo la destinazione; la sorgente non cambia comportamento.
+
+## Ripristino best effort (`--dangerous-skip-verify`)
+
+Con `--dangerous-skip-verify` (o `dangerous_skip_verify: true` nel YAML) la
+destinazione ripristina tutto ciò che il server accetta e registra il resto,
+senza fermarsi e senza rileggere nulla. Le regole comuni a tutti i moduli —
+guardie, esito, rapporto, compatibilità — sono in
+[Ripristino best effort](README.md#ripristino-best-effort---dangerous-skip-verify).
+È la strada per una destinazione che non può ricevere una copia certificata,
+per esempio un **server più vecchio della sorgente**:
+
+```bash
+# sorgente PostgreSQL 16, destinazione PostgreSQL 13
+RUST_BACKUP_PASSWORD=… rust-backup postgres destination --to coord:7835 --channel pg \
+  --host pg13.internal --user postgres --admin --yes --dangerous-skip-verify
+```
+
+Cosa succede, passo per passo:
+
+- **Preflight.** I controlli falliti — versione del server più vecchia, una
+  versione di estensione che la destinazione non ha, un locale che non può
+  ricreare — vengono registrati (`preflight check server_version: …`) e il
+  ripristino prosegue. La guardia `database:<nome>` no: un database che esiste
+  già rifiuta il piano (exit `3`) a meno di `--overwrite`, che lo ricrea come
+  sempre.
+- **Ruoli e struttura.** Ogni istruzione (ruoli, tablespace, database, schemi,
+  tipi, tabelle, funzioni, proprietà, privilegi) va da sola: quella che il
+  server rifiuta è registrata con il suo testo e l'errore (`apply DDL: CREATE
+  TABLE … : ERROR 42704: type "int4multirange" does not exist`) e si passa alla
+  successiva. Gli oggetti che dipendono da uno rifiutato falliscono a loro
+  volta e vengono registrati uno per uno. Un database che non può essere
+  creato è registrato una volta (`connect to database … (none of its objects or
+  tables is restored)`), con tutto ciò che conteneva.
+- **Dati.** Prima del `COPY` ogni tabella viene cercata sulla destinazione con
+  le colonne del piano; se non c'è (non è stata creata, o è diversa) è
+  registrata (`table "public"."ranges": … the table is not on the destination
+  as the plan has it`) e il suo flusso scartato. Un `COPY` che il server
+  rifiuta a metà (una riga che viola un vincolo, un valore che il tipo non
+  accetta) viene annullato **dal server**: quella tabella resta vuota, è
+  registrata, e il caricamento passa alla successiva. Una connessione che il
+  rifiuto lascia inutilizzabile, o che cade, viene riaperta; se non si riapre,
+  è registrato che le tabelle rimanenti di quel database non vengono caricate.
+- **Indici, vincoli, viste materializzate.** Ogni istruzione della fase
+  `finalize:` va da sola come quelle della struttura: un indice o un vincolo
+  che non si costruisce (per esempio `UNIQUE NULLS NOT DISTINCT` su un server
+  prima del 15) è registrato e gli altri vengono costruiti.
+- **Nessuna rilettura.** Le righe non vengono contate né confrontate, le viste
+  materializzate non vengono contate, il catalogo non viene riletto: nella
+  riga finale non ci sono `rows verified:` né `deviation:`.
+- **Nulla viene rimosso.** I database creati dalla corsa restano, a fine corsa,
+  dopo un errore e su interruzione; `--keep-uncertified` non serve. Quanto i
+  dati di una tabella fossero completi lo dice solo il rapporto.
+
+Cosa resta escluso anche in best effort: la sorgente (solo letture, audit come
+sempre), e ciò che l'analisi della sorgente rifiuta (vedi
+[Oggetti che fanno fallire l'analisi](#oggetti-che-fanno-fallire-lanalisi-di-proposito)):
+quello si decide prima che esista un piano.
 
 ## TLS verso PostgreSQL
 

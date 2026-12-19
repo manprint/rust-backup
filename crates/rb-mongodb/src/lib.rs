@@ -88,6 +88,14 @@ pub struct MongoDbParams {
     /// destination accepts such a plan only with it.
     #[serde(default)]
     pub hot_backup: bool,
+
+    /// Destination: restore best effort (`--dangerous-skip-verify`). Nothing
+    /// is read back. A collection, document, batch or index the destination
+    /// refuses is recorded and the restore goes on; nothing it created is
+    /// dropped, whatever happens. TTL indexes are built right after the load.
+    /// The run is reported NOT VERIFIED, with every failure listed at its end.
+    #[serde(default)]
+    pub dangerous_skip_verify: bool,
 }
 
 fn default_mongo_host() -> String {
@@ -115,6 +123,7 @@ impl std::fmt::Debug for MongoDbParams {
             .field("overwrite", &self.overwrite)
             .field("audit_jobs", &self.audit_jobs)
             .field("hot_backup", &self.hot_backup)
+            .field("dangerous_skip_verify", &self.dangerous_skip_verify)
             .finish()
     }
 }
@@ -168,6 +177,9 @@ impl BackupModule for Module {
     async fn open_destination(&self, params: &TargetParams) -> Result<Box<dyn Destination>> {
         let mongo_params: MongoDbParams = params.deserialize()?;
         Ok(Box::new(MongoDbDestination {
+            failures: mongo_params
+                .dangerous_skip_verify
+                .then(rb_core::best_effort::Failures::new),
             params: mongo_params,
             created: std::sync::Mutex::new(Vec::new()),
         }))
@@ -235,6 +247,8 @@ struct MongoDbDestination {
     /// Collections the load created, so a run that fails after the load can
     /// still remove exactly them (`abandon`).
     created: std::sync::Mutex<Vec<(String, String)>>,
+    /// The ledger of a best-effort restore (`--dangerous-skip-verify`).
+    failures: Option<rb_core::best_effort::Failures>,
 }
 
 #[async_trait]
@@ -249,6 +263,20 @@ impl Destination for MongoDbDestination {
         self.params.hot_backup
     }
 
+    fn best_effort(&self) -> Option<rb_core::best_effort::Failures> {
+        self.failures.clone()
+    }
+
+    /// Nothing is read back, so documents may start to expire at once.
+    async fn finish_unverified(&self, plan: &BackupPlan) -> Result<()> {
+        match &self.failures {
+            Some(failures) => {
+                dest::build_ttl_indexes_tolerating(&self.params, plan, failures).await
+            }
+            None => Ok(()),
+        }
+    }
+
     async fn validate(&self, plan: &BackupPlan) -> Result<Preflight> {
         dest::validate(&self.params, plan).await
     }
@@ -258,7 +286,7 @@ impl Destination for MongoDbDestination {
     }
 
     async fn stream_in(&self, plan: &BackupPlan, src: &mut dyn ChunkSource) -> Result<()> {
-        let created = dest::stream_in(&self.params, plan, src).await?;
+        let created = dest::stream_in(&self.params, plan, src, self.failures.as_ref()).await?;
         if let Ok(mut slot) = self.created.lock() {
             *slot = created;
         }
@@ -266,6 +294,11 @@ impl Destination for MongoDbDestination {
     }
 
     async fn abandon(&self) {
+        // A best-effort restore removes nothing it wrote (the session never
+        // asks it to; refused here too).
+        if self.failures.is_some() {
+            return;
+        }
         let created = match self.created.lock() {
             Ok(mut slot) => std::mem::take(&mut *slot),
             Err(_) => return,
@@ -322,6 +355,7 @@ mod tests {
             overwrite: false,
             audit_jobs: None,
             hot_backup: false,
+            dangerous_skip_verify: false,
             allow_skipped_namespaces: false,
         };
         assert_eq!(p.command_db(), "admin");
@@ -344,6 +378,7 @@ mod tests {
             overwrite: false,
             audit_jobs: None,
             hot_backup: false,
+            dangerous_skip_verify: false,
             allow_skipped_namespaces: false,
         };
         let rendered = format!("{params:?}");

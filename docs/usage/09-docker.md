@@ -134,9 +134,12 @@ docker compose up                  # i moduli di COMPOSE_PROFILES
 ```
 
 `docker compose up` esce con `0` anche quando un modulo fallisce: negli script
-usare `docker compose run --rm <modulo>`. La guida completa (TLS, privilegi,
-conferma dell'overwrite, errori frequenti) è in
-[deploy/README.md](../../deploy/README.md).
+usare `docker compose run --rm <modulo>`. Anche quel `0` va letto: con
+`RUST_BACKUP_DANGEROUS_SKIP_VERIFY=true` in `<modulo>.env` il ripristino è best
+effort e la copia **non è verificata** (`status="unverified"`; vedi
+[Ripristino best effort](README.md#ripristino-best-effort---dangerous-skip-verify)).
+La guida completa (TLS, privilegi, conferma dell'overwrite, ripristino best
+effort, errori frequenti) è in [deploy/README.md](../../deploy/README.md).
 
 ## Client in container: le tre cose da ricordare
 

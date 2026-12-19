@@ -25,6 +25,9 @@ pub enum TargetState {
     Queued,
     Running,
     Verified,
+    /// Restored best effort (`--dangerous-skip-verify`): ended, nothing
+    /// verified.
+    Unverified,
     Failed,
     /// Never started: an earlier target failed under `fail_fast`.
     NotStarted,
@@ -179,6 +182,9 @@ impl SessionBoard {
                 self.parallel_targets
             ),
             TargetState::Verified => "done (verified)".to_string(),
+            TargetState::Unverified => {
+                "done, NOT VERIFIED (--dangerous-skip-verify: see its report)".to_string()
+            }
             TargetState::Failed => "FAILED (see its error)".to_string(),
             TargetState::NotStarted => {
                 "not started (fail_fast: an earlier target failed)".to_string()

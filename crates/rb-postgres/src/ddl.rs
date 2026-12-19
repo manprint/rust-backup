@@ -885,21 +885,50 @@ pub fn build_cluster_ddl(
     destination_major: u32,
     extension_version: ExtensionVersionPolicy,
 ) -> Result<ClusterDdl> {
+    build_cluster_ddl_tolerating(payload, destination_major, extension_version, None)
+}
+
+/// [`build_cluster_ddl`]. A best-effort restore (`failures`) records what it
+/// cannot render — an older destination major, a database locale that major
+/// cannot recreate, a setting it cannot write — and leaves that statement
+/// out instead of refusing the restore: the rest still runs. A database whose
+/// object DDL cannot be rendered gets none; its tables' loads then fail, each
+/// recorded.
+pub fn build_cluster_ddl_tolerating(
+    payload: &PgPlanPayload,
+    destination_major: u32,
+    extension_version: ExtensionVersionPolicy,
+    failures: Option<&rb_core::best_effort::Failures>,
+) -> Result<ClusterDdl> {
     if destination_major < payload.server_major {
-        return Err(BackupError::phase(
+        let error = BackupError::phase(
             Phase::Apply,
             format!(
                 "destination PostgreSQL {destination_major} is older than source PostgreSQL {}",
                 payload.server_major
             ),
-        ));
+        );
+        match failures {
+            Some(failures) => failures.record_error("server version", &error),
+            None => return Err(error),
+        }
     }
+    let tolerate = |what: &dyn Fn() -> String, result: Result<Vec<String>>| match failures {
+        None => result,
+        Some(failures) => Ok(failures.tolerate(what(), result).unwrap_or_default()),
+    };
     let mut roles = Vec::new();
     for r in &payload.roles {
         roles.push(create_role(r));
     }
     for r in &payload.roles {
-        roles.extend(alter_role_settings(r)?);
+        // Never run as they are: the restore reconciles the roles through
+        // `roles::reconcile`, which reports a setting it cannot write itself.
+        match (alter_role_settings(r), failures) {
+            (Ok(settings), _) => roles.extend(settings),
+            (Err(error), None) => return Err(error),
+            (Err(_), Some(_)) => {}
+        }
     }
     for r in &payload.roles {
         if let Some(c) = &r.comment {
@@ -913,18 +942,40 @@ pub fn build_cluster_ddl(
 
     let mut databases = Vec::new();
     for d in &payload.databases {
-        databases.push(create_database(d, destination_major)?);
-        databases.extend(alter_database_settings(d)?);
+        databases.extend(tolerate(
+            &|| format!("CREATE DATABASE {}", quote_ident(&d.name)),
+            create_database(d, destination_major).map(|create| vec![create]),
+        )?);
+        databases.extend(tolerate(
+            &|| format!("settings of database {}", quote_ident(&d.name)),
+            alter_database_settings(d),
+        )?);
         if let Some(c) = &d.comment {
             databases.push(comment_on("DATABASE", &quote_ident(&d.name), c));
         }
     }
 
-    let per_database = payload
-        .databases
-        .iter()
-        .map(|database| build_database_ddl(database, destination_major, extension_version))
-        .collect::<Result<Vec<_>>>()?;
+    let mut per_database = Vec::with_capacity(payload.databases.len());
+    for database in &payload.databases {
+        match build_database_ddl(database, destination_major, extension_version) {
+            Ok(ddl) => per_database.push(ddl),
+            Err(error) => match failures {
+                None => return Err(error),
+                Some(failures) => {
+                    failures.record_error(
+                        format!("object DDL of database {}", quote_ident(&database.name)),
+                        &error,
+                    );
+                    per_database.push(DatabaseDdl {
+                        name: database.name.clone(),
+                        pre_data: Vec::new(),
+                        after_extensions: 0,
+                        post_data: Vec::new(),
+                    });
+                }
+            },
+        }
+    }
 
     Ok(ClusterDdl {
         roles,

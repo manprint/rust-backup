@@ -129,7 +129,8 @@ What still holds:
   — with `--overwrite` — an older copy at its key). Each skip is named in a
   warning on the source (the first 100; the rest at debug level), and both
   peers count them in the verification record (`items skipped: N`). A cold run
-  refuses an `ItemSkipped` frame: the skip exists only in a hot plan.
+  refuses an `ItemSkipped` frame: the skip exists only in a hot plan — or for
+  a best-effort destination ([below](#a-best-effort-destination---dangerous-skip-verify)).
 - **The read-back is as strict as a cold one for what was copied.** Every
   restored item is checked against the bytes and BLAKE3 digest the source read;
   only the skipped items are left out of the comparison.
@@ -152,6 +153,39 @@ S3 and MongoDB under writes), `a_hot_backup_skips_the_immutability_audit`,
 `a_hot_backup_skips_the_files_that_changed_under_it`,
 `a_hot_restore_holds_nothing_for_a_skipped_file`,
 `only_a_hot_backup_skips_and_only_a_changed_object`.
+
+## A best-effort destination (`--dangerous-skip-verify`)
+
+`--dangerous-skip-verify` gives up the *destination's* guarantees — the
+read-back, stopping at the first failure, removing an uncertified copy — and
+none of the source's. It is a destination parameter: a source given it ignores
+it and says so. The destination announces it in the plan exchange, and the
+source then:
+
+- opens, reads and refuses exactly as in any other run, through the same
+  read-only guards (the tables above): nothing about the flag reaches a code
+  path that could write;
+- **is audited as in any other run**: a cold run measures the fingerprint
+  before and after and fails with `SourceMutated` (exit `6`) on any drift — a
+  best-effort destination never hides a changed source; a hot plan skips the
+  audit for the hot-backup reason, not this one;
+- may give up an item it cannot read — an unreadable file in a hot walk, an
+  S3 object it cannot `GET` — with `ItemSkipped` instead of failing, because
+  the destination will record it rather than certify a copy without it. A
+  non-best-effort destination still refuses that frame in a cold plan, and the
+  source never sends it to one;
+- reports `BACKUP COMPLETED — NOT VERIFIED: source unchanged; …`, never
+  `VERIFIED`.
+
+A source older than 1.9.0 cannot announce that it knows the difference and
+would call the copy verified, so a best-effort destination refuses it before
+anything is written. Evidence: `best_effort_test.rs` (T-BEST1–8:
+`a_best_effort_restore_never_hides_a_changed_source`,
+`the_source_gives_up_an_item_only_for_a_best_effort_destination`,
+`a_best_effort_destination_refuses_a_source_that_would_call_it_verified`, …)
+and `e2e/dangerous_skip_verify.sh`, whose PostgreSQL, MongoDB and S3 cases
+prove from the server log or trace that the source saw only reads, and whose
+every case checks the source unchanged.
 
 ## Fingerprint contract
 

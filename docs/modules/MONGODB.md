@@ -159,6 +159,32 @@ cold run, against what the source sent. A collection dropped or renamed while
 its cursor reads it ends the run. The plan is `BackupMode::HotSnapshot`, which a
 destination restores only with its own `hot_backup`.
 
+## Best-effort restore (`dangerous_skip_verify`)
+
+`--dangerous-skip-verify` (destination only) restores what the server takes
+and records the rest; nothing is read back and nothing the run wrote is
+removed (`abandon` never runs, an interrupt drops nothing). The guards still
+refuse the plan: `namespaces` (a system namespace), `plan_items` (items that do
+not route to the plan's collections) and `collection:<db.coll>` (an existing
+collection, unless `--overwrite`). Every other failed check is recorded and the
+run goes on.
+
+- A collection the server will not create is recorded (`create collection
+  …`); its documents are still sent and land in an implicitly created
+  collection, or are refused.
+- Inserts stay ordered. A document the server refuses is recorded by its `_id`
+  (`document _id=10 into appdb.people: Document failed validation (121)`) and
+  the insert resumes after it in the same batch: one bad document costs only
+  itself. A batch refused as a whole is recorded as `insert into <ns>`.
+- A stream that no longer decodes is recorded as `collection <ns>`; the
+  batches already inserted stay and the rest of that collection is discarded.
+  A collection that ends in a truncated document keeps its whole documents.
+- Each index is built on its own and recorded when it fails; TTL indexes are
+  built in `finish_unverified`, after the data, as `verify` would have.
+
+The source is untouched: its audit and read-only role are as in any other run
+(`e2e/dangerous_skip_verify.sh mongodb`).
+
 ## Privileges
 
 The source needs read access to listed databases/collections and catalog commands

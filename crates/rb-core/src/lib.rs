@@ -22,6 +22,7 @@
 //! - **Backpressure** — chunk writes ride consumer-paced substream flow control
 //!   (see [`channel`]), balancing the producer/consumer bandwidth gap.
 
+pub mod best_effort;
 pub mod channel;
 pub mod config;
 pub mod error;

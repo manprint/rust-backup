@@ -366,6 +366,34 @@ pub trait Destination: Send + Sync {
         evidence: &RestoreEvidence,
     ) -> Result<VerificationReport>;
 
+    /// The ledger of a best-effort restore, when this destination was opened
+    /// with `dangerous_skip_verify` (`--dangerous-skip-verify`); `None`
+    /// otherwise, and always for a module that does not offer it (the
+    /// default).
+    ///
+    /// A destination that returns `Some` promises, for the whole run: it goes
+    /// on past every failure it can survive and records it here
+    /// ([`crate::best_effort::Failures::record`]); it never removes anything
+    /// to undo the run — not even what its `stream_in` wrote before an error
+    /// it could not survive; and only `--overwrite` deletes, as it always did.
+    /// The session then skips [`Destination::verify`], calls
+    /// [`Destination::finish_unverified`] instead, never calls
+    /// [`Destination::abandon`], goes past the failed preflight checks that
+    /// are not guards ([`crate::plan::Preflight::guard`]), and reports the copy
+    /// as NOT VERIFIED on both peers.
+    fn best_effort(&self) -> Option<crate::best_effort::Failures> {
+        None
+    }
+
+    /// What a best-effort restore still has to do where the read-back would
+    /// have run, because [`Destination::verify`] does it after reading back:
+    /// MongoDB builds its TTL indexes there. Called instead of `verify`, once
+    /// per plan; an error is recorded as a failure and the run goes on.
+    /// Default: nothing.
+    async fn finish_unverified(&self, _plan: &BackupPlan) -> Result<()> {
+        Ok(())
+    }
+
     /// The run failed *after* the payload was applied — read-back verification
     /// said no, or the source rejected the completion (it mutated under us).
     /// What the destination holds is then a complete-looking but uncertified

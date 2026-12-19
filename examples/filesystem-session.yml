@@ -27,4 +27,8 @@ targets:
     params:
       root: /srv/restored-data
       preserve_ownership: true
+      # DANGEROUS, destination only: restore best effort and verify nothing —
+      # every failure is recorded and gone past, nothing written is removed,
+      # the run ends NOT VERIFIED with a report (docs/usage/README.md).
+      #dangerous_skip_verify: true
     auto_accept: true

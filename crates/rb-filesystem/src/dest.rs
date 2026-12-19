@@ -9,6 +9,7 @@ use nix::fcntl::{AtFlags, OFlag, AT_FDCWD};
 use nix::sys::stat::{fchmodat, mknod, utimensat, FchmodatFlags, Mode, SFlag, UtimensatFlags};
 use nix::sys::time::TimeSpec;
 use nix::unistd::{fchownat, mkfifo, Gid, Uid};
+use rb_core::best_effort::Failures;
 use rb_core::channel::{ChunkEvent, ChunkSource};
 use rb_core::error::{BackupError, Phase, Result};
 use rb_core::module::OverwriteTarget;
@@ -188,7 +189,9 @@ pub(crate) fn validate_with(
             parent_ok,
             format!("{}", parent.display()),
         )
-        .check("destination-empty", empty_ok, empty_detail)
+        // A guard: what the root already holds is replaced only with
+        // `--overwrite`, best effort or not.
+        .guard("destination-empty", empty_ok, empty_detail)
         .check(
             "ownership",
             !ownership_needed || ownership_possible,
@@ -226,6 +229,7 @@ pub(crate) async fn stream_in(
     params: &FilesystemParams,
     plan: &BackupPlan,
     src: &mut dyn ChunkSource,
+    failures: Option<&Failures>,
 ) -> Result<()> {
     let payload = std::sync::Arc::new(payload(plan, Phase::Apply)?);
     let items = plan.items.clone();
@@ -234,6 +238,7 @@ pub(crate) async fn stream_in(
     let first = first_part(plan);
     let hot = plan.mode == BackupMode::HotSnapshot;
     let root_path = std::path::PathBuf::from(&params.root);
+    let ledger = failures.cloned();
     crate::blocking(Phase::Apply, move || {
         validate_entries(&prepared)?;
         validate_items(&items, &prepared)?;
@@ -245,7 +250,7 @@ pub(crate) async fn stream_in(
             }
             create_destination_root(root)?;
             open_context(root, &prepared)?;
-            return create_directories(root, &prepared);
+            return create_directories_with(root, &prepared, ledger.as_ref());
         }
         if !destination_is_empty(root)? {
             if !overwrite {
@@ -260,107 +265,79 @@ pub(crate) async fn stream_in(
             clear_destination_root(root)?;
         }
         create_destination_root(root)?;
-        create_directories(root, &prepared)
+        create_directories_with(root, &prepared, ledger.as_ref())
     })
     .await?;
     let root = Path::new(&params.root);
 
     let by_id: HashMap<_, _> = plan.items.iter().map(|item| (item.id, item)).collect();
     let mut active: Option<ActiveFile> = None;
-    // The files a hot backup's source gave up, by path.
+    // The files the source gave up, by path.
     let mut skipped: HashSet<String> = HashSet::new();
+    // A best-effort restore keeps what it wrote of a file it could not finish,
+    // and drops the rest of that file's events.
+    let keep = failures.is_some();
+    let mut broken: Option<u32> = None;
+    // The files a best-effort restore could not write, by path.
+    let mut unwritten: Vec<String> = Vec::new();
     loop {
-        match src.next().await? {
-            ChunkEvent::Chunk {
-                item_id,
-                offset,
-                data,
-            } => {
-                let item = by_id.get(&item_id).ok_or_else(|| {
-                    BackupError::phase(Phase::Apply, format!("unknown filesystem item {item_id}"))
-                })?;
-                if active.as_ref().map(|file| file.item_id) != Some(item_id) {
-                    if active.is_some() {
-                        return Err(BackupError::phase(
-                            Phase::Apply,
-                            "filesystem items arrived out of order",
-                        ));
-                    }
-                    active = Some(ActiveFile::open(root, item_id, &item.name)?);
-                }
-                let file = active.as_mut().ok_or_else(|| {
-                    BackupError::phase(Phase::Apply, "missing active filesystem item")
-                })?;
-                if offset != file.offset {
-                    return Err(BackupError::phase(
-                        Phase::Apply,
-                        format!("non-contiguous file chunk for {}", item.name),
-                    ));
-                }
-                file.file
-                    .write_all(&data)
-                    .map_err(|e| io_error(Phase::Apply, &file.path, e))?;
-                file.hasher.update(&data);
-                file.offset += data.len() as u64;
-            }
-            ChunkEvent::ItemEnd {
-                item_id,
-                total,
-                blake3,
-            } => {
-                let item = by_id.get(&item_id).ok_or_else(|| {
-                    BackupError::phase(Phase::Apply, format!("unknown filesystem item {item_id}"))
-                })?;
-                if active.is_none() {
-                    active = Some(ActiveFile::open(root, item_id, &item.name)?);
-                }
-                let complete = active.take().ok_or_else(|| {
-                    BackupError::phase(Phase::Apply, "missing active filesystem item")
-                })?;
-                if complete.item_id != item_id
-                    || complete.offset != total
-                    || complete.digest() != blake3
-                {
-                    return Err(BackupError::Integrity(format!(
-                        "filesystem item digest/length mismatch: {}",
-                        item.name
-                    )));
-                }
-                complete.commit();
-            }
-            // Only a hot backup's transport lets one through.
-            ChunkEvent::ItemSkipped { item_id, .. } => {
-                let item = by_id.get(&item_id).ok_or_else(|| {
-                    BackupError::phase(Phase::Apply, format!("unknown filesystem item {item_id}"))
-                })?;
-                match active.take() {
-                    // Dropping it uncommitted removes what was written of it.
-                    Some(file) if file.item_id == item_id => drop(file),
-                    Some(_) => {
-                        return Err(BackupError::phase(
-                            Phase::Apply,
-                            "filesystem items arrived out of order",
-                        ))
-                    }
-                    None => {}
-                }
-                skipped.insert(item.name.clone());
+        let event = src.next().await?;
+        let (item_id, ends) = match &event {
+            ChunkEvent::Chunk { item_id, .. } => (*item_id, false),
+            ChunkEvent::ItemEnd { item_id, .. } | ChunkEvent::ItemSkipped { item_id, .. } => {
+                (*item_id, true)
             }
             ChunkEvent::End => break,
+        };
+        if broken == Some(item_id) {
+            if ends {
+                broken = None;
+            }
+            continue;
+        }
+        let applied = apply_event(root, &by_id, &mut active, &mut skipped, event, keep);
+        let Err(error) = applied else { continue };
+        let Some(failures) = failures else {
+            return Err(error);
+        };
+        let name = by_id.get(&item_id).map_or("?", |item| item.name.as_str());
+        failures.record_error(format!("file {name}"), &error);
+        unwritten.push(name.to_string());
+        // Kept as far as it got: a best-effort file is never removed.
+        drop(active.take());
+        if !ends {
+            broken = Some(item_id);
         }
     }
-    if active.is_some() {
-        return Err(BackupError::phase(
+    if let Some(file) = active.take() {
+        let error = BackupError::phase(
             Phase::Apply,
             "filesystem stream ended before item completion",
-        ));
+        );
+        let Some(failures) = failures else {
+            return Err(error);
+        };
+        failures.record_error(format!("file {}", file.path.display()), &error);
+    }
+    // A file that failed before any of it was written is as absent as one the
+    // source gave up: its metadata is not applied, which would only record a
+    // second failure for it.
+    for name in unwritten {
+        let exists = at_root(root, &name, Phase::Apply)
+            .ok()
+            .and_then(|path| fs::symlink_metadata(path).ok())
+            .is_some();
+        if !exists {
+            skipped.insert(name);
+        }
     }
     let chown = params.preserve_ownership && has_cap_chown();
     let root_path = root.to_path_buf();
+    let ledger = failures.cloned();
     crate::blocking(Phase::Apply, move || {
-        // A hot backup restores what arrived: nothing for a skipped file, nor
-        // for the hard links to it.
-        let absent = if hot {
+        // A hot backup — or a best-effort restore — restores what arrived:
+        // nothing for a skipped file, nor for the hard links to it.
+        let absent = if hot || ledger.is_some() {
             absent_entries(&root_path, &payload, &skipped)
         } else {
             HashSet::new()
@@ -370,11 +347,118 @@ pub(crate) async fn stream_in(
         } else {
             std::sync::Arc::new(without(&payload, &absent))
         };
-        create_nodes(&root_path, &restored)?;
-        apply_metadata(&root_path, &restored, chown)?;
-        sync_destination(&root_path)
+        let ledger = ledger.as_ref();
+        create_nodes_with(&root_path, &restored, ledger)?;
+        apply_metadata_with(&root_path, &restored, chown, ledger)?;
+        settle(
+            ledger,
+            || "sync the destination".to_string(),
+            sync_destination(&root_path),
+        )
     })
     .await
+}
+
+/// `result`, or — a best-effort restore — `Ok` once its error is recorded as
+/// `what`.
+fn settle(
+    failures: Option<&Failures>,
+    what: impl FnOnce() -> String,
+    result: Result<()>,
+) -> Result<()> {
+    rb_core::best_effort::tolerate(failures, what, result).map(drop)
+}
+
+/// Apply one payload event to the file being restored.
+fn apply_event(
+    root: &Path,
+    by_id: &HashMap<u32, &rb_core::plan::PlanItem>,
+    active: &mut Option<ActiveFile>,
+    skipped: &mut HashSet<String>,
+    event: ChunkEvent,
+    keep: bool,
+) -> Result<()> {
+    match event {
+        ChunkEvent::Chunk {
+            item_id,
+            offset,
+            data,
+        } => {
+            let item = by_id.get(&item_id).ok_or_else(|| {
+                BackupError::phase(Phase::Apply, format!("unknown filesystem item {item_id}"))
+            })?;
+            if active.as_ref().map(|file| file.item_id) != Some(item_id) {
+                if active.is_some() {
+                    return Err(BackupError::phase(
+                        Phase::Apply,
+                        "filesystem items arrived out of order",
+                    ));
+                }
+                *active = Some(ActiveFile::open(root, item_id, &item.name)?.keeping(keep));
+            }
+            let file = active.as_mut().ok_or_else(|| {
+                BackupError::phase(Phase::Apply, "missing active filesystem item")
+            })?;
+            if offset != file.offset {
+                return Err(BackupError::phase(
+                    Phase::Apply,
+                    format!("non-contiguous file chunk for {}", item.name),
+                ));
+            }
+            file.file
+                .write_all(&data)
+                .map_err(|e| io_error(Phase::Apply, &file.path, e))?;
+            file.hasher.update(&data);
+            file.offset += data.len() as u64;
+        }
+        ChunkEvent::ItemEnd {
+            item_id,
+            total,
+            blake3,
+        } => {
+            let item = by_id.get(&item_id).ok_or_else(|| {
+                BackupError::phase(Phase::Apply, format!("unknown filesystem item {item_id}"))
+            })?;
+            if active.is_none() {
+                *active = Some(ActiveFile::open(root, item_id, &item.name)?.keeping(keep));
+            }
+            let complete = active.take().ok_or_else(|| {
+                BackupError::phase(Phase::Apply, "missing active filesystem item")
+            })?;
+            if complete.item_id != item_id
+                || complete.offset != total
+                || complete.digest() != blake3
+            {
+                return Err(BackupError::Integrity(format!(
+                    "filesystem item digest/length mismatch: {}",
+                    item.name
+                )));
+            }
+            complete.commit();
+        }
+        // Only a hot backup's transport, or a best-effort restore's, lets one
+        // through.
+        ChunkEvent::ItemSkipped { item_id, .. } => {
+            let item = by_id.get(&item_id).ok_or_else(|| {
+                BackupError::phase(Phase::Apply, format!("unknown filesystem item {item_id}"))
+            })?;
+            match active.take() {
+                // Dropping it uncommitted removes what was written of it —
+                // unless the restore is best effort, which keeps it.
+                Some(file) if file.item_id == item_id => drop(file),
+                Some(_) => {
+                    return Err(BackupError::phase(
+                        Phase::Apply,
+                        "filesystem items arrived out of order",
+                    ))
+                }
+                None => {}
+            }
+            skipped.insert(item.name.clone());
+        }
+        ChunkEvent::End => {}
+    }
+    Ok(())
 }
 
 /// The entries of a hot backup's `plan` its restore holds nothing for: the
@@ -824,6 +908,9 @@ pub(crate) struct ActiveFile {
     offset: u64,
     hasher: blake3::Hasher,
     committed: bool,
+    /// A best-effort restore (`--dangerous-skip-verify`): what was written of
+    /// the file stays, even when it is not committed.
+    keep: bool,
 }
 
 impl ActiveFile {
@@ -857,7 +944,14 @@ impl ActiveFile {
             offset: 0,
             hasher: blake3::Hasher::new(),
             committed: false,
+            keep: false,
         })
+    }
+
+    /// Keep what is written of the file even when it is not committed.
+    pub(crate) fn keeping(mut self, keep: bool) -> Self {
+        self.keep = keep;
+        self
     }
     fn digest(&self) -> String {
         self.hasher.finalize().to_hex().to_string()
@@ -870,7 +964,7 @@ impl ActiveFile {
 
 impl Drop for ActiveFile {
     fn drop(&mut self) {
-        if !self.committed {
+        if !self.committed && !self.keep {
             // The destination starts empty, so this path was created by this
             // restore.  Never leave a truncated file looking like committed
             // state after EOF, Abort, an integrity error, or ENOSPC.
@@ -953,11 +1047,23 @@ pub(crate) fn create_destination_root(root: &Path) -> Result<()> {
 /// Planned directories are created parent first: the plan's paths are sorted and
 /// every one of them is a canonical relative path, so a parent always precedes
 /// its children.
+#[cfg(test)]
 pub(crate) fn create_directories(root: &Path, plan: &FilesystemPlan) -> Result<()> {
+    create_directories_with(root, plan, None)
+}
+
+/// [`create_directories`]; a best-effort restore records a directory it
+/// cannot create and goes on.
+fn create_directories_with(
+    root: &Path,
+    plan: &FilesystemPlan,
+    failures: Option<&Failures>,
+) -> Result<()> {
     for entry in &plan.entries {
         if entry.kind == "dir" {
-            let path = at_root(root, &entry.path, Phase::Apply)?;
-            create_private_dir_all(root, &path)?;
+            let created = at_root(root, &entry.path, Phase::Apply)
+                .and_then(|path| create_private_dir_all(root, &path));
+            settle(failures, || format!("directory {}", entry.path), created)?;
         }
     }
     Ok(())
@@ -966,8 +1072,25 @@ pub(crate) fn create_directories(root: &Path, plan: &FilesystemPlan) -> Result<(
 /// Create everything that is not a directory and carries no data: symlinks,
 /// hardlinks, FIFOs and device nodes. Runs after the payload has landed, so a
 /// hardlink always finds the file it names.
-fn create_nodes(root: &Path, plan: &FilesystemPlan) -> Result<()> {
+fn create_nodes_with(
+    root: &Path,
+    plan: &FilesystemPlan,
+    failures: Option<&Failures>,
+) -> Result<()> {
     for entry in &plan.entries {
+        let created = create_node(root, entry);
+        settle(
+            failures,
+            || format!("{} {}", entry.kind, entry.path),
+            created,
+        )?;
+    }
+    Ok(())
+}
+
+/// Create one entry that is not a directory and carries no data.
+fn create_node(root: &Path, entry: &FilesystemEntry) -> Result<()> {
+    {
         let path = at_root(root, &entry.path, Phase::Apply)?;
         match entry.kind.as_str() {
             "symlink" => {
@@ -1039,7 +1162,12 @@ fn create_nodes(root: &Path, plan: &FilesystemPlan) -> Result<()> {
     Ok(())
 }
 
-fn apply_metadata(root: &Path, plan: &FilesystemPlan, chown: bool) -> Result<()> {
+fn apply_metadata_with(
+    root: &Path,
+    plan: &FilesystemPlan,
+    chown: bool,
+    failures: Option<&Failures>,
+) -> Result<()> {
     // Apply directories last so child creation cannot change their final mtime.
     // A segment's context directories — above its entries, restored by an
     // earlier segment — get theirs again: this segment's entries just moved it.
@@ -1049,6 +1177,15 @@ fn apply_metadata(root: &Path, plan: &FilesystemPlan, chown: bool) -> Result<()>
         if entry.kind == "hardlink" {
             continue;
         }
+        let applied = apply_entry_metadata(root, entry, chown);
+        settle(failures, || format!("metadata of {}", entry.path), applied)?;
+    }
+    Ok(())
+}
+
+/// Ownership, mode and modification time of one entry.
+fn apply_entry_metadata(root: &Path, entry: &FilesystemEntry, chown: bool) -> Result<()> {
+    {
         let path = at_root(root, &entry.path, Phase::Apply)?;
         if chown {
             fchownat(

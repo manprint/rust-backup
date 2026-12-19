@@ -119,6 +119,13 @@ pub enum ControlFrame {
         /// peers before 1.3.2, which read such a frame as a protocol error.
         #[serde(default)]
         decision_progress: bool,
+        /// The source takes a best-effort restore (`--dangerous-skip-verify`
+        /// on the destination): it reports the copy as NOT VERIFIED, never as
+        /// verified, and gives up an item it cannot read instead of failing
+        /// the run. False on peers before 1.9.0; a best-effort destination
+        /// refuses their plan, since they would call its copy verified.
+        #[serde(default)]
+        best_effort_restore: bool,
     },
     /// Destination → Source: accept/reject decision (async-accept mode).
     PlanAck {
@@ -136,6 +143,11 @@ pub enum ControlFrame {
         /// separate streams (the control stream is otherwise the data plane).
         #[serde(default)]
         peer_progress: bool,
+        /// The destination restores best effort (`--dangerous-skip-verify`):
+        /// nothing will be read back. Only ever true when the plan said the
+        /// source takes it (`best_effort_restore`).
+        #[serde(default)]
+        best_effort: bool,
     },
     /// Source → Destination: all items streamed; final whole-payload digest.
     Done { total_bytes: u64, blake3: String },

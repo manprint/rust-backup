@@ -72,7 +72,10 @@ applica, poi **rilegge dal backend** ciò che ha scritto e ricalcola i BLAKE3 pe
 oggetto e del payload completo. Solo quando la destinazione ha dimostrato la
 rilettura e la sorgente ha ridimostrato la propria immutabilità l'exit code è
 `0`. Qualsiasi altra cosa è un fallimento con exit code diverso da zero — mai
-un "backup parziale certificato".
+un "backup parziale certificato". L'unica eccezione la chiede esplicitamente
+l'operatore della destinazione con `--dangerous-skip-verify`: un ripristino
+*best effort*, mai verificato, che chiude con `0` e `status="unverified"`
+(vedi [Ripristino best effort](#ripristino-best-effort---dangerous-skip-verify)).
 
 ## I tre comandi e le due parti
 
@@ -104,6 +107,11 @@ Regole operative che valgono sempre:
   contati invece di far fallire la copia.
   Un'interruzione con `SIGINT`/`SIGTERM` chiude subito: quella corsa non
   certifica nulla, nemmeno l'immutabilità della sorgente.
+  `--dangerous-skip-verify` non cambia nulla di tutto questo: riguarda solo la
+  destinazione, e la sorgente resta in sola lettura e sottoposta all'audit.
+- **Solo `status="verified"` è una copia certificata.** Un exit code `0` con
+  `status="unverified"` (solo con `--dangerous-skip-verify`) dice che la corsa
+  è arrivata alla fine, non che la copia è completa né corretta.
 
 ## Precedenza della configurazione
 
@@ -141,7 +149,11 @@ vuoto.
 `SIGINT` (Ctrl-C) e `SIGTERM` interrompono in modo pulito: l'elemento in scrittura
 sulla destinazione viene rimosso (per postgres e mongodb: i database e le
 collection creati dal ripristino, con attesa massima di 30 s; un secondo segnale
-esce subito), nessuna riga `VERIFIED` viene stampata e il comando esce con errore. Sul lato
+esce subito), nessuna riga `VERIFIED` viene stampata e il comando esce con errore.
+Un ripristino best effort (`--dangerous-skip-verify`) si ferma allo stesso modo
+ma **non rimuove nulla** di ciò che ha scritto: lo dice nel messaggio finale
+(`removed nothing it wrote: the destination keeps an INCOMPLETE copy`) e stampa
+il rapporto dei fallimenti (`run STOPPED`). Sul lato
 sorgente l'esecuzione si chiude subito, senza ricalcolare l'impronta: una corsa
 interrotta non certifica l'immutabilità della sorgente. `SIGKILL` non lascia eseguire nessuna pulizia; in quel
 caso la destinazione "sporca" viene rifiutata alla corsa successiva (per il
@@ -166,12 +178,13 @@ termina con da quanto tempo vi si trova (`… 1m45s in this stage`):
 | `confirm:` | destinazione | il prompt di conferma è aperto (`Proceed with restore? [yes/no]`, o il nome della destinazione da scrivere per un overwrite): nessun'altra riga di avanzamento finché l'operatore non risponde, per non coprire la domanda. La sorgente intanto mostra `destination: confirm: …` |
 | `transfer:` | entrambi | `items 42/1462  878.80 KiB/~1.41 GiB  (0.1%)  25.11 KiB/s`: il totale con `~` è la **stima** del piano (PostgreSQL la calcola dalle dimensioni su disco, spesso maggiori del flusso reale), la velocità è quella degli ultimi 5 secondi. In un'esecuzione S3 a segmenti progressiva, prima dell'ultimo segmento i totali sono quelli noti finora e finiscono con `+` (`items 61234/100000+`), e il segmento è `[segment k/?]` |
 | `finalize:` | destinazione | lavoro dopo i dati, per i moduli che lo hanno: su PostgreSQL indici, vincoli e `REFRESH` delle viste materializzate, `step 120/7800` |
-| `verify:` | destinazione | rilettura di quanto scritto: prima il confronto del catalogo, poi `items 384/1462  170.45 MiB/1.03 GiB  (16.4%)` sui byte effettivi |
+| `verify:` | destinazione | rilettura di quanto scritto: prima il confronto del catalogo, poi `items 384/1462  170.45 MiB/1.03 GiB  (16.4%)` sui byte effettivi. Con `--dangerous-skip-verify` non c'è rilettura: la fase dura un istante |
 | `waiting:` | sorgente | payload inviato, in attesa del verdetto della destinazione; la riga riporta anche la fase della destinazione: `waiting: payload sent (2 items, 952.72 MiB), 7s in this stage; destination: verify: reading the restored tables back, items 0/2  619.00 MiB/952.72 MiB  (65.0%) …` |
 
 Alla fine della fase `transfer:` il totale stimato viene sostituito da quello
 reale. L'ultima riga dice `done:` (con la velocità media e la durata totale) o
-`failed during <fase> after <durata>: <motivo>`. L'etichetta di ogni riga nomina
+`failed during <fase> after <durata>: <motivo>`. Il campo `status=` vale
+`verified`, `unverified` (ripristino best effort arrivato alla fine) o `failed`. L'etichetta di ogni riga nomina
 modulo, ruolo e canale (`target_label=filesystem/Source channel=fiera-fs`).
 
 L'aggancio lascia una riga `INFO` per ogni passo, così un canale che non si
@@ -197,3 +210,115 @@ Un preflight fallito nomina i controlli falliti su **entrambi** i peer, per
 esempio sulla destinazione `preflight failed: database:synclinic: 'synclinic'
 already exists (use --overwrite to replace)` e sulla sorgente `plan rejected:
 destination preflight failed: database:synclinic: …`.
+
+## Ripristino best effort (`--dangerous-skip-verify`)
+
+> **Pericoloso.** La destinazione **non verifica nulla** e non si ferma sugli
+> errori: la copia può essere incompleta e incoerente, e nessuna riga lo
+> certifica. Serve quando una copia certificata non è ottenibile (una
+> destinazione più vecchia della sorgente, oggetti che la destinazione rifiuta,
+> permessi parziali) e una copia *il più completa possibile* vale più di
+> nessuna copia. Non è una modalità veloce di backup: per quella non esiste
+> scorciatoia alla verifica.
+
+`--dangerous-skip-verify[=bool]` (variabile `RUST_BACKUP_DANGEROUS_SKIP_VERIFY`,
+nel YAML `dangerous_skip_verify: true` fra i parametri della destinazione) vale
+per tutti e quattro i moduli ed è un parametro **della sola destinazione**: la
+decide chi riceve. Passato alla sorgente viene ignorato, con un `WARN` che lo
+dice.
+
+```bash
+rust-backup postgres destination --to coord:7835 --channel prod-pg \
+  --host 127.0.0.1 --user postgres --admin --yes --dangerous-skip-verify
+```
+
+| | Ripristino normale | Con `--dangerous-skip-verify` |
+|---|---|---|
+| Controllo di preflight fallito | rifiuta il piano (exit `3`) | registrato, il ripristino prosegue — tranne le *guardie* qui sotto |
+| Errore durante il ripristino (un'istruzione, un documento, un file, un oggetto che la destinazione rifiuta) | ferma il ripristino | registrato in una riga `ERROR`, il ripristino prosegue con il passo o l'elemento successivo |
+| Ripristino non certificato | i database, le collection e il file parziale creati dalla corsa vengono rimossi | **nulla** di ciò che la corsa ha scritto viene rimosso: né a fine corsa, né dopo un errore, né su interruzione |
+| Rilettura | la destinazione rilegge tutto e ricalcola i BLAKE3 | nessuna rilettura |
+| Esito | `RESTORE VERIFIED`, exit `0`, `status="verified"` | `RESTORE COMPLETED — NOT VERIFIED`, rapporto dei fallimenti, exit `0`, `status="unverified"` |
+
+Cosa **non** cambia:
+
+- **La sorgente.** Resta in sola lettura, con le stesse connessioni e gli stessi
+  privilegi, e viene sottoposta all'audit di immutabilità prima e dopo come in
+  ogni altra corsa: una sorgente cambiata chiude comunque con exit `6`. L'unica
+  concessione è verso un elemento che la sorgente non riesce a leggere (un file
+  illeggibile in un backup a caldo, un oggetto S3 sparito): invece di fermarsi lo
+  salta e lo dice, e la destinazione lo registra.
+- **Le guardie.** I controlli che proteggono ciò che la destinazione contiene
+  già rifiutano il piano anche in best effort, prima di scrivere un solo byte
+  (exit `3`): un database esistente (PostgreSQL), una collection esistente o un
+  namespace di sistema (MongoDB), una root non vuota (filesystem), un bucket
+  assente, una policy o un oggetto già presenti (S3). Solo `--overwrite`
+  (confermato) li autorizza, e cancella esattamente ciò che ha sempre
+  cancellato, prima del primo byte del payload.
+- **I fallimenti che impediscono di proseguire.** Il canale verso la sorgente
+  perso (sorgente caduta, rete), il backend di destinazione che non risponde più
+  (connessione persa dove il modulo non può riaprirla), l'interruzione
+  dell'operatore: la corsa si ferma con exit diverso da zero, stampa
+  `best-effort restore (--dangerous-skip-verify) STOPPED` e il rapporto con
+  `run STOPPED`, e **tiene** tutto ciò che ha scritto.
+
+Un piano a caldo (`--hot-backup` sulla sorgente) è accettato anche senza
+`--hot-backup` sulla destinazione: il ripristino è comunque best effort.
+
+### Cosa stampa
+
+Prima della conferma la destinazione elenca i controlli falliti con `(going on:
+--dangerous-skip-verify)` e avverte:
+
+```text
+WARN FAILED: destination major 13 vs source major 16 (need destination ≥ source) (going on: --dangerous-skip-verify) check=server_version
+WARN DANGEROUS: --dangerous-skip-verify: this restore is best effort. Each failure is recorded and gone past, nothing it writes is removed, nothing is read back, and the copy will be reported NOT VERIFIED; the source stays read only
+```
+
+Ogni fallimento compare subito in una riga `ERROR`, e di nuovo nel rapporto
+finale:
+
+```text
+ERROR best-effort restore (--dangerous-skip-verify), going on: apply DDL: CREATE TABLE "public"."ranges" (…): ERROR 42704: type "int4multirange" does not exist
+WARN RESTORE COMPLETED — NOT VERIFIED (--dangerous-skip-verify): restored best effort, nothing was read back items=4 bytes=4195868 skipped=0 failures=12
+==========================================================================
+  BEST-EFFORT RESTORE REPORT (--dangerous-skip-verify): run completed, NOT VERIFIED
+==========================================================================
+  12 failure(s) recorded; the restore went on past each of them, and kept
+  everything it wrote. What failed:
+     1. preflight check server_version: destination major 13 vs source major 16 (need destination ≥ source)
+     …
+     7. table "public"."ranges": [Apply] the table is not on the destination as the plan has it: …
+     …
+==========================================================================
+done: items 4/4  4.00 MiB/4.00 MiB  (100.0%)  10.02 MiB/s average, 0s in total  status="unverified"
+```
+
+La sorgente avverte all'inizio e riceve il rapporto della destinazione:
+
+```text
+WARN the destination restores best effort (--dangerous-skip-verify): it reads nothing back and goes on past every failure; the copy will NOT be verified. The source is read only, and audited as in any other run
+WARN BACKUP COMPLETED — NOT VERIFIED: source unchanged; the destination restored best effort (--dangerous-skip-verify) and read nothing back items=4 bytes=4195868 skipped=0 failures=12
+WARN failed: apply DDL: CREATE TABLE "public"."ranges" (…): ERROR 42704: type "int4multirange" does not exist
+done: items 4/4  4.00 MiB/4.00 MiB  (100.0%)  2.85 MiB/s average, 1s in total  status="unverified"
+```
+
+Il rapporto della destinazione elenca fino a 1000 fallimenti (gli altri sono
+contati, e ognuno ha avuto la sua riga `ERROR` quando è avvenuto); la sorgente
+ne riceve fino a 100. Cosa registra ciascun modulo: [PostgreSQL](03-postgres.md#ripristino-best-effort---dangerous-skip-verify),
+[MongoDB](04-mongodb.md#ripristino-best-effort---dangerous-skip-verify),
+[filesystem](05-filesystem.md#ripristino-best-effort---dangerous-skip-verify),
+[S3](06-s3.md#ripristino-best-effort---dangerous-skip-verify).
+
+### Compatibilità e sessioni
+
+- Serve una **sorgente 1.9.0 o successiva**: una più vecchia riporterebbe la
+  copia come verificata, e la destinazione rifiuta il piano (exit `4`: `this
+  destination restores best effort (--dangerous-skip-verify), which the source
+  does not support`). Una destinazione più vecchia non conosce il flag (exit
+  `2`).
+- In una sessione `rust-backup run` il target best effort arrivato alla fine
+  conta come riuscito (non scatta `fail_fast`) e il riepilogo lo mostra come
+  `done, NOT VERIFIED (--dangerous-skip-verify: see its report)`.
+- `--keep-uncertified` (PostgreSQL) non serve: in best effort nulla viene
+  rimosso comunque.

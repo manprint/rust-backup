@@ -25,8 +25,10 @@ pub struct RestoreEvidence {
     pub skipped: BTreeMap<u32, String>,
 }
 
-/// Proof returned to both CLIs after destination read-back succeeds.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Proof returned to both CLIs after destination read-back succeeds — or, from
+/// a best-effort restore (`--dangerous-skip-verify`), the account of a restore
+/// that read nothing back ([`VerificationReport::unverified`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerificationReport {
     pub items_verified: usize,
     pub bytes_verified: u64,
@@ -62,6 +64,20 @@ pub struct VerificationReport {
     /// session from the transport's evidence, never by a module.
     #[serde(default)]
     pub items_skipped: u64,
+    /// The destination restored best effort (`--dangerous-skip-verify`) and
+    /// read nothing back: `items_verified` and `bytes_verified` count what
+    /// arrived, not what was proved. Both peers say NOT VERIFIED. False in a
+    /// report from a peer before 1.9.0, which never restores this way.
+    #[serde(default)]
+    pub unverified: bool,
+    /// Failures the best-effort restore went on past
+    /// ([`crate::best_effort::Failures`]).
+    #[serde(default)]
+    pub failures: u64,
+    /// The first of them, one line each, at most
+    /// [`crate::best_effort::PEER_FAILURES`].
+    #[serde(default)]
+    pub failure_lines: Vec<String>,
 }
 
 impl VerificationReport {
@@ -111,10 +127,44 @@ impl VerificationReport {
             lines.push(format!("deviation: {deviation}"));
         }
         if self.items_skipped > 0 {
+            lines.push(if self.unverified {
+                format!(
+                    "items skipped: {} (the source gave them up — changed, removed or \
+                     unreadable — and sent nothing; not in the copy)",
+                    self.items_skipped
+                )
+            } else {
+                format!(
+                    "items skipped: {} (changed or removed on the online source before they could \
+                     be read whole; not in the copy)",
+                    self.items_skipped
+                )
+            });
+        }
+        if self.unverified {
             lines.push(format!(
-                "items skipped: {} (changed or removed on the online source before they could \
-                 be read whole; not in the copy)",
-                self.items_skipped
+                "failures: {} (best-effort restore, --dangerous-skip-verify: each was recorded \
+                 and the restore went on; nothing was read back)",
+                self.failures
+            ));
+        }
+        lines
+    }
+
+    /// The failures a best-effort restore listed, one line each, and how many
+    /// more there were: what the source prints under its closing record.
+    pub fn failure_report_lines(&self) -> Vec<String> {
+        let mut lines: Vec<String> = self
+            .failure_lines
+            .iter()
+            .map(|line| format!("failed: {line}"))
+            .collect();
+        let unlisted = self
+            .failures
+            .saturating_sub(self.failure_lines.len() as u64);
+        if unlisted > 0 {
+            lines.push(format!(
+                "failed: … and {unlisted} more, listed in the destination's report"
             ));
         }
         lines
@@ -145,6 +195,9 @@ pub fn run_report(segments: &[VerificationReport]) -> VerificationReport {
         constraints_not_valid: 0,
         deviations: Vec::new(),
         items_skipped: 0,
+        unverified: false,
+        failures: 0,
+        failure_lines: Vec::new(),
     };
     for (index, segment) in segments.iter().enumerate() {
         hasher.update(format!("{index}\t{}\n", segment.payload_blake3).as_bytes());
@@ -163,6 +216,13 @@ pub fn run_report(segments: &[VerificationReport]) -> VerificationReport {
             .constraints_not_valid
             .saturating_add(segment.constraints_not_valid);
         report.items_skipped = report.items_skipped.saturating_add(segment.items_skipped);
+        report.unverified |= segment.unverified;
+        report.failures = report.failures.saturating_add(segment.failures);
+        for line in &segment.failure_lines {
+            if report.failure_lines.len() < crate::best_effort::PEER_FAILURES {
+                report.failure_lines.push(line.clone());
+            }
+        }
         for deviation in &segment.deviations {
             if !report.deviations.contains(deviation) {
                 report.deviations.push(deviation.clone());
@@ -171,6 +231,11 @@ pub fn run_report(segments: &[VerificationReport]) -> VerificationReport {
     }
     report.payload_blake3 = hasher.finalize().to_hex().to_string();
     report.detail = match segments.last() {
+        Some(last) if report.unverified => format!(
+            "{} segments, none verified: {}",
+            segments.len(),
+            last.detail
+        ),
         Some(last) => format!(
             "{} segments, each verified: {}",
             segments.len(),
@@ -196,6 +261,31 @@ impl RestoreEvidence {
             constraints_not_valid: 0,
             deviations: Vec::new(),
             items_skipped: self.skipped.len() as u64,
+            unverified: false,
+            failures: 0,
+            failure_lines: Vec::new(),
+        }
+    }
+
+    /// The report of a best-effort restore (`--dangerous-skip-verify`) of the
+    /// plan this evidence is for: what arrived, nothing read back, and the
+    /// failures recorded while restoring it.
+    pub fn unverified_report(
+        &self,
+        failures: u64,
+        failure_lines: Vec<String>,
+    ) -> VerificationReport {
+        VerificationReport {
+            detail: format!(
+                "NOT VERIFIED (--dangerous-skip-verify): {} item(s) and {} byte(s) arrived and \
+                 were restored best effort; nothing was read back; {failures} failure(s)",
+                self.item_blake3.len(),
+                self.total_bytes
+            ),
+            unverified: true,
+            failures,
+            failure_lines,
+            ..self.report("")
         }
     }
 }
@@ -244,6 +334,9 @@ impl VerificationSink {
             constraints_not_valid: 0,
             deviations: Vec::new(),
             items_skipped: self.evidence.skipped.len() as u64,
+            unverified: false,
+            failures: 0,
+            failure_lines: Vec::new(),
         })
     }
 

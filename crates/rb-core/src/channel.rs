@@ -103,6 +103,14 @@ pub trait ChunkSink: Send {
     }
     /// Close the stream (no more items).
     async fn finish(&mut self) -> Result<()>;
+    /// Whether the destination restores best effort (`--dangerous-skip-verify`
+    /// on its side): a source module may then give up an item it cannot read
+    /// with [`ChunkSink::skip_item`] instead of failing the run. Reading is
+    /// all it does either way — the source is never written. False by
+    /// default, and in every other run.
+    fn best_effort(&self) -> bool {
+        false
+    }
 }
 
 /// Consumer side: modules pull backend bytes out of the channel.
@@ -225,8 +233,15 @@ pub struct StreamChunkSource<S: DuplexStream> {
     skipped_items: BTreeMap<u32, String>,
     /// Bytes received for items that were then skipped, and discarded.
     discarded_bytes: u64,
-    /// Whether the run is a hot backup, the only kind that may skip items.
+    /// Whether the run is a hot backup or a best-effort restore, the only
+    /// kinds that may skip items.
     allow_skips: bool,
+    /// A best-effort restore's ledger: a chunk or an item whose digest or
+    /// length does not match what the source declared is recorded there and
+    /// delivered as it arrived, instead of failing the run.
+    failures: Option<crate::best_effort::Failures>,
+    /// Items whose mismatch a best-effort restore already recorded.
+    tolerated_items: BTreeSet<u32>,
     /// Shared only by a multi-carrier session; bounds all carrier hashers, not
     /// N independent per-stream limits.
     session_hashers: Option<Arc<AtomicUsize>>,
@@ -243,6 +258,8 @@ impl<S: DuplexStream> StreamChunkSource<S> {
             skipped_items: BTreeMap::new(),
             discarded_bytes: 0,
             allow_skips: false,
+            failures: None,
+            tolerated_items: BTreeSet::new(),
             session_hashers: None,
         }
     }
@@ -253,9 +270,16 @@ impl<S: DuplexStream> StreamChunkSource<S> {
             ..Self::new(stream)
         }
     }
-    /// Accept [`DataFrame::ItemSkipped`]: only for a hot backup's plan.
+    /// Accept [`DataFrame::ItemSkipped`]: only for a hot backup's plan, or a
+    /// best-effort restore.
     pub fn allowing_skips(mut self, allow: bool) -> Self {
         self.allow_skips = allow;
+        self
+    }
+    /// A best-effort restore (`--dangerous-skip-verify`): record a digest or
+    /// length mismatch in `failures` and deliver the bytes as they arrived.
+    pub fn tolerating(mut self, failures: Option<crate::best_effort::Failures>) -> Self {
+        self.failures = failures;
         self
     }
     /// Items the source skipped, with its reasons.
@@ -265,6 +289,23 @@ impl<S: DuplexStream> StreamChunkSource<S> {
     /// Bytes received for skipped items and discarded.
     pub fn discarded_bytes(&self) -> u64 {
         self.discarded_bytes
+    }
+
+    /// `error`, unless a best-effort restore records it — once per item — and
+    /// goes on.
+    fn integrity(&mut self, item_id: u32, error: BackupError) -> Result<()> {
+        match &self.failures {
+            Some(failures) => {
+                if self.tolerated_items.insert(item_id) {
+                    failures.record(
+                        format!("item={item_id}"),
+                        format!("{error}; restored as it arrived"),
+                    );
+                }
+                Ok(())
+            }
+            None => Err(error),
+        }
     }
     /// Recover the underlying stream (e.g. to read a trailing control frame).
     pub fn into_inner(self) -> S {
@@ -394,9 +435,12 @@ impl<S: DuplexStream> ChunkSource for StreamChunkSource<S> {
                 wire::read_exact_idle(&mut self.stream, &mut data).await?;
                 let got = wire::blake3_hex(&data);
                 if got != blake3 {
-                    return Err(BackupError::Integrity(format!(
-                        "chunk item={item_id} offset={offset}: blake3 mismatch"
-                    )));
+                    self.integrity(
+                        item_id,
+                        BackupError::Integrity(format!(
+                            "chunk item={item_id} offset={offset}: blake3 mismatch"
+                        )),
+                    )?;
                 }
                 if !self.item_hashers.contains_key(&item_id) {
                     let too_many = if let Some(session_hashers) = &self.session_hashers {
@@ -444,22 +488,39 @@ impl<S: DuplexStream> ChunkSource for StreamChunkSource<S> {
                     }
                 }
                 let observed_total = self.item_totals.remove(&item_id).unwrap_or_default();
+                // A best-effort restore hands the module what arrived — its
+                // length and digest — so the module stores it as it is
+                // instead of failing it again; the run's commitment stays
+                // the source's, so the mismatch is not reported again at
+                // `Done`.
+                let mut delivered_total = total;
                 if observed_total != total {
-                    return Err(BackupError::phase(
-                        Phase::Verify,
-                        format!(
-                            "item={item_id}: ItemEnd.total={total} but delivered={observed_total}"
+                    self.integrity(
+                        item_id,
+                        BackupError::phase(
+                            Phase::Verify,
+                            format!(
+                                "item={item_id}: ItemEnd.total={total} but \
+                                 delivered={observed_total}"
+                            ),
                         ),
-                    ));
+                    )?;
+                    delivered_total = observed_total;
                 }
-                let got = hasher.finalize().to_hex().to_string();
-                if got != blake3 {
-                    return Err(BackupError::Integrity(format!(
-                        "item={item_id}: whole-item blake3 mismatch (declared {blake3}, computed {got})"
-                    )));
+                let computed = hasher.finalize().to_hex().to_string();
+                let mut delivered_digest = blake3.clone();
+                if computed != blake3 {
+                    self.integrity(
+                        item_id,
+                        BackupError::Integrity(format!(
+                            "item={item_id}: whole-item blake3 mismatch (declared {blake3}, \
+                             computed {computed})"
+                        )),
+                    )?;
+                    delivered_digest = computed;
                 }
                 if self.skipped_items.contains_key(&item_id)
-                    || self.completed_items.insert(item_id, got).is_some()
+                    || self.completed_items.insert(item_id, blake3).is_some()
                 {
                     return Err(BackupError::phase(
                         Phase::Verify,
@@ -471,8 +532,8 @@ impl<S: DuplexStream> ChunkSource for StreamChunkSource<S> {
                 }
                 Ok(ChunkEvent::ItemEnd {
                     item_id,
-                    total,
-                    blake3,
+                    total: delivered_total,
+                    blake3: delivered_digest,
                 })
             }
         }
@@ -594,12 +655,24 @@ impl MultiStreamChunkSource {
         })
     }
 
-    /// Accept skipped items on every carrier: only for a hot backup's plan.
+    /// Accept skipped items on every carrier: only for a hot backup's plan,
+    /// or a best-effort restore.
     pub fn allowing_skips(mut self, allow: bool) -> Self {
         self.streams = self
             .streams
             .into_iter()
             .map(|stream| stream.allowing_skips(allow))
+            .collect();
+        self
+    }
+
+    /// A best-effort restore on every carrier
+    /// ([`StreamChunkSource::tolerating`]).
+    pub fn tolerating(mut self, failures: Option<crate::best_effort::Failures>) -> Self {
+        self.streams = self
+            .streams
+            .into_iter()
+            .map(|stream| stream.tolerating(failures.clone()))
             .collect();
         self
     }
@@ -676,11 +749,14 @@ impl ChunkSource for MultiStreamChunkSource {
                             ),
                         ));
                     }
-                    if self
+                    // The source's digest, not what a best-effort carrier
+                    // delivered: the run's commitment is the source's.
+                    let declared = self.streams[carrier]
                         .completed_items
-                        .insert(item_id, blake3.clone())
-                        .is_some()
-                    {
+                        .get(&item_id)
+                        .cloned()
+                        .unwrap_or_else(|| blake3.clone());
+                    if self.completed_items.insert(item_id, declared).is_some() {
                         return Err(BackupError::phase(
                             Phase::Verify,
                             format!("item={item_id}: duplicate ItemEnd across carriers"),
@@ -727,6 +803,102 @@ impl ChunkSource for MultiStreamChunkSource {
     }
 }
 
+/// The events of one plan item, for a destination module that restores its
+/// items one at a time and, in a best-effort restore
+/// (`--dangerous-skip-verify`), goes on past an item it could not restore.
+///
+/// It passes the events through and remembers two things: whether the item's
+/// own end (`ItemEnd` or `ItemSkipped`) went by, and whether the channel
+/// itself failed. A module that gives up on the item mid-way calls
+/// [`ItemEvents::discard_rest`], so the next item starts at its first event.
+pub struct ItemEvents<'a> {
+    inner: &'a mut dyn ChunkSource,
+    item_id: u32,
+    ended: bool,
+    channel_failed: bool,
+}
+
+impl<'a> ItemEvents<'a> {
+    /// The events of `item_id`, read from `inner`.
+    pub fn new(inner: &'a mut dyn ChunkSource, item_id: u32) -> Self {
+        Self {
+            inner,
+            item_id,
+            ended: false,
+            channel_failed: false,
+        }
+    }
+
+    /// The item's end went by.
+    pub fn ended(&self) -> bool {
+        self.ended
+    }
+
+    /// The channel failed while this item was read: nothing further can be
+    /// restored.
+    pub fn channel_failed(&self) -> bool {
+        self.channel_failed
+    }
+
+    /// Read and drop what is left of the item, up to and including its end.
+    /// `false` when the channel failed — before, or while reading — or ended
+    /// without the item's end: nothing further can be restored, and the
+    /// module fails with its own error.
+    pub async fn discard_rest(&mut self) -> bool {
+        if self.channel_failed {
+            return false;
+        }
+        while !self.ended {
+            match self.inner.next().await {
+                Ok(
+                    ChunkEvent::ItemEnd { item_id, .. } | ChunkEvent::ItemSkipped { item_id, .. },
+                ) if item_id == self.item_id => {
+                    self.ended = true;
+                }
+                Ok(ChunkEvent::Chunk { item_id, .. }) if item_id == self.item_id => {}
+                Ok(other) => {
+                    tracing::error!(
+                        item = self.item_id,
+                        ?other,
+                        "the stream left item {} without its end",
+                        self.item_id
+                    );
+                    self.channel_failed = true;
+                    return false;
+                }
+                Err(error) => {
+                    tracing::error!(
+                        item = self.item_id,
+                        %error,
+                        "the channel failed while the rest of item {} was dropped",
+                        self.item_id
+                    );
+                    self.channel_failed = true;
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+#[async_trait]
+impl ChunkSource for ItemEvents<'_> {
+    async fn next(&mut self) -> Result<ChunkEvent> {
+        let event = self.inner.next().await;
+        match &event {
+            Ok(ChunkEvent::ItemEnd { item_id, .. } | ChunkEvent::ItemSkipped { item_id, .. })
+                if *item_id == self.item_id =>
+            {
+                self.ended = true;
+            }
+            Ok(_) => {}
+            Err(_) => self.channel_failed = true,
+        }
+        event
+    }
+}
+
 // --- Plan-exchange handshake (carried on the control substream) -------------
 
 /// Borrowing twin of [`ControlFrame::Plan`] for the sending side. It encodes to
@@ -740,6 +912,7 @@ enum OutgoingPlan<'a> {
         separate_data_streams: bool,
         peer_progress: bool,
         decision_progress: bool,
+        best_effort_restore: bool,
     },
 }
 
@@ -755,6 +928,7 @@ pub async fn send_plan<S: DuplexStream>(
         separate_data_streams: true,
         peer_progress: true,
         decision_progress: true,
+        best_effort_restore: true,
     };
     let body = wire::encode_frame(&frame, Phase::Connect)?;
     if body.len() > wire::PLAN_FRAME_LIMIT {
@@ -852,6 +1026,7 @@ fn received_plan(frame: Option<ControlFrame>) -> Result<ReceivedPlan> {
             separate_data_streams,
             peer_progress,
             decision_progress,
+            best_effort_restore,
         }) => {
             validate_plan_format(&p)?;
             validate_plan_bounds(&p)?;
@@ -861,6 +1036,7 @@ fn received_plan(frame: Option<ControlFrame>) -> Result<ReceivedPlan> {
                 separate_data_streams,
                 peer_progress,
                 decision_progress,
+                best_effort_restore,
             })
         }
         Some(ControlFrame::Abort { reason }) => Err(BackupError::PlanRejected(reason)),
@@ -950,6 +1126,9 @@ pub struct ReceivedPlan {
     /// The source takes `PeerProgress` frames before the `PlanAck` too, so
     /// the destination may keep the stream alive while its operator decides.
     pub decision_progress: bool,
+    /// The source takes a best-effort restore (`--dangerous-skip-verify`):
+    /// a peer of 1.9.0 or later.
+    pub best_effort_restore: bool,
 }
 
 /// What the source learns from an accepting `PlanAck`.
@@ -959,6 +1138,10 @@ pub struct AcceptedPlan {
     pub separate_data_streams: bool,
     /// The destination will send `PeerProgress` frames.
     pub peer_progress: bool,
+    /// The destination restores best effort (`--dangerous-skip-verify`):
+    /// nothing will be read back, and the source may give up an item it
+    /// cannot read.
+    pub best_effort: bool,
 }
 
 /// Validate allocations induced by an otherwise syntactically valid plan.
@@ -1009,6 +1192,7 @@ pub async fn send_ack<S: DuplexStream>(
     carriers: usize,
     separate_data_streams: bool,
     peer_progress: bool,
+    best_effort: bool,
 ) -> Result<()> {
     wire::send_frame(
         ctrl,
@@ -1018,6 +1202,7 @@ pub async fn send_ack<S: DuplexStream>(
             carriers: carriers.clamp(1, u32::MAX as usize) as u32,
             separate_data_streams,
             peer_progress,
+            best_effort,
         },
     )
     .await
@@ -1070,12 +1255,14 @@ fn accepted_plan(frame: Option<ControlFrame>) -> Result<AcceptedPlan> {
             carriers,
             separate_data_streams,
             peer_progress,
+            best_effort,
             ..
         }) => Ok(AcceptedPlan {
             carriers: carriers.max(1),
             // Only meaningful with the control stream free of payload.
             peer_progress: peer_progress && separate_data_streams,
             separate_data_streams,
+            best_effort,
         }),
         Some(ControlFrame::PlanAck { reason, .. }) => Err(BackupError::PlanRejected(reason)),
         other => Err(BackupError::phase(
@@ -1268,6 +1455,7 @@ mod tests {
                 separate_data_streams: true,
                 peer_progress: true,
                 decision_progress: true,
+                best_effort_restore: true,
             },
             Phase::Connect,
         )
@@ -1279,6 +1467,7 @@ mod tests {
                 separate_data_streams: true,
                 peer_progress: true,
                 decision_progress: true,
+                best_effort_restore: true,
             },
             Phase::Connect,
         )

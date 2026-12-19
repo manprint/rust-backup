@@ -18,6 +18,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::watch;
 use tracing::{error, info, warn};
 
+use crate::best_effort::Failures;
 use crate::channel::{
     self, ChunkEvent, ChunkSink, ChunkSource, DataChannel, MultiStreamChunkSink,
     MultiStreamChunkSource, StreamChunkSink, StreamChunkSource,
@@ -119,6 +120,27 @@ fn validate_completion_ack(frame: Option<ControlFrame>) -> Result<VerificationRe
         other => Err(BackupError::phase(
             Phase::Verify,
             format!("expected VerificationAck, got {other:?}"),
+        )),
+    }
+}
+
+/// The destination's report must be of the kind the plan exchange agreed on: a
+/// destination that restores best effort (`--dangerous-skip-verify`) reads
+/// nothing back and says so; any other proves its read-back. A report of the
+/// other kind is a peer that does not keep its word, and the source never
+/// calls such a copy verified.
+fn check_report_kind(report: VerificationReport, best_effort: bool) -> Result<VerificationReport> {
+    match (report.unverified, best_effort) {
+        (false, false) | (true, true) => Ok(report),
+        (true, false) => Err(BackupError::phase(
+            Phase::Verify,
+            "the destination reported a restore it did not read back, though it agreed to verify \
+             it",
+        )),
+        (false, true) => Err(BackupError::phase(
+            Phase::Verify,
+            "the destination agreed to restore best effort (--dangerous-skip-verify) but \
+             reported a verified copy",
         )),
     }
 }
@@ -552,14 +574,7 @@ async fn run_source_scoped(
     match outcome {
         Ok(outcome) => {
             progress.complete();
-            info!(
-                items = outcome.verification.items_verified,
-                bytes = outcome.verification.bytes_verified,
-                blake3 = %outcome.verification.payload_blake3,
-                detail = %outcome.verification.detail,
-                completion = verification_completion(&outcome.verification),
-                "BACKUP VERIFIED: source unchanged; destination read-back matches"
-            );
+            log_cold_backup_completed(&outcome.verification, None);
             Ok(outcome)
         }
         Err(run_error) => {
@@ -630,15 +645,7 @@ async fn run_segmented_source(
     match outcome {
         Ok(outcome) => {
             progress.complete();
-            info!(
-                items = outcome.verification.items_verified,
-                bytes = outcome.verification.bytes_verified,
-                blake3 = %outcome.verification.payload_blake3,
-                detail = %outcome.verification.detail,
-                completion = verification_completion(&outcome.verification),
-                segments = layout.segments,
-                "BACKUP VERIFIED: source unchanged; destination read-back matches"
-            );
+            log_cold_backup_completed(&outcome.verification, Some(layout.segments));
             Ok(outcome)
         }
         Err(run_error) => {
@@ -814,7 +821,17 @@ async fn segmented_source_run(
             },
         )
         .await?;
-        if hot {
+        if outcome.verification.unverified {
+            warn!(
+                items = outcome.verification.items_verified,
+                bytes = outcome.verification.bytes_verified,
+                skipped = outcome.verification.items_skipped,
+                failures = outcome.verification.failures,
+                "segment {} restored best effort by the destination (--dangerous-skip-verify): NOT \
+                 verified",
+                segment.position()
+            );
+        } else if hot {
             info!(
                 items = outcome.verification.items_verified,
                 bytes = outcome.verification.bytes_verified,
@@ -884,15 +901,7 @@ async fn run_progressive_source(
     match outcome {
         Ok(outcome) => {
             progress.complete();
-            info!(
-                items = outcome.verification.items_verified,
-                bytes = outcome.verification.bytes_verified,
-                blake3 = %outcome.verification.payload_blake3,
-                detail = %outcome.verification.detail,
-                completion = verification_completion(&outcome.verification),
-                segments = segments(&outcome),
-                "BACKUP VERIFIED: source unchanged; destination read-back matches"
-            );
+            log_cold_backup_completed(&outcome.verification, segments(&outcome));
             Ok(outcome)
         }
         Err(run_error) => {
@@ -1127,7 +1136,18 @@ async fn progressive_source_run(
             }
         };
         let outcome = outcome?;
-        if hot {
+        if outcome.verification.unverified {
+            warn!(
+                items = outcome.verification.items_verified,
+                bytes = outcome.verification.bytes_verified,
+                skipped = outcome.verification.items_skipped,
+                failures = outcome.verification.failures,
+                listed = cut.items_through,
+                "segment {} restored best effort by the destination (--dangerous-skip-verify): NOT \
+                 verified",
+                segment.position()
+            );
+        } else if hot {
             info!(
                 items = outcome.verification.items_verified,
                 bytes = outcome.verification.bytes_verified,
@@ -1225,8 +1245,59 @@ enum Prepared {
     Plan(Box<BackupPlan>),
 }
 
+/// The closing record of a cold backup on the source: its source audited
+/// unchanged, and the copy verified — or, from a destination that restored
+/// best effort, not.
+fn log_cold_backup_completed(report: &VerificationReport, segments: Option<u32>) {
+    if report.unverified {
+        log_best_effort_completed(report, segments, false);
+        return;
+    }
+    info!(
+        items = report.items_verified,
+        bytes = report.bytes_verified,
+        blake3 = %report.payload_blake3,
+        detail = %report.detail,
+        completion = verification_completion(report),
+        segments,
+        "BACKUP VERIFIED: source unchanged; destination read-back matches"
+    );
+}
+
+/// The closing record on the source of a run whose destination restored best
+/// effort (`--dangerous-skip-verify`): never "verified", and what the
+/// destination reported failing.
+fn log_best_effort_completed(report: &VerificationReport, segments: Option<u32>, hot: bool) {
+    warn!(
+        items = report.items_verified,
+        bytes = report.bytes_verified,
+        skipped = report.items_skipped,
+        failures = report.failures,
+        detail = %report.detail,
+        segments,
+        "{}",
+        if hot {
+            "BACKUP COMPLETED — NOT VERIFIED (hot backup): the destination restored best effort \
+             (--dangerous-skip-verify) and read nothing back; the online source was not audited"
+        } else {
+            "BACKUP COMPLETED — NOT VERIFIED: source unchanged; the destination restored best \
+             effort (--dangerous-skip-verify) and read nothing back"
+        }
+    );
+    for line in report.extra_lines() {
+        warn!("{line}");
+    }
+    for line in report.failure_report_lines() {
+        warn!("{line}");
+    }
+}
+
 /// The closing record of a hot backup on the source.
 fn log_hot_backup_verified(report: &VerificationReport, segments: Option<u32>) {
+    if report.unverified {
+        log_best_effort_completed(report, segments, true);
+        return;
+    }
     info!(
         items = report.items_verified,
         bytes = report.bytes_verified,
@@ -1402,6 +1473,18 @@ async fn source_run(
     .map_err(|error| older_destination_hint(error, &plan))?;
     let (peer_carriers, separate_data_streams) =
         (accepted.carriers, accepted.separate_data_streams);
+    if accepted.best_effort {
+        warn!(
+            "the destination restores best effort (--dangerous-skip-verify): it reads nothing \
+             back and goes on past every failure; the copy will NOT be verified. The source is \
+             read only{}",
+            if hot_plan {
+                " (a hot backup: not audited)"
+            } else {
+                ", and audited as in any other run"
+            }
+        );
+    }
     progress.set_stage(Stage::Transferring);
     let agreed_carriers = channel.carriers().min(peer_carriers as usize).max(1);
     if agreed_carriers != channel.carriers() {
@@ -1432,6 +1515,7 @@ async fn source_run(
                 control: stream,
                 carriers: agreed_carriers,
                 peer_progress: accepted.peer_progress,
+                best_effort: accepted.best_effort,
             },
         )
         .await;
@@ -1443,8 +1527,9 @@ async fn source_run(
     let bytes_before = progress.bytes();
     let mut stream_sink = StreamChunkSink::new_counted(stream, progress.clone());
     let (streamed, payload_digest) = {
-        let mut sink =
-            PacedSink::new(&mut stream_sink, max_rate).hot(plan.mode == BackupMode::HotSnapshot);
+        let mut sink = PacedSink::new(&mut stream_sink, max_rate)
+            .hot(plan.mode == BackupMode::HotSnapshot)
+            .best_effort_restore(accepted.best_effort);
         let result = match source.stream_out(&plan, &mut sink).await {
             Ok(()) => sink.finish().await,
             Err(e) => Err(e),
@@ -1493,7 +1578,8 @@ async fn source_run(
             "timed out waiting for destination completion acknowledgement",
         )
     })??;
-    let verification = validate_completion_ack(completion)?;
+    let verification =
+        check_report_kind(validate_completion_ack(completion)?, accepted.best_effort)?;
     if audit.audits() {
         progress.set_stage(Stage::Auditing);
     }
@@ -1518,6 +1604,8 @@ struct Negotiated {
     carriers: usize,
     /// The destination sends `PeerProgress` frames on `control`.
     peer_progress: bool,
+    /// The destination restores best effort (`--dangerous-skip-verify`).
+    best_effort: bool,
 }
 
 /// Source payload path for the negotiated separate-data layout. The plan/control
@@ -1535,6 +1623,7 @@ async fn source_stream_multi(
         control,
         carriers,
         peer_progress,
+        best_effort,
     } = negotiated;
     let mut streams = Vec::with_capacity(carriers);
     for index in 0..carriers {
@@ -1592,6 +1681,7 @@ async fn source_stream_multi(
     let (streamed, payload_digest) = {
         let mut sink = PacedSink::new(&mut data_sink, max_rate)
             .hot(plan.mode == BackupMode::HotSnapshot)
+            .best_effort_restore(best_effort)
             .with_abort_watch(&mut abort_rx);
         let result = match audit.source.stream_out(&plan, &mut sink).await {
             Ok(()) => sink.finish().await,
@@ -1663,7 +1753,7 @@ async fn source_stream_multi(
         )
     })?;
     let completion = completion?;
-    let verification = validate_completion_ack(completion)?;
+    let verification = check_report_kind(validate_completion_ack(completion)?, best_effort)?;
     if audit.audit.audits() {
         progress.set_stage(Stage::Auditing);
     }
@@ -1682,8 +1772,11 @@ struct PacedSink<'a> {
     started: Instant,
     sent: u64,
     completed_items: BTreeMap<u32, String>,
-    /// Whether the plan is a hot backup's, the only kind that may skip items.
+    /// Whether the plan is a hot backup's, which may skip items.
     hot: bool,
+    /// Whether the destination restores best effort (`--dangerous-skip-verify`),
+    /// which lets the source give up an item it cannot read.
+    best_effort: bool,
     skipped_items: usize,
     abort_watch: Option<&'a mut watch::Receiver<Option<String>>>,
     /// Where the transfer's time goes: reading the source, waiting for the
@@ -1703,6 +1796,7 @@ impl<'a> PacedSink<'a> {
             sent: 0,
             completed_items: BTreeMap::new(),
             hot: false,
+            best_effort: false,
             skipped_items: 0,
             abort_watch: None,
             clock: crate::timing::SourceClock::start(),
@@ -1717,6 +1811,12 @@ impl<'a> PacedSink<'a> {
     /// A hot backup's sink: the module may skip an item.
     fn hot(mut self, hot: bool) -> Self {
         self.hot = hot;
+        self
+    }
+    /// The destination restores best effort: the module may give up an item
+    /// it cannot read ([`ChunkSink::best_effort`]).
+    fn best_effort_restore(mut self, best_effort: bool) -> Self {
+        self.best_effort = best_effort;
         self
     }
     fn with_abort_watch(mut self, abort_watch: &'a mut watch::Receiver<Option<String>>) -> Self {
@@ -1828,10 +1928,14 @@ impl ChunkSink for PacedSink<'_> {
         self.completed_items.insert(item_id, blake3.to_string());
         Ok(())
     }
+    fn best_effort(&self) -> bool {
+        self.best_effort
+    }
     async fn skip_item(&mut self, item_id: u32, reason: &str) -> Result<()> {
-        // Only a hot backup gives up an item; anywhere else the module's
-        // reason is a failure of the run, as it always was.
-        if !self.hot {
+        // Only a hot backup, or a run whose destination restores best effort,
+        // gives up an item; anywhere else the module's reason is a failure of
+        // the run, as it always was.
+        if !self.hot && !self.best_effort {
             return Err(BackupError::phase(Phase::Transfer, reason.to_string()));
         }
         if self.completed_items.contains_key(&item_id) {
@@ -1859,14 +1963,19 @@ impl ChunkSink for PacedSink<'_> {
         }
         self.clock.channel(waiting.elapsed());
         self.skipped_items += 1;
-        if self.skipped_items <= SKIPS_NAMED {
-            warn!("hot backup: skipped, not in the copy: {reason}");
+        let kind = if self.hot {
+            "hot backup"
         } else {
-            tracing::debug!("hot backup: skipped, not in the copy: {reason}");
+            "best-effort restore (--dangerous-skip-verify)"
+        };
+        if self.skipped_items <= SKIPS_NAMED {
+            warn!("{kind}: skipped, not in the copy: {reason}");
+        } else {
+            tracing::debug!("{kind}: skipped, not in the copy: {reason}");
             if self.skipped_items == SKIPS_NAMED + 1 {
                 warn!(
-                    "hot backup: more than {SKIPS_NAMED} items skipped; the rest are counted, \
-                     and named at debug level"
+                    "{kind}: more than {SKIPS_NAMED} items skipped; the rest are counted, and \
+                     named at debug level"
                 );
             }
         }
@@ -2003,8 +2112,24 @@ where
         }
     };
     drop(run);
-    if outcome.is_err() && applied.applied() {
+    let best_effort = dest.best_effort();
+    // A best-effort restore (`--dangerous-skip-verify`) removes nothing it
+    // wrote, whatever stopped it: what is there stays, and the report says
+    // what failed.
+    if outcome.is_err() && applied.applied() && best_effort.is_none() {
         dest.abandon().await;
+    }
+    if let Some(failures) = &best_effort {
+        if applied.started() || failures.total() > 0 {
+            if let Err(error) = &outcome {
+                error!(
+                    %error,
+                    "best-effort restore (--dangerous-skip-verify) STOPPED: it cannot go on past \
+                     this; everything it wrote so far is kept, nothing was removed"
+                );
+            }
+            failures.log_report(outcome.is_ok());
+        }
     }
     outcome
 }
@@ -2020,8 +2145,15 @@ struct ApplyState {
 }
 
 impl ApplyState {
-    fn begin(&self) {
-        let _ = self.in_flight.set(interrupt::RestoreInFlight::begin());
+    /// `keeping`: a best-effort restore, which an interrupt leaves in place.
+    fn begin(&self, keeping: bool) {
+        let _ = self.in_flight.get_or_init(|| {
+            if keeping {
+                interrupt::RestoreInFlight::keeping()
+            } else {
+                interrupt::RestoreInFlight::begin()
+            }
+        });
         self.running.store(true, Ordering::Relaxed);
     }
     fn mark_applied(&self) {
@@ -2030,6 +2162,10 @@ impl ApplyState {
     }
     fn applied(&self) -> bool {
         self.applied.load(Ordering::Relaxed)
+    }
+    /// A `stream_in` started: something may have been written.
+    fn started(&self) -> bool {
+        self.in_flight.get().is_some()
     }
     /// `stream_in` is running: started, not yet returned successfully.
     fn applying(&self) -> bool {
@@ -2060,7 +2196,7 @@ async fn apply_interruptibly(
     src: &mut dyn ChunkSource,
     applied: &ApplyState,
 ) -> Result<()> {
-    applied.begin();
+    applied.begin(dest.best_effort().is_some());
     let mut clocked = Clocked {
         inner: src,
         clock: crate::timing::DestinationClock::start(),
@@ -2113,17 +2249,7 @@ where
             destination_plan(dest, channel, progress, review, applied, previous.as_ref()).await?;
         let Some(segment) = plan.segment.clone() else {
             progress.complete();
-            info!(
-                items = report.items_verified,
-                bytes = report.bytes_verified,
-                blake3 = %report.payload_blake3,
-                detail = %report.detail,
-                completion = verification_completion(&report),
-                carriers = channel.carriers(),
-                "{}",
-                restore_verified_headline(&plan)
-            );
-            log_verification_extras(&report);
+            log_restore_completed(&plan, &report, channel.carriers(), None);
             return Ok(plan);
         };
         reports.push(report);
@@ -2131,27 +2257,27 @@ where
             progress.set_segment(None);
             progress.complete();
             let run = crate::verification::run_report(&reports);
-            info!(
-                items = run.items_verified,
-                bytes = run.bytes_verified,
-                blake3 = %run.payload_blake3,
-                detail = %run.detail,
-                completion = verification_completion(&run),
-                carriers = channel.carriers(),
-                segments = segment.count,
-                "{}",
-                restore_verified_headline(&plan)
-            );
-            log_verification_extras(&run);
+            log_restore_completed(&plan, &run, channel.carriers(), Some(segment.count));
             return Ok(plan);
         }
         let report = reports.last();
-        info!(
-            items = report.map_or(0, |report| report.items_verified),
-            bytes = report.map_or(0, |report| report.bytes_verified),
-            "segment {} restored and verified; waiting for the next one",
-            segment.position()
-        );
+        if report.is_some_and(|report| report.unverified) {
+            warn!(
+                items = report.map_or(0, |report| report.items_verified),
+                bytes = report.map_or(0, |report| report.bytes_verified),
+                failures = report.map_or(0, |report| report.failures),
+                "segment {} restored best effort (--dangerous-skip-verify), NOT verified; waiting \
+                 for the next one",
+                segment.position()
+            );
+        } else {
+            info!(
+                items = report.map_or(0, |report| report.items_verified),
+                bytes = report.map_or(0, |report| report.bytes_verified),
+                "segment {} restored and verified; waiting for the next one",
+                segment.position()
+            );
+        }
         previous = Some(Continuation {
             segment,
             module: plan.module.clone(),
@@ -2224,6 +2350,10 @@ where
     F: FnMut(&PlanReview<'_>) -> Fut + Send,
     Fut: std::future::Future<Output = bool> + Send,
 {
+    // A best-effort restore's failures so far: this plan's report carries the
+    // ones recorded from here on.
+    let best_effort = dest.best_effort();
+    let mark = best_effort.as_ref().map_or(0, Failures::total);
     // 1. Consumer opens the substream and receives the plan.
     progress.set_detail("opening the plan stream to the source");
     let stream = channel.open_stream().await?;
@@ -2280,7 +2410,8 @@ where
     let received = match received {
         Ok(received) => received,
         Err(e) => {
-            let _ = channel::send_ack(&mut stream, false, &e.to_string(), 1, false, false).await;
+            let _ =
+                channel::send_ack(&mut stream, false, &e.to_string(), 1, false, false, false).await;
             let _ = tokio::time::timeout(
                 ABORT_ACK_TIMEOUT,
                 wire::recv_frame::<_, ControlFrame>(&mut stream),
@@ -2290,8 +2421,16 @@ where
             return Err(e);
         }
     };
-    if let Some(reason) = segment_refusal(previous, &received.plan, dest) {
-        let _ = channel::send_ack(&mut stream, false, &reason, 1, false, false).await;
+    let refusal = segment_refusal(previous, &received.plan, dest).or_else(|| {
+        (best_effort.is_some() && !received.best_effort_restore).then(|| {
+            "this destination restores best effort (--dangerous-skip-verify), which the source \
+             does not support: it is older than 1.9.0 and would report the copy as verified. \
+             Upgrade the source, or restore without --dangerous-skip-verify"
+                .to_string()
+        })
+    });
+    if let Some(reason) = refusal {
+        let _ = channel::send_ack(&mut stream, false, &reason, 1, false, false, false).await;
         let _ = tokio::time::timeout(
             ABORT_ACK_TIMEOUT,
             wire::recv_frame::<_, ControlFrame>(&mut stream),
@@ -2306,6 +2445,7 @@ where
         separate_data_streams,
         peer_progress,
         decision_progress,
+        best_effort_restore: _,
     } = received;
     // The control stream carries progress only when it carries no payload.
     let peer_progress = peer_progress && separate_data_streams;
@@ -2336,7 +2476,7 @@ where
         Ok(preflight) => preflight,
         Err(error) => {
             let reason = format!("destination preflight failed: {error}");
-            let _ = channel::send_ack(&mut stream, false, &reason, 1, false, false).await;
+            let _ = channel::send_ack(&mut stream, false, &reason, 1, false, false, false).await;
             let _ = tokio::time::timeout(
                 ABORT_ACK_TIMEOUT,
                 wire::recv_frame::<_, ControlFrame>(&mut stream),
@@ -2347,18 +2487,44 @@ where
         }
     };
     let preflight = hot_backup_consent(validated, &plan, dest);
+    // A best-effort restore goes past every failed check that does not guard
+    // what the destination already holds, and records it.
+    let overridden = best_effort.as_ref().and_then(|_| {
+        (!preflight.ok)
+            .then(|| preflight.overridable_failures())
+            .flatten()
+    });
     for c in &preflight.checks {
         if c.passed {
             info!(check = %c.name, "{}", c.detail);
+        } else if overridden.is_some() {
+            warn!(
+                check = %c.name,
+                "FAILED: {} (going on: --dangerous-skip-verify)",
+                c.detail
+            );
         } else {
             warn!(check = %c.name, "FAILED: {}", c.detail);
         }
+    }
+    if let (Some(failures), Some(failed)) = (&best_effort, &overridden) {
+        for check in failed {
+            failures.record(format!("preflight check {}", check.name), &check.detail);
+        }
+    }
+    let preflight_ok = preflight.ok || overridden.is_some();
+    if best_effort.is_some() && preflight_ok && previous.is_none() {
+        warn!(
+            "DANGEROUS: --dangerous-skip-verify: this restore is best effort. Each failure is \
+             recorded and gone past, nothing it writes is removed, nothing is read back, and \
+             the copy will be reported NOT VERIFIED; the source stays read only"
+        );
     }
 
     // 3. Decide: preflight must pass AND the review must approve — the
     // overwrite included, when the destination was opened with one.
     let overwrite = dest.overwrite_target();
-    let approved = if preflight.ok && previous.is_none() {
+    let approved = if preflight_ok && previous.is_none() {
         progress.begin_work(
             Stage::Confirming,
             if overwrite.is_some() {
@@ -2383,12 +2549,12 @@ where
         // A later segment of a run the operator approved — overwrite included —
         // is part of that decision: it is checked by its own preflight, not
         // asked about again.
-        preflight.ok
+        preflight_ok
     };
     // The failed checks themselves, on both peers: the WARN lines above are on
     // the destination only, and the source learns the reason from this ack.
     let failed_checks = failed_check_summary(&preflight);
-    let reason = if !preflight.ok {
+    let reason = if !preflight_ok {
         format!("destination preflight failed: {failed_checks}")
     } else if !approved && overwrite.is_some() {
         "rejected by operator: the overwrite was not confirmed".to_string()
@@ -2408,6 +2574,7 @@ where
         agreed_carriers,
         separate_data_streams,
         peer_progress,
+        approved && best_effort.is_some(),
     )
     .await?;
     if approved {
@@ -2427,7 +2594,7 @@ where
         )
         .await;
         let _ = stream.shutdown().await;
-        return Err(if !preflight.ok {
+        return Err(if !preflight_ok {
             BackupError::Preflight(failed_checks)
         } else {
             BackupError::PlanRejected(reason)
@@ -2450,8 +2617,10 @@ where
                 control: stream,
                 carriers: agreed_carriers,
                 peer_progress,
+                best_effort: best_effort.is_some(),
             },
             applied,
+            mark,
         )
         .await;
     }
@@ -2459,7 +2628,8 @@ where
     // 4. Apply the streamed payload (no temp files).
     let bytes_before = progress.bytes();
     let mut src = StreamChunkSource::new_counted(stream, progress.clone())
-        .allowing_skips(plan.mode == BackupMode::HotSnapshot);
+        .allowing_skips(plan.mode == BackupMode::HotSnapshot || best_effort.is_some())
+        .tolerating(best_effort.clone());
     let apply_result = apply_interruptibly(dest, &plan, &mut src, applied).await;
     let received_items = src.completed_item_ids();
     let received_item_digests = src.completed_item_digests();
@@ -2481,7 +2651,7 @@ where
         return Err(error);
     }
 
-    check_item_completion(&plan, &received_items, &skipped)?;
+    check_item_completion(&plan, &received_items, &skipped, best_effort.as_ref())?;
 
     // 5. Completion frame.
     match wire::recv_frame::<_, ControlFrame>(&mut stream).await? {
@@ -2490,25 +2660,26 @@ where
             blake3,
         }) => {
             let received_bytes = progress.bytes().saturating_sub(bytes_before);
-            if total_bytes != received_bytes {
-                return Err(BackupError::phase(
-                    Phase::Verify,
-                    format!("Done.total_bytes={total_bytes} but received={received_bytes}"),
-                ));
-            }
-            if blake3 != received_digest {
-                return Err(BackupError::phase(
-                    Phase::Verify,
-                    "Done.blake3 does not match verified item digests",
-                ));
-            }
+            check_done(
+                total_bytes,
+                &blake3,
+                received_bytes,
+                &received_digest,
+                best_effort.as_ref(),
+            )?;
             let evidence = RestoreEvidence {
                 total_bytes: total_bytes.saturating_sub(discarded_bytes),
                 payload_blake3: blake3,
                 item_blake3: received_item_digests,
                 skipped,
             };
-            let report = match verify_destination(dest, &plan, &evidence).await {
+            let verdict = match &best_effort {
+                Some(failures) => {
+                    Ok(finish_best_effort(dest, &plan, &evidence, failures, mark).await)
+                }
+                None => verify_destination(dest, &plan, &evidence).await,
+            };
+            let report = match verdict {
                 Ok(report) => report,
                 Err(error) => {
                     let _ = wire::send_frame(
@@ -2562,6 +2733,16 @@ fn hot_backup_consent(
                 plan.created_at
             ),
         )
+    } else if dest.best_effort().is_some() {
+        preflight.check(
+            "hot backup",
+            true,
+            format!(
+                "hot backup accepted by --dangerous-skip-verify: the copy will be of what the \
+                 online source held when it was read (from {}), restored best effort",
+                plan.created_at
+            ),
+        )
     } else {
         preflight.check(
             "hot backup",
@@ -2589,6 +2770,52 @@ fn restore_verified_headline(plan: &BackupPlan) -> &'static str {
     }
 }
 
+/// The destination's closing record: `RESTORE VERIFIED`, or — a best-effort
+/// restore — `RESTORE COMPLETED — NOT VERIFIED`, followed by what the module
+/// proved or counted beyond bytes.
+fn log_restore_completed(
+    plan: &BackupPlan,
+    report: &VerificationReport,
+    carriers: usize,
+    segments: Option<u32>,
+) {
+    if report.unverified {
+        warn!(
+            items = report.items_verified,
+            bytes = report.bytes_verified,
+            skipped = report.items_skipped,
+            failures = report.failures,
+            detail = %report.detail,
+            carriers,
+            segments,
+            "{}",
+            if plan.mode == BackupMode::HotSnapshot {
+                "RESTORE COMPLETED — NOT VERIFIED (hot backup, --dangerous-skip-verify): \
+                 restored best effort, nothing was read back"
+            } else {
+                "RESTORE COMPLETED — NOT VERIFIED (--dangerous-skip-verify): restored best \
+                 effort, nothing was read back"
+            }
+        );
+        for line in report.extra_lines() {
+            warn!("{line}");
+        }
+        return;
+    }
+    info!(
+        items = report.items_verified,
+        bytes = report.bytes_verified,
+        blake3 = %report.payload_blake3,
+        detail = %report.detail,
+        completion = verification_completion(report),
+        carriers,
+        segments,
+        "{}",
+        restore_verified_headline(plan)
+    );
+    log_verification_extras(report);
+}
+
 /// Print what the module proved beyond bytes, one line each, under the
 /// `RESTORE VERIFIED` record it belongs to (I-OBSERV). The record itself is
 /// untouched, and a module that counts none of these prints nothing new.
@@ -2608,12 +2835,15 @@ async fn destination_stream_multi(
     plan: BackupPlan,
     negotiated: Negotiated,
     applied: &ApplyState,
+    mark: u64,
 ) -> Result<(BackupPlan, VerificationReport)> {
     let Negotiated {
         control,
         carriers,
         peer_progress,
+        best_effort: _,
     } = negotiated;
+    let best_effort = dest.best_effort();
     let mut streams = Vec::with_capacity(carriers);
     for index in 0..carriers {
         streams.push(
@@ -2666,7 +2896,8 @@ async fn destination_stream_multi(
         .collect();
     let mut src =
         MultiStreamChunkSource::new_ordered(streams, expected_item_ids, progress.clone())?
-            .allowing_skips(plan.mode == BackupMode::HotSnapshot);
+            .allowing_skips(plan.mode == BackupMode::HotSnapshot || best_effort.is_some())
+            .tolerating(best_effort.clone());
     // From here to the verdict the source only waits; it is told what this
     // side is doing on the (payload-free) control stream. The forwarder owns
     // the write half and hands it back before any other frame is written.
@@ -2679,7 +2910,11 @@ async fn destination_stream_multi(
         control_read,
         forwarder,
         progress,
-        applied,
+        Applying {
+            state: applied,
+            best_effort: best_effort.as_ref(),
+            mark,
+        },
     )
     .await?;
     let report = match verdict {
@@ -2728,6 +2963,7 @@ fn check_item_completion(
     plan: &BackupPlan,
     received: &BTreeSet<u32>,
     skipped: &BTreeMap<u32, String>,
+    best_effort: Option<&Failures>,
 ) -> Result<()> {
     let expected_items: BTreeSet<u32> = plan
         .items
@@ -2739,12 +2975,37 @@ fn check_item_completion(
     if accounted.len() != received.len() + skipped.len() || accounted != expected_items {
         let missing: Vec<_> = expected_items.difference(&accounted).copied().collect();
         let unexpected: Vec<_> = accounted.difference(&expected_items).copied().collect();
-        return Err(BackupError::phase(
+        let error = BackupError::phase(
             Phase::Verify,
             format!("item completion mismatch; missing={missing:?} unexpected={unexpected:?}"),
-        ));
+        );
+        match best_effort {
+            Some(failures) => failures.record_error("the items the source sent", &error),
+            None => return Err(error),
+        }
     }
-    if !skipped.is_empty() {
+    if let Some(failures) = best_effort {
+        // Not in the copy: the report says which, and why.
+        for (item_id, reason) in skipped {
+            let name = plan
+                .items
+                .iter()
+                .find(|item| item.id == *item_id)
+                .map_or_else(String::new, |item| format!(" ({})", item.name));
+            failures.record(
+                format!("item={item_id}{name}"),
+                format!("given up by the source, not in the copy: {reason}"),
+            );
+        }
+    }
+    if !skipped.is_empty() && best_effort.is_some() {
+        warn!(
+            skipped = skipped.len(),
+            "best-effort restore: {} item(s) were skipped by the source (changed, removed or \
+             unreadable there) and are not in the copy",
+            skipped.len()
+        );
+    } else if !skipped.is_empty() {
         warn!(
             skipped = skipped.len(),
             "hot backup: {} item(s) were skipped by the source (changed or removed on the online \
@@ -2753,6 +3014,70 @@ fn check_item_completion(
         );
     }
     Ok(())
+}
+
+/// The source's `Done` against what arrived. A best-effort restore records a
+/// mismatch and goes on; any other fails on it.
+fn check_done(
+    total_bytes: u64,
+    blake3: &str,
+    received_bytes: u64,
+    received_digest: &str,
+    best_effort: Option<&Failures>,
+) -> Result<()> {
+    let mut errors = Vec::new();
+    if total_bytes != received_bytes {
+        errors.push(BackupError::phase(
+            Phase::Verify,
+            format!("Done.total_bytes={total_bytes} but received={received_bytes}"),
+        ));
+    }
+    if blake3 != received_digest {
+        errors.push(BackupError::phase(
+            Phase::Verify,
+            "Done.blake3 does not match verified item digests",
+        ));
+    }
+    for error in errors {
+        match best_effort {
+            Some(failures) => failures.record_error("the payload the source sent", &error),
+            None => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// Where a best-effort restore (`--dangerous-skip-verify`) stands in for the
+/// read-back: the module finishes what its `verify` would have finished, and
+/// the report says what arrived and what failed — never that it was verified.
+async fn finish_best_effort(
+    dest: &dyn Destination,
+    plan: &BackupPlan,
+    evidence: &RestoreEvidence,
+    failures: &Failures,
+    mark: u64,
+) -> VerificationReport {
+    warn!(
+        items = evidence.item_blake3.len(),
+        bytes = evidence.total_bytes,
+        "--dangerous-skip-verify: the restored data is NOT read back; the copy is reported as \
+         not verified"
+    );
+    if let Some(progress) = progress::current() {
+        progress.set_detail("finishing the best-effort restore (nothing is read back)");
+    }
+    if let Err(error) = dest.finish_unverified(plan).await {
+        failures.record_error("finishing the restore", &error);
+    }
+    let (count, lines) = failures.since(mark);
+    evidence.unverified_report(count, lines)
+}
+
+/// What [`destination_multi_verdict`] needs to know about the apply.
+struct Applying<'a> {
+    state: &'a ApplyState,
+    best_effort: Option<&'a Failures>,
+    mark: u64,
 }
 
 /// `name: detail` for every failed preflight check, `; `-separated.
@@ -2793,13 +3118,13 @@ async fn destination_multi_until_verdict(
     mut control_read: tokio::io::ReadHalf<Box<dyn crate::channel::DuplexStream>>,
     forwarder: PeerProgressForwarder,
     progress: &Progress,
-    applied: &ApplyState,
+    applying: Applying<'_>,
 ) -> Result<(
     std::result::Result<VerificationReport, VerdictError>,
     Box<dyn crate::channel::DuplexStream>,
 )> {
     let outcome =
-        destination_multi_verdict(dest, plan, src, &mut control_read, progress, applied).await;
+        destination_multi_verdict(dest, plan, src, &mut control_read, progress, applying).await;
     let control_write = forwarder.stop().await?;
     Ok((outcome, control_read.unsplit(control_write)))
 }
@@ -2810,8 +3135,13 @@ async fn destination_multi_verdict(
     src: &mut MultiStreamChunkSource,
     control_read: &mut tokio::io::ReadHalf<Box<dyn crate::channel::DuplexStream>>,
     progress: &Progress,
-    applied: &ApplyState,
+    applying: Applying<'_>,
 ) -> std::result::Result<VerificationReport, VerdictError> {
+    let Applying {
+        state: applied,
+        best_effort,
+        mark,
+    } = applying;
     let bytes_before = progress.bytes();
     let apply_result = apply_interruptibly(dest, plan, src, applied).await;
     apply_result.map_err(VerdictError::Apply)?;
@@ -2820,7 +3150,8 @@ async fn destination_multi_verdict(
     let received_digest = src.completion_digest();
     let skipped = src.skipped_items();
     let discarded_bytes = src.discarded_bytes();
-    check_item_completion(plan, &received_items, &skipped).map_err(VerdictError::Verify)?;
+    check_item_completion(plan, &received_items, &skipped, best_effort)
+        .map_err(VerdictError::Verify)?;
 
     let done = wire::recv_frame::<_, ControlFrame>(control_read)
         .await
@@ -2831,27 +3162,28 @@ async fn destination_multi_verdict(
             blake3,
         }) => {
             let received_bytes = progress.bytes().saturating_sub(bytes_before);
-            if total_bytes != received_bytes {
-                return Err(VerdictError::Verify(BackupError::phase(
-                    Phase::Verify,
-                    format!("Done.total_bytes={total_bytes} but received={received_bytes}"),
-                )));
-            }
-            if blake3 != received_digest {
-                return Err(VerdictError::Verify(BackupError::phase(
-                    Phase::Verify,
-                    "Done.blake3 does not match verified item digests",
-                )));
-            }
+            check_done(
+                total_bytes,
+                &blake3,
+                received_bytes,
+                &received_digest,
+                best_effort,
+            )
+            .map_err(VerdictError::Verify)?;
             let evidence = RestoreEvidence {
                 total_bytes: total_bytes.saturating_sub(discarded_bytes),
                 payload_blake3: blake3,
                 item_blake3: received_item_digests,
                 skipped,
             };
-            verify_destination(dest, plan, &evidence)
-                .await
-                .map_err(VerdictError::Verify)
+            match best_effort {
+                Some(failures) => {
+                    Ok(finish_best_effort(dest, plan, &evidence, failures, mark).await)
+                }
+                None => verify_destination(dest, plan, &evidence)
+                    .await
+                    .map_err(VerdictError::Verify),
+            }
         }
         Some(ControlFrame::Abort { reason }) => Err(VerdictError::Plain(BackupError::phase(
             Phase::Apply,

@@ -2,6 +2,43 @@
 
 ## Unreleased
 
+- **New: `--dangerous-skip-verify`, a best-effort restore on every
+  destination** (`RUST_BACKUP_DANGEROUS_SKIP_VERIFY`, `dangerous_skip_verify:`
+  in YAML; postgres, mongodb, filesystem, s3). For a destination that cannot
+  take a certified copy — an older PostgreSQL than the source, objects the
+  destination refuses, partial permissions — when a partial copy is worth
+  more than none. **Dangerous:** nothing is verified.
+  - Every failure the restore can survive is recorded in an `ERROR` line and
+    the restore goes on with the next step: a failed preflight check, a DDL
+    statement, a table, a document (named by `_id`), an index, a file or its
+    metadata, an object, the bucket policy.
+  - Nothing the run wrote is ever removed — not at the end, not after an
+    error, not on `SIGINT`/`SIGTERM`. Only `--overwrite` deletes, what it
+    always deleted, before the first byte. An unfinished S3 multipart upload
+    is still aborted.
+  - Nothing is read back. Both peers print `… COMPLETED — NOT VERIFIED`, a
+    `BEST-EFFORT RESTORE REPORT` lists what failed (up to 1000 lines on the
+    destination, 100 on the source), and the run exits `0` with
+    `status="unverified"`. In a session the target counts as done and is shown
+    `done, NOT VERIFIED (--dangerous-skip-verify: see its report)`.
+  - The run stops only when it cannot go on: the source channel is lost, the
+    destination backend is gone, the operator interrupts. It then keeps what
+    it wrote and prints the report as `run STOPPED`.
+  - Guards still refuse the plan (exit `3`): an existing database or
+    collection, a non-empty root, a missing bucket, an existing object or
+    bucket policy — unless `--overwrite`.
+  - PostgreSQL: each table is probed before its `COPY`, a refused `COPY` is
+    rolled back by the server and its connection replaced, post-data runs one
+    statement at a time. MongoDB: a refused document costs only itself; TTL
+    indexes are still built.
+  - **The source is never touched.** The flag is the destination's: the
+    source stays read-only and is audited as in any other run (a changed
+    source is still exit `6`). It may give up an item it cannot read (a file
+    on a hot walk, an S3 object) with `ItemSkipped`, only for a best-effort
+    destination. A source older than 1.9.0 would call the copy verified, so
+    a best-effort destination refuses it (exit `4`).
+  - New e2e `dangerous_skip_verify.sh` (T-DSV, every module; CI job
+    `dangerous-skip-verify`, and in `full_matrix.sh`), unit tests T-BEST1–8.
 - **S3: no request waits forever.** A run to a MinIO of 2022 stood for hours
   at `[segment 13/?] verify: reading the restored data back … (100.0%)  0 B/s`:
   MinIO's cached listing had lost a block (`.metacache/…/part.1 returned

@@ -327,6 +327,16 @@ struct ModuleParamArgs {
         require_equals = true
     )]
     keep_uncertified: Option<bool>,
+    /// every destination: DANGEROUS — restore best effort and verify nothing: every failure is recorded, the run goes on to its end, nothing written is removed, and a report lists what failed; the run is NOT VERIFIED.
+    #[arg(
+        long = "dangerous-skip-verify",
+        env = "RUST_BACKUP_DANGEROUS_SKIP_VERIFY",
+        value_parser = boolish(),
+        num_args = 0..=1,
+        default_missing_value = "true",
+        require_equals = true
+    )]
+    dangerous_skip_verify: Option<bool>,
 
     /// Extra module params as key=value (repeatable); overrides typed flags.
     #[arg(short = 'P', long = "param")]
@@ -477,6 +487,7 @@ impl ModuleParamArgs {
         put_bool("hot_backup", self.hot_backup);
         put_bool("accept_omitted_columns", self.accept_omitted_columns);
         put_bool("keep_uncertified", self.keep_uncertified);
+        put_bool("dangerous_skip_verify", self.dangerous_skip_verify);
         // The switch is spelled in the negative; the parameter is not.
         put_bool(
             "preserve_ownership",
@@ -668,14 +679,27 @@ async fn run_main() -> anyhow::Result<()> {
     // bounded time to remove what it created (a half-restored database or
     // collection has no file-level guard to do that for it).
     rb_core::interrupt::request(signal);
-    let cleaned = if rb_core::interrupt::restores_in_flight() == 0 {
+    // A best-effort restore (`--dangerous-skip-verify`) is stopped the same
+    // way, but removes nothing it wrote.
+    let in_flight = rb_core::interrupt::restores_in_flight();
+    let keeping = rb_core::interrupt::restores_keeping().min(in_flight);
+    let cleaned = if in_flight == 0 {
         true
     } else {
-        tracing::warn!(
-            "interrupted by {signal}: removing the partial restore (up to {} s; \
-             interrupt again to exit immediately)",
-            INTERRUPT_GRACE.as_secs()
-        );
+        if keeping == in_flight {
+            tracing::warn!(
+                "interrupted by {signal}: stopping the best-effort restore \
+                 (--dangerous-skip-verify), which removes nothing it wrote (up to {} s; \
+                 interrupt again to exit immediately)",
+                INTERRUPT_GRACE.as_secs()
+            );
+        } else {
+            tracing::warn!(
+                "interrupted by {signal}: removing the partial restore (up to {} s; \
+                 interrupt again to exit immediately)",
+                INTERRUPT_GRACE.as_secs()
+            );
+        }
         tokio::select! {
             biased;
             _ = shutdown_signal() => false,
@@ -687,11 +711,7 @@ async fn run_main() -> anyhow::Result<()> {
         }
     };
     if cleaned {
-        Err(anyhow!(
-            "interrupted by {signal}: the run was aborted before completion. \
-             Nothing incomplete is ever certified — no VERIFIED line was printed — \
-             and what the destination had partially restored was removed. Re-run the transfer."
-        ))
+        Err(interrupted_error(signal, in_flight, keeping))
     } else {
         Err(anyhow!(
             "interrupted by {signal}: the run was aborted before the destination finished \
@@ -699,6 +719,34 @@ async fn run_main() -> anyhow::Result<()> {
              line was printed — but the destination may hold an incomplete copy: remove it \
              (or re-run with --overwrite) before trusting it."
         ))
+    }
+}
+
+/// The error of a run interrupted while `in_flight` restores were applying,
+/// `keeping` of them best effort (`--dangerous-skip-verify`), once every
+/// restore has settled.
+fn interrupted_error(signal: &str, in_flight: usize, keeping: usize) -> anyhow::Error {
+    if keeping == 0 {
+        anyhow!(
+            "interrupted by {signal}: the run was aborted before completion. \
+             Nothing incomplete is ever certified — no VERIFIED line was printed — \
+             and what the destination had partially restored was removed. Re-run the transfer."
+        )
+    } else if keeping >= in_flight {
+        anyhow!(
+            "interrupted by {signal}: the run was aborted before completion. \
+             Nothing was certified, and the best-effort restore (--dangerous-skip-verify) \
+             removed nothing it wrote: the destination keeps an INCOMPLETE copy, and the \
+             report above says what failed. Re-run the transfer to complete it."
+        )
+    } else {
+        anyhow!(
+            "interrupted by {signal}: the run was aborted before completion. \
+             Nothing incomplete is ever certified — no VERIFIED line was printed. What the \
+             destinations had partially restored was removed, except by the {keeping} \
+             best-effort restore(s) (--dangerous-skip-verify), which keep an INCOMPLETE copy. \
+             Re-run the transfer."
+        )
     }
 }
 
@@ -863,6 +911,7 @@ async fn run_target(reg: &ModuleRegistry, module: &str, a: &TargetArgs) -> anyho
         Progress::default(),
     )
     .await
+    .map(drop)
 }
 
 /// `plan` dry-run: open the source read-only, analyze, print the plan. No
@@ -1041,6 +1090,25 @@ async fn run_session_targets(reg: &ModuleRegistry, cfg: &SessionConfig) -> anyho
     session_result(outcome)
 }
 
+/// How a run that reached its end ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    /// The copy was verified (a hot backup's included).
+    Verified,
+    /// Restored best effort (`--dangerous-skip-verify`): nothing verified.
+    Unverified,
+}
+
+impl Verdict {
+    /// The `status=` of the run's last line.
+    fn status(self) -> &'static str {
+        match self {
+            Verdict::Verified => "verified",
+            Verdict::Unverified => "unverified",
+        }
+    }
+}
+
 /// What a session did with its targets.
 #[derive(Debug, Default)]
 struct SessionOutcome {
@@ -1063,7 +1131,7 @@ async fn schedule<F, Fut>(
 ) -> SessionOutcome
 where
     F: Fn(usize) -> Fut,
-    Fut: std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
+    Fut: std::future::Future<Output = anyhow::Result<Verdict>> + Send + 'static,
 {
     use tokio::task::JoinSet;
     let mut running = JoinSet::new();
@@ -1090,10 +1158,10 @@ where
                 (index, Err(anyhow!("{label}target task failed: {error}")))
             }
         };
-        let state = if result.is_ok() {
-            board::TargetState::Verified
-        } else {
-            board::TargetState::Failed
+        let state = match result {
+            Ok(Verdict::Verified) => board::TargetState::Verified,
+            Ok(Verdict::Unverified) => board::TargetState::Unverified,
+            Err(_) => board::TargetState::Failed,
         };
         if let Some(index) = index {
             board.set_state(index, state);
@@ -1265,8 +1333,9 @@ impl ProgressReporter {
         }
     }
 
-    fn finish(&mut self, failure: Option<&anyhow::Error>) {
+    fn finish(&mut self, result: &anyhow::Result<Verdict>) {
         self.task.abort();
+        let failure = result.as_ref().err();
         let succeeded = failure.is_none();
         if succeeded {
             self.progress.complete();
@@ -1285,11 +1354,11 @@ impl ProgressReporter {
                 self.progress.stage().label()
             )
         };
-        tracing::info!(
-            target_label = %self.label,
-            status = if succeeded { "verified" } else { "failed" },
-            "{line}"
-        );
+        let status = match result {
+            Ok(verdict) => verdict.status(),
+            Err(_) => "failed",
+        };
+        tracing::info!(target_label = %self.label, status, "{line}");
     }
 }
 
@@ -1351,8 +1420,9 @@ async fn execute(
     params: &TargetParams,
     acceptance: &Acceptance,
     progress: Progress,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Verdict> {
     refuse_unsupported_hot_backup(module, params)?;
+    note_destination_only(role, params);
     // Clamp the requested carrier count by what THIS module can restore before
     // the transport opens anything. The destination also enforces its own cap
     // during negotiation, but a module's declared capability must be honoured
@@ -1362,7 +1432,7 @@ async fn execute(
         progress.clone(),
         format!("{}/{:?} channel={}", module.name(), role, transport.channel),
     );
-    let result: anyhow::Result<()> = async {
+    let result: anyhow::Result<Verdict> = async {
         match role {
             Role::Source => {
                 let src = module
@@ -1380,9 +1450,15 @@ async fn execute(
                         e,
                     ))
                 })?;
-                session::run_source_limited(&*src, &ch, &progress, transport.max_rate)
-                    .await
-                    .map_err(anyhow::Error::new)?;
+                let outcome =
+                    session::run_source_limited(&*src, &ch, &progress, transport.max_rate)
+                        .await
+                        .map_err(anyhow::Error::new)?;
+                Ok(if outcome.verification.unverified {
+                    Verdict::Unverified
+                } else {
+                    Verdict::Verified
+                })
             }
             Role::Destination => {
                 let dst = module
@@ -1452,9 +1528,13 @@ async fn execute(
                 session::run_destination_reviewed(&*dst, &ch, &progress, &mut review)
                     .await
                     .map_err(anyhow::Error::new)?;
+                Ok(if dst.best_effort().is_some() {
+                    Verdict::Unverified
+                } else {
+                    Verdict::Verified
+                })
             }
         }
-        Ok(())
     }
     // Every line the transport and the session log for this run names its
     // target, so the lines of parallel targets can be told apart.
@@ -1465,8 +1545,24 @@ async fn execute(
         channel = %transport.channel
     ))
     .await;
-    reporter.finish(result.as_ref().err());
+    reporter.finish(&result);
     result
+}
+
+/// `dangerous_skip_verify` is the destination's alone: a source given it says
+/// so instead of ignoring it in silence.
+fn note_destination_only(role: Role, params: &TargetParams) {
+    let given = params
+        .0
+        .get("dangerous_skip_verify")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true);
+    if given && role == Role::Source {
+        tracing::warn!(
+            "--dangerous-skip-verify is a destination parameter and the source ignores it: the \
+             destination decides to restore best effort, and the source audits itself either way"
+        );
+    }
 }
 
 /// Run a side's reachability probe ([`rb_core::module::Source::probe`],
@@ -1772,8 +1868,11 @@ mod tests {
         seen: &Arc<Seen>,
         fails: &'static [usize],
         delay_ms: fn(usize) -> u64,
-    ) -> impl Fn(usize) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send>>
-    {
+    ) -> impl Fn(
+        usize,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = anyhow::Result<Verdict>> + Send>,
+    > {
         use std::sync::atomic::Ordering;
         let seen = Arc::clone(seen);
         move |i| {
@@ -1788,7 +1887,7 @@ mod tests {
                     return Err(anyhow!("target {i} failed"));
                 }
                 seen.finished.lock().expect("lock").push(i);
-                Ok(())
+                Ok(Verdict::Verified)
             })
         }
     }
@@ -1889,6 +1988,49 @@ mod tests {
         assert_eq!(seen.finished.lock().expect("lock").len(), 3);
     }
 
+    /// An interrupt never claims to have removed what a best-effort restore
+    /// (`--dangerous-skip-verify`) wrote: it keeps it.
+    #[test]
+    fn an_interrupt_names_what_a_best_effort_restore_kept() {
+        let plain = interrupted_error("SIGINT", 1, 0).to_string();
+        assert!(plain.contains("partially restored was removed"), "{plain}");
+        let kept = interrupted_error("SIGINT", 1, 1).to_string();
+        assert!(
+            kept.contains("removed nothing it wrote") && kept.contains("INCOMPLETE copy"),
+            "{kept}"
+        );
+        assert!(!kept.contains("was removed"), "{kept}");
+        let mixed = interrupted_error("SIGTERM", 3, 1).to_string();
+        assert!(
+            mixed.contains("except by the 1 best-effort restore(s)"),
+            "{mixed}"
+        );
+    }
+
+    /// A best-effort target (`--dangerous-skip-verify`) that reached its end
+    /// succeeds, and the board says it is NOT verified.
+    #[tokio::test]
+    async fn an_unverified_target_succeeds_and_is_shown_not_verified() {
+        let board = session_board(2, 2);
+        let outcome = schedule(2, 2, false, &board, |i| async move {
+            Ok(if i == 0 {
+                Verdict::Unverified
+            } else {
+                Verdict::Verified
+            })
+        })
+        .await;
+        let status = board.status();
+        assert!(session_result(outcome).is_ok());
+        assert!(
+            status.contains("channel=c0: done, NOT VERIFIED (--dangerous-skip-verify"),
+            "{status}"
+        );
+        assert!(status.contains("channel=c1: done (verified)"), "{status}");
+        assert_eq!(Verdict::Unverified.status(), "unverified");
+        assert_eq!(Verdict::Verified.status(), "verified");
+    }
+
     /// A panic inside one target fails that target alone, under its index.
     #[tokio::test]
     async fn a_panicking_target_fails_alone() {
@@ -1903,7 +2045,7 @@ mod tests {
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 done.store(true, std::sync::atomic::Ordering::SeqCst);
-                Ok(())
+                Ok(Verdict::Verified)
             }
         })
         .await;
@@ -2623,6 +2765,75 @@ targets:
             typed(&["--keep-uncertified=false"]),
             (Some(serde_json::Value::Bool(false)), false)
         );
+    }
+
+    /// `--dangerous-skip-verify` (and its env var) reaches every module's
+    /// destination as `dangerous_skip_verify`, which then restores best
+    /// effort; off unless given, and `=false` is an explicit false.
+    #[tokio::test]
+    async fn dangerous_skip_verify_reaches_every_destination() {
+        let cases: [(&str, &[&str]); 4] = [
+            ("postgres", &["--host", "db", "--user", "admin"]),
+            ("mongodb", &["--host", "db"]),
+            ("filesystem", &["--root", "/tmp/rb-never-opened"]),
+            (
+                "s3",
+                &[
+                    "--bucket",
+                    "b",
+                    "--endpoint",
+                    "http://127.0.0.1:9",
+                    "--region",
+                    "us-east-1",
+                ],
+            ),
+        ];
+        let registry = build_registry();
+        for (module, extra) in cases {
+            for (flag, expected) in [
+                (None, None),
+                (Some("--dangerous-skip-verify"), Some(true)),
+                (Some("--dangerous-skip-verify=false"), Some(false)),
+            ] {
+                let mut args = vec![
+                    "rust-backup",
+                    module,
+                    "destination",
+                    "--to",
+                    "coord:7835",
+                    "--channel",
+                    "c1",
+                ];
+                args.extend_from_slice(extra);
+                args.extend(flag);
+                let cli = parse(&args);
+                let a = match cli.cmd {
+                    Cmd::Postgres(a) | Cmd::Mongodb(a) | Cmd::Filesystem(a) | Cmd::S3(a) => a,
+                    _ => panic!("expected a module subcommand"),
+                };
+                let (_, params, _) =
+                    resolve_target(&a, module, Role::Destination).expect("resolve");
+                assert_eq!(
+                    params
+                        .0
+                        .get("dangerous_skip_verify")
+                        .and_then(serde_json::Value::as_bool),
+                    expected,
+                    "{module} {flag:?}"
+                );
+                let destination = registry
+                    .get(module)
+                    .expect("module")
+                    .open_destination(&params)
+                    .await
+                    .expect("open destination");
+                assert_eq!(
+                    destination.best_effort().is_some(),
+                    expected == Some(true),
+                    "{module} {flag:?}"
+                );
+            }
+        }
     }
 
     /// The CLI value wins over a YAML underlay, like every other module param.

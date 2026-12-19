@@ -182,6 +182,7 @@ async fn an_operator_decides_for_as_long_as_it_takes_and_a_gone_source_ends_the_
             separate_data_streams: true,
             peer_progress: true,
             decision_progress: false,
+            best_effort_restore: false,
         };
         wire::send_frame(&mut control, &frame).await.unwrap();
         // Waits as a 1.3.1 source does (shortened), reading what arrives.

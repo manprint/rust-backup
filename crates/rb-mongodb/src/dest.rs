@@ -19,6 +19,7 @@ use async_trait::async_trait;
 use mongodb::bson::{doc, Document, RawDocumentBuf};
 use tokio::sync::mpsc;
 
+use rb_core::best_effort::{tolerate, Failures};
 use rb_core::channel::{ChunkEvent, ChunkSource};
 use rb_core::error::{BackupError, Phase, Result};
 use rb_core::module::OverwriteTarget;
@@ -264,7 +265,9 @@ pub fn assess(
             })
         })
         .collect();
-    pf = pf.check(
+    // Guards, best effort or not: a system namespace is never written, and a
+    // plan whose items do not route to its namespaces cannot be restored.
+    pf = pf.guard(
         "namespaces",
         namespace_faults.is_empty(),
         if namespace_faults.is_empty() {
@@ -275,7 +278,7 @@ pub fn assess(
     );
 
     let item_faults = resolve_items(plan, payload).err().unwrap_or_default();
-    pf = pf.check(
+    pf = pf.guard(
         "plan_items",
         item_faults.is_empty(),
         if item_faults.is_empty() {
@@ -297,7 +300,9 @@ pub fn assess(
             } else {
                 format!("'{key}' already exists (use --overwrite to replace)")
             };
-            pf = pf.check(format!("collection:{key}"), ok, detail);
+            // A guard: a collection the destination holds is replaced only
+            // with `--overwrite`, best effort or not.
+            pf = pf.guard(format!("collection:{key}"), ok, detail);
         }
     }
 
@@ -339,10 +344,16 @@ async fn probe_dest(params: &MongoDbParams, payload: &MongoPlanPayload) -> Resul
 // --- restore (apply) ---------------------------------------------------------
 
 /// Apply the streamed payload to reach 1:1 with the source (plan Phase 3.5).
+///
+/// A best-effort restore (`failures`, `--dangerous-skip-verify`) records a
+/// collection it cannot create, a document or batch the server refuses, an
+/// index it cannot build, and goes on; it never drops what it created. Only a
+/// server that is gone, or a broken stream, still ends it.
 pub async fn stream_in(
     params: &MongoDbParams,
     plan: &BackupPlan,
     src: &mut dyn ChunkSource,
+    failures: Option<&Failures>,
 ) -> Result<Vec<(String, String)>> {
     let payload: MongoPlanPayload = serde_json::from_value(plan.payload.clone())
         .map_err(|e| BackupError::phase(Phase::Apply, format!("bad plan payload: {e}")))?;
@@ -360,14 +371,19 @@ pub async fn stream_in(
     // original contents, so the cleanup cannot remove something this run did not
     // touch.
     if params.overwrite {
-        drop_target_namespaces(&conn, &payload).await?;
+        drop_target_namespaces(&conn, &payload, failures).await?;
+    }
+    // A best-effort restore keeps whatever it got to.
+    if failures.is_some() {
+        restore_namespaces(&conn, &payload, &targets, src, failures).await?;
+        return Ok(Vec::new());
     }
 
     // Snapshot which target namespaces exist *before* this run creates any, so a
     // later failure removes exactly what this run brought into existence and
     // never a collection it found already there.
     let preexisting = existing_target_namespaces(&conn, &payload).await?;
-    let outcome = restore_namespaces(&conn, &payload, &targets, src).await;
+    let outcome = restore_namespaces(&conn, &payload, &targets, src, None).await;
     if let Err(error) = outcome {
         remove_partially_restored(&conn, &payload, &preexisting).await;
         return Err(error);
@@ -420,6 +436,7 @@ async fn restore_namespaces(
     payload: &MongoPlanPayload,
     targets: &HashMap<u32, ItemMeta>,
     src: &mut dyn ChunkSource,
+    failures: Option<&Failures>,
 ) -> Result<()> {
     // 1. Create every collection (with its options). `--overwrite` already
     //    dropped them all, before the pre-existing snapshot; dropping again
@@ -431,19 +448,24 @@ async fn restore_namespaces(
         let database = conn.client.database(&db.name);
         for coll in &db.collections {
             check_namespace(&db.name, &coll.name)?;
-            create_collection(&database, coll).await?;
+            let created = create_collection(&database, coll).await;
+            tolerate(
+                failures,
+                || format!("create collection {}.{}", db.name, coll.name),
+                created,
+            )?;
         }
     }
 
     // 2. Bulk data: one linear pass over the chunk stream, routed by item id.
-    apply_data(&InsertMany(&conn.client), targets, src).await?;
+    apply_data_tolerating(&InsertMany(&conn.client), targets, src, failures).await?;
 
     // 3. Indexes (after data load, so building is cheaper). TTL indexes wait
     //    for the read-back: see `build_ttl_indexes`.
     for db in &payload.databases {
         let database = conn.client.database(&db.name);
         for coll in &db.collections {
-            build_indexes(&database, coll, |spec| !is_ttl(spec)).await?;
+            build_indexes_tolerating(&database, coll, |spec| !is_ttl(spec), failures).await?;
         }
     }
     Ok(())
@@ -453,18 +475,26 @@ async fn restore_namespaces(
 /// the pre-existing snapshot is taken. Only reached with `--overwrite`; the
 /// namespace guard is re-applied per collection so a hostile plan cannot make
 /// this pass destroy a system namespace.
-async fn drop_target_namespaces(conn: &MongoConnection, payload: &MongoPlanPayload) -> Result<()> {
+async fn drop_target_namespaces(
+    conn: &MongoConnection,
+    payload: &MongoPlanPayload,
+    failures: Option<&Failures>,
+) -> Result<()> {
     for db in &payload.databases {
         let database = conn.client.database(&db.name);
         for coll in &db.collections {
             check_namespace(&db.name, &coll.name)?;
             if let Err(error) = database.collection::<Document>(&coll.name).drop().await {
                 if !is_namespace_not_found(&error) {
-                    return Err(BackupError::phase_src(
+                    let error = BackupError::phase_src(
                         Phase::Apply,
                         format!("drop existing collection {}.{}", db.name, coll.name),
                         error,
-                    ));
+                    );
+                    match failures {
+                        Some(failures) => failures.record_error("replace collection", &error),
+                        None => return Err(error),
+                    }
                 }
             }
         }
@@ -804,6 +834,63 @@ async fn build_indexes(
     Ok(())
 }
 
+/// [`build_indexes`]; a best-effort restore (`failures`) that cannot build
+/// them together builds each on its own and records each the server refuses.
+async fn build_indexes_tolerating(
+    db: &mongodb::Database,
+    coll: &MongoCollection,
+    wanted: impl Fn(&serde_json::Value) -> bool,
+    failures: Option<&Failures>,
+) -> Result<()> {
+    let together = build_indexes(db, coll, &wanted).await;
+    let Some(failures) = failures else {
+        return together;
+    };
+    if together.is_ok() {
+        return Ok(());
+    }
+    for spec in coll.indexes.iter().filter(|spec| wanted(spec)) {
+        let name = spec
+            .get("name")
+            .and_then(|name| name.as_str())
+            .unwrap_or("?");
+        let built = build_indexes(db, coll, |other| std::ptr::eq(other, spec)).await;
+        failures.tolerate(
+            format!("index {name} on {}.{}", db.name(), coll.name),
+            built,
+        );
+    }
+    Ok(())
+}
+
+/// The TTL indexes of a best-effort restore: built right after the load —
+/// nothing is read back, so expiry may start at once. Each the server refuses
+/// is recorded.
+pub async fn build_ttl_indexes_tolerating(
+    params: &MongoDbParams,
+    plan: &BackupPlan,
+    failures: &Failures,
+) -> Result<()> {
+    let payload: MongoPlanPayload = serde_json::from_value(plan.payload.clone())
+        .map_err(|e| BackupError::phase(Phase::Apply, format!("bad plan payload: {e}")))?;
+    let mut conn = None;
+    for db in &payload.databases {
+        for coll in &db.collections {
+            if !coll.indexes.iter().any(is_ttl) {
+                continue;
+            }
+            check_namespace(&db.name, &coll.name)?;
+            let conn = match &conn {
+                Some(conn) => conn,
+                None => conn.insert(MongoConnection::connect(params).await?),
+            };
+            let database = conn.client.database(&db.name);
+            build_indexes_tolerating(&database, coll, is_ttl, Some(failures)).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Create the TTL indexes [`stream_in`] held back.
 ///
 /// A TTL index built with the load lets the destination's TTL monitor delete
@@ -842,6 +929,16 @@ struct Batch {
 #[async_trait]
 trait BatchWriter: Sync {
     async fn write(&self, batch: Batch) -> Result<()>;
+
+    /// A best-effort restore's write: what the server refuses is recorded,
+    /// not an error. `Err` only when nothing further can be written.
+    async fn write_best_effort(&self, batch: Batch, failures: &Failures) -> Result<()> {
+        let namespace = format!("{}.{}", batch.target.database, batch.target.collection);
+        if let Err(error) = self.write(batch).await {
+            failures.record_error(format!("insert into {namespace}"), &error);
+        }
+        Ok(())
+    }
 }
 
 /// The live [`BatchWriter`].
@@ -873,6 +970,86 @@ impl BatchWriter for InsertMany<'_> {
                 )
             })
     }
+
+    /// Insert in order, as [`write`](Self::write); a document the server
+    /// refuses is recorded and the batch goes on with the next one, so one
+    /// bad document costs only itself.
+    async fn write_best_effort(&self, batch: Batch, failures: &Failures) -> Result<()> {
+        let Batch { target, docs } = batch;
+        let namespace = format!("{}.{}", target.database, target.collection);
+        let collection = self
+            .0
+            .database(&target.database)
+            .collection::<RawDocumentBuf>(&target.collection);
+        let mut start = 0;
+        while start < docs.len() {
+            let Err(error) = collection.insert_many(&docs[start..]).ordered(true).await else {
+                break;
+            };
+            match refused_documents(&error) {
+                Refused::At(index, message) => {
+                    let id = docs
+                        .get(start + index)
+                        .map_or_else(String::new, document_id);
+                    failures.record(format!("document _id={id} into {namespace}"), message);
+                    start += index + 1;
+                }
+                Refused::Batch => {
+                    failures.record(format!("insert into {namespace}"), &error);
+                    break;
+                }
+                Refused::Fatal => {
+                    return Err(BackupError::phase_src(
+                        Phase::Apply,
+                        format!("insert_many {namespace}"),
+                        error,
+                    ))
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `doc`'s `_id`, as a report line names it.
+fn document_id(doc: &RawDocumentBuf) -> String {
+    match doc.get("_id") {
+        Ok(Some(id)) => mongodb::bson::Bson::try_from(id.to_raw_bson())
+            .map_or_else(|_| "?".to_string(), |id| id.to_string()),
+        Ok(None) => "(none)".to_string(),
+        Err(_) => "?".to_string(),
+    }
+}
+
+/// What an ordered `insert_many` failure left undone.
+enum Refused {
+    /// The server refused the document at this index of the call and
+    /// inserted none after it.
+    At(usize, String),
+    /// Refused as a whole, or done with a write-concern error only: nothing
+    /// to retry.
+    Batch,
+    /// The server is out of reach: nothing further can be written.
+    Fatal,
+}
+
+fn refused_documents(error: &mongodb::error::Error) -> Refused {
+    use mongodb::error::ErrorKind;
+    match &*error.kind {
+        ErrorKind::InsertMany(insert) => match insert
+            .write_errors
+            .as_ref()
+            .and_then(|errors| errors.iter().min_by_key(|e| e.index))
+        {
+            Some(first) => Refused::At(first.index, format!("{} ({})", first.message, first.code)),
+            None => Refused::Batch,
+        },
+        ErrorKind::Write(_)
+        | ErrorKind::Command(_)
+        | ErrorKind::InvalidArgument { .. }
+        | ErrorKind::BsonSerialization(_) => Refused::Batch,
+        _ => Refused::Fatal,
+    }
 }
 
 /// Restore the chunk stream. A reader reassembles documents and cuts them into
@@ -887,16 +1064,29 @@ impl BatchWriter for InsertMany<'_> {
 /// of its documents. So a failing reader raises `stop` and waits for the insert
 /// in flight; a failing writer closes its end, which stops the reader at once
 /// even while it waits on the network.
+#[cfg(test)]
 async fn apply_data(
     writer: &dyn BatchWriter,
     targets: &HashMap<u32, ItemMeta>,
     src: &mut dyn ChunkSource,
 ) -> Result<()> {
+    apply_data_tolerating(writer, targets, src, None).await
+}
+
+/// [`apply_data`]; a best-effort restore (`failures`) records a collection's
+/// stream it cannot decode — and drops the rest of it — and every document or
+/// batch the server refuses, and goes on.
+async fn apply_data_tolerating(
+    writer: &dyn BatchWriter,
+    targets: &HashMap<u32, ItemMeta>,
+    src: &mut dyn ChunkSource,
+    failures: Option<&Failures>,
+) -> Result<()> {
     let (tx, mut rx) = mpsc::channel::<Batch>(1);
     let stop = AtomicBool::new(false);
     let stop = &stop;
     let read = async move {
-        let outcome = read_batches(targets, src, &tx).await;
+        let outcome = read_batches(targets, src, &tx, failures).await;
         if outcome.is_err() {
             stop.store(true, Ordering::Relaxed);
         }
@@ -907,7 +1097,10 @@ async fn apply_data(
             if stop.load(Ordering::Relaxed) {
                 break;
             }
-            writer.write(batch).await?;
+            match failures {
+                Some(failures) => writer.write_best_effort(batch, failures).await?,
+                None => writer.write(batch).await?,
+            }
         }
         Ok(())
     };
@@ -931,14 +1124,70 @@ async fn read_batches(
     targets: &HashMap<u32, ItemMeta>,
     src: &mut dyn ChunkSource,
     tx: &mpsc::Sender<Batch>,
+    failures: Option<&Failures>,
 ) -> Result<()> {
     let mut current: Option<CurrentItem> = None;
+    // A best-effort restore's item whose stream could not be decoded: the
+    // rest of it is dropped.
+    let mut broken: Option<u32> = None;
     loop {
         let event = tokio::select! {
             biased;
             () = tx.closed() => return Ok(()),
             event = src.next() => event?,
         };
+        let (item_id, ends) = match &event {
+            ChunkEvent::Chunk { item_id, .. } => (Some(*item_id), false),
+            ChunkEvent::ItemEnd { item_id, .. } | ChunkEvent::ItemSkipped { item_id, .. } => {
+                (Some(*item_id), true)
+            }
+            ChunkEvent::End => (None, true),
+        };
+        if broken.is_some() && broken == item_id {
+            if ends {
+                broken = None;
+            }
+            continue;
+        }
+        broken = None;
+        let ready = match (read_event(targets, &mut current, event, failures), failures) {
+            (Ok(Some(ready)), _) => ready,
+            (Ok(None), _) => {
+                if let Some(open) = current.take() {
+                    forward(tx, open.finish()?).await;
+                }
+                return Ok(());
+            }
+            (Err(error), None) => return Err(error),
+            (Err(error), Some(failures)) => {
+                let what = item_id.and_then(|id| targets.get(&id)).map_or_else(
+                    || format!("item {}", item_id.unwrap_or_default()),
+                    |meta| format!("collection {}.{}", meta.database, meta.collection),
+                );
+                failures.record_error(what, &error);
+                current = None;
+                if !ends {
+                    broken = item_id;
+                }
+                Vec::new()
+            }
+        };
+        if !forward(tx, ready).await {
+            return Ok(());
+        }
+    }
+}
+
+/// One event of [`read_batches`]: the batches it completed, or `None` at the
+/// end of the stream. A best-effort restore (`failures`) lets a skipped item
+/// through and keeps the whole documents of one that ends truncated.
+fn read_event(
+    targets: &HashMap<u32, ItemMeta>,
+    current: &mut Option<CurrentItem>,
+    event: ChunkEvent,
+    failures: Option<&Failures>,
+) -> Result<Option<Vec<Batch>>> {
+    {
         let ready = match event {
             ChunkEvent::Chunk { item_id, data, .. } => {
                 let mut ready = Vec::new();
@@ -971,8 +1220,38 @@ async fn read_batches(
                         ),
                     ));
                 }
-                open.finish()?.into_iter().collect()
+                match failures {
+                    // Its whole documents are inserted even when it ends in
+                    // a truncated one, which is recorded.
+                    Some(failures) if !open.buf.is_empty() => {
+                        failures.record(
+                            format!(
+                                "collection {}.{}",
+                                open.target.database, open.target.collection
+                            ),
+                            format!(
+                                "trailing {} bytes after the last whole document, not restored",
+                                open.buf.len()
+                            ),
+                        );
+                        open.whole_documents().into_iter().collect()
+                    }
+                    _ => open.finish()?.into_iter().collect(),
+                }
             }
+            // A best-effort restore keeps what arrived of it, as it does of
+            // everything; the session records it.
+            ChunkEvent::ItemSkipped { item_id, .. } if failures.is_some() => match current.take() {
+                Some(open) if open.item_id == item_id => {
+                    // What was decoded of it is inserted; a partial trailing
+                    // document cannot be.
+                    open.whole_documents().into_iter().collect()
+                }
+                other => {
+                    *current = other;
+                    Vec::new()
+                }
+            },
             // A MongoDB source copies a collection as its cursor reads it and
             // never gives one up; its documents are inserted as they arrive,
             // so a skipped collection could not be taken back anyway.
@@ -982,16 +1261,9 @@ async fn read_batches(
                     format!("MongoDB restore cannot skip item={item_id}: {reason}"),
                 ));
             }
-            ChunkEvent::End => {
-                if let Some(open) = current.take() {
-                    forward(tx, open.finish()?).await;
-                }
-                return Ok(());
-            }
+            ChunkEvent::End => return Ok(None),
         };
-        if !forward(tx, ready).await {
-            return Ok(());
-        }
+        Ok(Some(ready))
     }
 }
 
@@ -1066,6 +1338,12 @@ impl CurrentItem {
             target: Arc::clone(&self.target),
             docs: std::mem::take(&mut self.batch),
         }
+    }
+
+    /// The trailing batch of the item's whole documents, whatever is left
+    /// after them (a best-effort restore).
+    fn whole_documents(mut self) -> Option<Batch> {
+        (!self.batch.is_empty()).then(|| self.take_batch())
     }
 
     /// Close the item: its trailing batch, if any, once every byte it received
@@ -1530,6 +1808,140 @@ mod tests {
             allowed.ok,
             "overwrite must allow restoring over existing collection"
         );
+    }
+
+    /// A best-effort restore goes past a failed check, never past a guard:
+    /// an existing collection is replaced only with `--overwrite`.
+    #[test]
+    fn an_existing_collection_is_a_guard_and_an_older_destination_is_not() {
+        let payload = crate::model::test_fixture();
+        let plan = plan_for(&payload);
+        let blocked = assess(&plan, &payload, &probe(6, &["appdb.accounts"]), false);
+        assert!(
+            blocked.overridable_failures().is_none(),
+            "an existing collection is never gone past: {blocked:?}"
+        );
+        let older = assess(&plan, &payload, &probe(5, &[]), false);
+        assert!(!older.ok);
+        let overridable = older.overridable_failures().expect("no guard failed");
+        assert!(
+            overridable
+                .iter()
+                .any(|check| check.name == "server_version"),
+            "{overridable:?}"
+        );
+    }
+
+    // --- best-effort restore (--dangerous-skip-verify) ----------------------
+
+    /// A refused document is named in the report by its `_id`.
+    #[test]
+    fn a_refused_document_is_named_by_its_id() {
+        use mongodb::bson::rawdoc;
+        assert_eq!(document_id(&rawdoc! { "_id": 10, "age": "ten" }), "10");
+        assert_eq!(document_id(&rawdoc! { "_id": "x" }), "\"x\"");
+        assert_eq!(document_id(&rawdoc! { "age": 1 }), "(none)");
+    }
+
+    /// A collection whose stream cannot be decoded is recorded and the rest
+    /// of it dropped; the next collection restores whole. Without a ledger
+    /// the same stream fails the run.
+    #[tokio::test]
+    async fn a_best_effort_restore_drops_an_undecodable_stream_and_goes_on() {
+        let tiny = encoded(&tiny_docs(10));
+        let script = || {
+            let mut broken = encoded(&tiny_docs(1));
+            broken.extend_from_slice(&[0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]);
+            let mut steps = vec![
+                Step::Event(ChunkEvent::Chunk {
+                    item_id: 0,
+                    offset: 0,
+                    data: broken.clone(),
+                }),
+                Step::Event(ChunkEvent::Chunk {
+                    item_id: 0,
+                    offset: broken.len() as u64,
+                    data: vec![0xee; 64],
+                }),
+                Step::Event(ChunkEvent::ItemEnd {
+                    item_id: 0,
+                    total: broken.len() as u64 + 64,
+                    blake3: "0".repeat(64),
+                }),
+            ];
+            steps.extend(item_steps(1, &tiny));
+            Script(steps.into())
+        };
+        let recorder = Recorder::default();
+        let failures = Failures::new();
+        apply_data_tolerating(&recorder, &targets(), &mut script(), Some(&failures))
+            .await
+            .expect("a best-effort restore goes on");
+        assert_eq!(failures.total(), 1);
+        assert!(
+            failures.since(0).1[0].contains("collection appdb.blobs"),
+            "{:?}",
+            failures.since(0)
+        );
+        let restored: Vec<u8> = recorder
+            .batches()
+            .iter()
+            .filter(|(namespace, _)| namespace == "appdb.tiny")
+            .flat_map(|(_, docs)| docs.concat())
+            .collect();
+        assert_eq!(restored, tiny, "the next collection restores whole");
+
+        apply_data(&Recorder::default(), &targets(), &mut script())
+            .await
+            .expect_err("a verified restore fails on it");
+    }
+
+    /// A batch the server refuses is recorded, and the restore goes on with
+    /// the next; a collection the source gave up keeps what arrived of it.
+    #[tokio::test]
+    async fn a_best_effort_restore_records_refused_batches_and_keeps_a_given_up_collection() {
+        let failing = Recorder {
+            fail: true,
+            ..Recorder::default()
+        };
+        let mut steps = item_steps(0, &encoded(&tiny_docs(3)));
+        steps.extend(item_steps(1, &encoded(&tiny_docs(2))));
+        let failures = Failures::new();
+        apply_data_tolerating(
+            &failing,
+            &targets(),
+            &mut Script(steps.into()),
+            Some(&failures),
+        )
+        .await
+        .expect("refused batches are recorded");
+        assert_eq!(failures.total(), 2, "{:?}", failures.since(0));
+        assert!(failures.since(0).1[0].contains("insert into appdb.blobs"));
+
+        let docs = encoded(&tiny_docs(4));
+        let steps = vec![
+            Step::Event(ChunkEvent::Chunk {
+                item_id: 1,
+                offset: 0,
+                data: docs.clone(),
+            }),
+            Step::Event(ChunkEvent::ItemSkipped {
+                item_id: 1,
+                reason: "unreadable".to_string(),
+            }),
+        ];
+        let recorder = Recorder::default();
+        let failures = Failures::new();
+        apply_data_tolerating(
+            &recorder,
+            &targets(),
+            &mut Script(steps.into()),
+            Some(&failures),
+        )
+        .await
+        .expect("a given-up collection is kept as it arrived");
+        assert_eq!(recorder.batches().len(), 1);
+        assert_eq!(recorder.batches()[0].1.concat(), docs);
     }
 
     fn plan_for(payload: &MongoPlanPayload) -> BackupPlan {

@@ -51,6 +51,7 @@ sudo rust-backup filesystem destination \
 | `--allow-atime-updates[=bool]` | `RUST_BACKUP_ALLOW_ATIME_UPDATES` | falso | sorgente | accetta che la lettura aggiorni l'**access time** di file e directory. Serve solo quando il processo non è proprietario dei file o delle directory e non ha `CAP_FOWNER`: in quel caso `O_NOATIME` viene rifiutato dal kernel e senza questo flag la corsa termina prima di trasferire qualsiasi byte |
 | `--audit-jobs <n>` | `RUST_BACKUP_AUDIT_JOBS` | `4` | sorgente | thread con cui l'audit di immutabilità legge e calcola l'hash dei file (1–64). Vedi [Costo dell'impronta](#costo-dellimpronta-e-limiti-di-perimetro) |
 | `--hot-backup[=bool]` | `RUST_BACKUP_HOT_BACKUP` | falso | entrambi | backup **a caldo** di un albero che resta in uso: niente audit di immutabilità, i file cambiati mentre vengono letti sono saltati invece di far fallire la copia; la destinazione deve passarlo anch'essa. Vedi [Backup a caldo](#backup-a-caldo---hot-backup) |
+| `--dangerous-skip-verify[=bool]` | `RUST_BACKUP_DANGEROUS_SKIP_VERIFY` | falso | destinazione | **pericoloso**: ripristino *best effort*, mai verificato. Ogni file, directory, link, metadato o controllo di preflight che fallisce viene registrato e il ripristino prosegue; nulla di ciò che ha scritto viene rimosso, nemmeno un file parziale; alla fine un rapporto elenca cosa è fallito, exit `0` con `status="unverified"`. La sorgente resta in sola lettura e sottoposta all'audit. Vedi [Ripristino best effort](#ripristino-best-effort---dangerous-skip-verify) |
 | `--follow-symlinks[=bool]` | `RUST_BACKUP_FOLLOW_SYMLINKS` | falso | entrambi | **rifiutato da questa build**: seguire un link potrebbe uscire dalla root dichiarata e non preserverebbe il link come tale. I symlink vengono comunque copiati *come symlink* |
 | `--preserve-xattr[=bool]` | `RUST_BACKUP_PRESERVE_XATTR` | falso | entrambi | **rifiutato da questa build**: gli attributi estesi saranno supportati quando esisterà un'implementazione sicura compatibile con `forbid(unsafe_code)` |
 | `-P preserve_ownership=true\|false` | — | `true` | destinazione | stesso parametro di `--no-preserve-ownership`, ma con il nome positivo: è la forma usata nello YAML |
@@ -358,13 +359,51 @@ cosa; una build precedente alla 1.3.0 non riconosce il piano.
 Per una copia **1:1** fermare l'applicazione e lanciare la copia senza
 `--hot-backup`: solo allora l'audit prova che l'albero non è cambiato.
 
+## Ripristino best effort (`--dangerous-skip-verify`)
+
+Con `--dangerous-skip-verify` (o `dangerous_skip_verify: true` nel YAML) la
+destinazione scrive tutto ciò che il filesystem accetta e registra il resto,
+senza fermarsi e senza rileggere nulla. Le regole comuni a tutti i moduli —
+guardie, esito, rapporto, compatibilità — sono in
+[Ripristino best effort](README.md#ripristino-best-effort---dangerous-skip-verify).
+
+```bash
+rust-backup filesystem destination --to coord:7835 --channel fs --root /srv/restore \
+  --yes --dangerous-skip-verify
+```
+
+- **Preflight.** I controlli falliti (`ownership` senza privilegi, `special_files`
+  senza `CAP_MKNOD`, …) vengono registrati e il ripristino prosegue. La guardia
+  `destination-empty` no: una root non vuota rifiuta il piano (exit `3`) a meno
+  di `--overwrite`, che la svuota come sempre.
+- **Voci.** Una directory, un file, un link o un nodo speciale che non si può
+  creare è registrato (`directory a/b`, `file a/b/c.txt`, `symlink …`) e si
+  passa al successivo; una voce dentro una directory mancata fallisce a sua
+  volta ed è registrata anch'essa. Un file la cui scrittura fallisce a metà (per
+  esempio disco pieno) **resta** con i byte scritti, è registrato e il resto
+  del suo flusso viene scartato.
+- **Metadati.** Proprietario, permessi e date che non si applicano sono
+  registrati per voce (`metadata of a/b/c.txt`). Un file mai creato non ha un
+  secondo fallimento per i suoi metadati. Senza privilegi conviene
+  `--no-preserve-ownership`: altrimenti ogni voce registra il suo `chown`
+  rifiutato.
+- **File illeggibili alla sorgente.** In un backup a caldo, un file che la
+  sorgente non riesce ad aprire viene ceduto (`ItemSkipped`) invece di fermare
+  la copia, solo verso una destinazione best effort, e la destinazione lo
+  registra. In un backup a freddo l'audit della sorgente legge ogni file prima
+  di iniziare e si ferma su un file illeggibile: è la sorgente, non la
+  destinazione, e non cambia.
+- **Nessuna rilettura** e **nulla viene rimosso**: né a fine corsa, né dopo un
+  errore, né su interruzione — il file parziale incluso.
+
 ## Interruzioni
 
 `SIGINT`/`SIGTERM` interrompono: il file attivo viene rimosso, nessuna riga
 `VERIFIED` viene stampata, l'uscita è diversa da zero. I file già completati
 restano su disco: un ripristino interrotto lascia un *albero* parziale, mai un
 *file* parziale — e nulla di esso è certificato. Per ripetere, rilanciare con
-`--overwrite` (o svuotare la root).
+`--overwrite` (o svuotare la root). Con `--dangerous-skip-verify` neppure il
+file attivo viene rimosso: resta parziale, e il messaggio finale lo dice.
 
 ## Anteprima senza trasferire nulla
 

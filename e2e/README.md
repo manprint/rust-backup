@@ -25,6 +25,7 @@ return non-zero on any failure.
 | `bandwidth_netem.sh` | T-BW | 6 | asymmetric bandwidth/RTT, backpressure proof |
 | `s3_minio_test.sh` | T-S3-IMMUT, T-IMMUT-S3-LP, T-S3-SEG, T-S3-LISTING, T-S3-LISTING-SEG, T-S3-LISTING-REFUSE, T-S3-PROGRESSIVE-OLD-PEER | 5, 4.7 | MinIO 1:1 + a full run under a read-only policy, proven from `mc admin trace` and by a refused write; a progressive segmented run (cut while the bucket is listed); `--listing-only` (no `HeadObject` in the source trace, headers carried in the stream, single and segmented) and its mid-transfer refusal of a tagged object; a 1.6.1 destination (`ghcr.io/manprint/rust-backup:1.6.1`, `RB_E2E_OLD_IMAGE`) refusing a progressive run at preflight, writing nothing (skipped when the image cannot be pulled) |
 | `s3_stalled_requests.sh` | T-S3-STALL-TOKEN, T-S3-STALL-ALL | — | the destination reaches MinIO through a fault proxy: every `ListObjectsV2` with a continuation token and the first read-back `GetObject` left unanswered, upload bodies slowed past `RUST_BACKUP_S3_RESPONSE_TIMEOUT` — the segmented run verifies, the pages asked afresh from the last key, the GET retried, no upload cut; every listing left unanswered — the destination fails in bounded time naming the stalled level; source unchanged |
+| `dangerous_skip_verify.sh [MODULE ...]` | T-DSV-PG, T-DSV-MONGO, T-DSV-FS, T-DSV-S3 | — | `--dangerous-skip-verify`, a best-effort restore, on every destination (all four modules by default). Each meets real failures and goes past them: PostgreSQL 16 → 13 (an older server, a multirange table, a `NULLS NOT DISTINCT` constraint, a `BEGIN ATOMIC` function, `pg_database_owner`); documents a MongoDB validator refuses, each named by `_id`; files a mode-555 directory refuses, and on a hot backup a mode-000 source file given up; S3 objects (one multipart) a destination policy denies, plus an unexpected object in the prefix. Both peers exit 0 with NOT VERIFIED and `status="unverified"`, the report lists every failure, everything else is whole and nothing is removed, also when the source dies or the destination is interrupted mid-load (`run STOPPED`, partial database/file kept). A guard (existing database/collection/object, non-empty root) still exits 3. Source untouched: its audit, and its server log/trace holds only reads. The filesystem cases skip as root |
 | `s3_aws_test.sh` | — | 5 | credential-gated real AWS S3 smoke |
 | `resource_hygiene_check.sh` | T-HYGIENE | 8 | static guard: every e2e script parses, and each one only removes namespaces/containers it created. Run by `full_matrix.sh`; no Docker or sudo |
 | `full_matrix.sh` | — | 8 | non-privileged matrix; Docker DBs and sudo tests opt in |
@@ -45,14 +46,18 @@ boundary: it permits arbitrary root code. Use it only on a disposable test host,
 or expose a root-owned runner with narrowly validated inputs.
 
 `full_matrix.sh` runs plain and TLS relay (one and four carriers), the non-sudo
-fault bank, session orchestration, resource hygiene, and MinIO. Set
+fault bank, session orchestration, resource hygiene, MinIO, and the filesystem
+and S3 best-effort cases. Set
 `RUST_BACKUP_PRIVILEGED=1` for the filesystem metadata and matrix runs, ENOSPC,
 transport and bandwidth sudo tests.
 Set `RUST_BACKUP_FULL_DB_MATRIX=1` to additionally run PostgreSQL 10..19 and
-MongoDB 4..9 same-version matrices plus the configured cross-version pairs.
+MongoDB 4..9 same-version matrices plus the configured cross-version pairs, and
+the PostgreSQL and MongoDB best-effort cases.
 Each successful E2E path calls `rb_assert_formal_verification`: both peers must
 print their formal verified message, finish at `status="verified"` and `100.0%`,
-and report the same 64-character payload BLAKE3.
+and report the same 64-character payload BLAKE3. The one exception is
+`dangerous_skip_verify.sh`, whose runs are best effort by design: there both
+peers must say NOT VERIFIED and finish at `status="unverified"`, never verified.
 
 ## Backend helpers in `e2e/lib.sh`
 

@@ -19,6 +19,7 @@ fn params_from_env() -> Option<PostgresParams> {
         omit_columns: Vec::new(),
         accept_omitted_columns: false,
         keep_uncertified: false,
+        dangerous_skip_verify: false,
         host,
         port: std::env::var("RUST_BACKUP_PG_PORT")
             .ok()

@@ -47,6 +47,7 @@ rust-backup mongodb destination \
 | `--overwrite[=bool]` | `RUST_BACKUP_OVERWRITE` | falso | destinazione | autorizza il ripristino su collection già esistenti, eliminandole prima. Va confermato con gli host (vedi `--overwrite` più sotto) |
 | `--audit-jobs <n>` | `RUST_BACKUP_AUDIT_JOBS` | `4` | sorgente | letture parallele dell'audit di immutabilità (1–64). Vedi [Quanto costa l'audit](#quanto-costa-laudit---audit-jobs) |
 | `--hot-backup[=bool]` | `RUST_BACKUP_HOT_BACKUP` | falso | entrambi | backup **a caldo** di un database che resta in linea: niente audit di immutabilità, ogni collection copiata come la legge il suo cursore; la destinazione deve passarlo anch'essa. Vedi [Backup a caldo](#backup-a-caldo---hot-backup) |
+| `--dangerous-skip-verify[=bool]` | `RUST_BACKUP_DANGEROUS_SKIP_VERIFY` | falso | destinazione | **pericoloso**: ripristino *best effort*, mai verificato. Ogni documento, collection, indice o controllo di preflight che fallisce viene registrato e il ripristino prosegue; nulla di ciò che ha scritto viene rimosso; alla fine un rapporto elenca cosa è fallito, exit `0` con `status="unverified"`. La sorgente resta in sola lettura e sottoposta all'audit. Vedi [Ripristino best effort](#ripristino-best-effort---dangerous-skip-verify) |
 | `-P allow_skipped_namespaces=true` | — | falso | sorgente | accetta una copia parziale che omette i namespace non riproducibili (viste, collection time-series) |
 
 Valgono inoltre tutti i flag di trasporto di [02 — Trasporto](02-trasporto.md).
@@ -164,6 +165,47 @@ conferma mostra anche utente e database di autenticazione effettivamente usati
 mai mostrata. Si conferma al
 terminale o in anticipo con `--confirm-overwrite`; `--yes` da solo non basta.
 Dettagli in [Conferma dell'overwrite](02-trasporto.md#conferma-delloverwrite---overwrite).
+
+## Ripristino best effort (`--dangerous-skip-verify`)
+
+Con `--dangerous-skip-verify` (o `dangerous_skip_verify: true` nel YAML) la
+destinazione inserisce tutto ciò che il server accetta e registra il resto,
+senza fermarsi e senza rileggere nulla. Le regole comuni a tutti i moduli —
+guardie, esito, rapporto, compatibilità — sono in
+[Ripristino best effort](README.md#ripristino-best-effort---dangerous-skip-verify).
+
+```bash
+RUST_BACKUP_URI="mongodb://root:…@mongo-destination.internal:27017/?authSource=admin" \
+rust-backup mongodb destination --to coord:7835 --channel mongo-prod --database app \
+  --yes --dangerous-skip-verify
+```
+
+- **Preflight.** I controlli falliti vengono registrati e il ripristino
+  prosegue, tranne le guardie: una collection che esiste già
+  (`collection:<db.collection>`, a meno di `--overwrite`), un namespace di
+  sistema (`namespaces`) e un piano i cui elementi non corrispondono alle sue
+  collection (`plan_items`) rifiutano il piano (exit `3`).
+- **Collection.** Una collection che il server non crea (opzioni, validatore,
+  collation che la destinazione non conosce) è registrata (`create collection
+  app.people`); i suoi documenti vengono comunque inviati, e il server li
+  inserisce in una collection creata con le opzioni predefinite, o li rifiuta.
+- **Documenti.** Gli inserimenti restano ordinati. Un documento che il server
+  rifiuta (un validatore, una chiave duplicata, un limite di dimensione) costa
+  solo se stesso: è registrato con il suo `_id` e l'inserimento riprende dal
+  documento successivo dello stesso batch.
+
+  ```text
+  document _id=10 into appdb.people: Document failed validation (121)
+  ```
+
+  Un flusso che non si decodifica più è registrato come `collection
+  appdb.blobs`: i documenti già inseriti restano, il resto di quella collection
+  viene scartato e si passa alla successiva.
+- **Indici.** Ogni indice va da solo: quello che non si costruisce è
+  registrato (`index <nome> on app.people`) e gli altri vengono costruiti. Gli
+  indici TTL vengono creati alla fine, come in ogni ripristino.
+- **Nessuna rilettura** e **nulla viene rimosso**: le collection create dalla
+  corsa restano, a fine corsa, dopo un errore e su interruzione.
 
 ## Privilegi
 

@@ -699,6 +699,18 @@ fn changed_since_planned(hot: bool, error: BackupError) -> Result<String> {
     }
 }
 
+/// The reason to give up the object `key`: [`changed_since_planned`]'s, or —
+/// the destination restores best effort (`--dangerous-skip-verify`) — any
+/// failure to read it. The source is only read either way; a cold run's audit
+/// still compares it, whole, before and after.
+fn given_up(hot: bool, best_effort: bool, key: &str, error: BackupError) -> Result<String> {
+    match changed_since_planned(hot, error) {
+        Ok(reason) => Ok(reason),
+        Err(error) if best_effort => Ok(format!("S3 object {key:?} could not be read: {error}")),
+        Err(error) => Err(error),
+    }
+}
+
 /// What the transfer pipeline hands the sender for one plan item (by its
 /// index in the plan), in plan order.
 enum Ahead {
@@ -713,7 +725,8 @@ enum Ahead {
     /// A large object, streamed by the sender itself.
     Stream { index: usize },
     /// A hot backup's small object that could not be read whole: replaced or
-    /// removed since it was planned.
+    /// removed since it was planned; or, for a destination that restores best
+    /// effort, one that could not be read at all.
     Changed { index: usize, reason: String },
 }
 
@@ -817,6 +830,9 @@ impl Source for S3Source {
         // One buffer for the streamed objects, filled to a full wire chunk per
         // read.
         let mut buffer = vec![0_u8; CHUNK_SIZE];
+        // The destination restores best effort: an object that cannot be read
+        // is given up, not a failure of the run.
+        let best_effort = sink.best_effort();
         loop {
             while queued < objects.len() && ahead.len() < REQUEST_CONCURRENCY {
                 let bytes = plan.items[queued].estimated_bytes;
@@ -832,6 +848,7 @@ impl Source for S3Source {
                         break;
                     };
                     let object = objects[index].clone();
+                    let key = object.key.clone();
                     let fetch = fetch_whole(self.s3.clone(), Arc::clone(&params), object, headed);
                     let hot = self.params.hot_backup;
                     ahead.push_back(AbortOnDrop(tokio::spawn(async move {
@@ -842,7 +859,7 @@ impl Source for S3Source {
                                 body,
                                 _permit: permit,
                             }),
-                            Err(error) => changed_since_planned(hot, error)
+                            Err(error) => given_up(hot, best_effort, &key, error)
                                 .map(|reason| Ahead::Changed { index, reason }),
                         }
                     })));
@@ -873,7 +890,8 @@ impl Source for S3Source {
                     let item = &plan.items[index];
                     if body.len() as u64 != item.estimated_bytes {
                         let error = changed_size(&item.name);
-                        let reason = changed_since_planned(self.params.hot_backup, error)?;
+                        let reason =
+                            given_up(self.params.hot_backup, best_effort, &item.name, error)?;
                         sink.skip_item(item.id, &reason).await?;
                         continue;
                     }
@@ -899,7 +917,8 @@ impl Source for S3Source {
                         .await
                     {
                         // Whatever was sent of it is dropped by the destination.
-                        let reason = changed_since_planned(self.params.hot_backup, error)?;
+                        let reason =
+                            given_up(self.params.hot_backup, best_effort, &item.name, error)?;
                         sink.skip_item(item.id, &reason).await?;
                     }
                 }
@@ -1596,5 +1615,20 @@ mod tests {
         ));
         let transfer = BackupError::phase(Phase::Transfer, "connection reset");
         assert!(changed_since_planned(true, transfer).is_err());
+    }
+
+    /// For a destination that restores best effort, any object that cannot be
+    /// read is given up and named; for any other, only a hot backup's changed
+    /// object is.
+    #[test]
+    fn a_best_effort_destination_lets_the_source_give_up_an_unreadable_object() {
+        let denied = || BackupError::phase(Phase::Transfer, "AccessDenied");
+        let reason = given_up(false, true, "k", denied()).expect("best effort: a skip");
+        assert!(reason.contains("\"k\" could not be read"), "{reason}");
+        assert!(reason.contains("AccessDenied"), "{reason}");
+        assert!(given_up(false, false, "k", denied()).is_err());
+        assert!(given_up(true, false, "k", denied()).is_err());
+        let reason = given_up(true, false, "k", changed_size("k")).expect("hot: a skip");
+        assert!(reason.contains("changed size"), "{reason}");
     }
 }

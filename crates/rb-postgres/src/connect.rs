@@ -1686,6 +1686,7 @@ mod tests {
             omit_columns: Vec::new(),
             accept_omitted_columns: false,
             keep_uncertified: false,
+            dangerous_skip_verify: false,
             host,
             port: std::env::var("RUST_BACKUP_PG_PORT")
                 .ok()
@@ -1728,6 +1729,7 @@ mod tests {
             omit_columns: Vec::new(),
             accept_omitted_columns: false,
             keep_uncertified: false,
+            dangerous_skip_verify: false,
             host: "127.0.0.1".into(),
             port,
             user: "u".into(),

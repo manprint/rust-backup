@@ -29,7 +29,8 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::{mpsc, Semaphore};
 use tokio::task::JoinSet;
 
-use rb_core::channel::{ChunkEvent, ChunkSink, ChunkSource};
+use rb_core::best_effort::Failures;
+use rb_core::channel::{ChunkEvent, ChunkSink, ChunkSource, ItemEvents};
 use rb_core::error::{BackupError, Phase, Result};
 use rb_core::module::{BackupModule, Destination, OverwriteTarget, Source, TargetParams};
 use rb_core::plan::{human_bytes, summarize, BackupPlan, PlanItem, Preflight};
@@ -202,6 +203,13 @@ pub struct S3Params {
     /// needs no setting of its own.
     #[serde(default)]
     pub listing_only: bool,
+    /// Destination: restore best effort (`--dangerous-skip-verify`). Nothing
+    /// is read back; an object that cannot be stored is recorded and the
+    /// restore goes on with the next; nothing is removed to undo the run (an
+    /// unfinished multipart upload is still aborted: S3 shows no object for
+    /// it). The run is reported NOT VERIFIED.
+    #[serde(default)]
+    pub dangerous_skip_verify: bool,
 }
 
 impl fmt::Debug for S3Params {
@@ -221,6 +229,7 @@ impl fmt::Debug for S3Params {
             .field("overwrite", &self.overwrite)
             .field("hot_backup", &self.hot_backup)
             .field("listing_only", &self.listing_only)
+            .field("dangerous_skip_verify", &self.dangerous_skip_verify)
             .finish()
     }
 }
@@ -377,6 +386,7 @@ impl BackupModule for Module {
         let params: S3Params = params.deserialize()?;
         validate_params(&params)?;
         Ok(Box::new(S3Destination {
+            failures: params.dangerous_skip_verify.then(Failures::new),
             params,
             headers: std::sync::Mutex::new(BTreeMap::new()),
             scope: std::sync::Mutex::new(None),
@@ -399,6 +409,18 @@ struct S3Destination {
     /// stale keys it removes are the ones the preflight found, instead of a
     /// second listing of the same range before the first byte.
     scope: std::sync::Mutex<Option<ListedScope>>,
+    /// The ledger of a best-effort restore (`--dangerous-skip-verify`).
+    failures: Option<Failures>,
+}
+
+/// The small-object upload pipeline of one `stream_in`, and the in-stream
+/// headers of a listing-only plan it received.
+struct Pipeline {
+    budget: Arc<Semaphore>,
+    /// Each upload in flight, ending with the source key it stores.
+    uploads: JoinSet<(String, Result<()>)>,
+    headers: BTreeMap<u32, Vec<u8>>,
+    header_bytes: usize,
 }
 
 /// The destination keys of one range, as the preflight listed them.
@@ -940,6 +962,10 @@ impl Destination for S3Destination {
         self.params.hot_backup
     }
 
+    fn best_effort(&self) -> Option<Failures> {
+        self.failures.clone()
+    }
+
     fn accepts_segments(&self) -> bool {
         // Preflight, `--overwrite` and the read-back are all scoped to the
         // plan's key range (`S3Plan::range`), and the ranges of a run's
@@ -967,9 +993,11 @@ impl Destination for S3Destination {
                     false,
                     Preflight::pass().check("bucket", true, "destination bucket will be created"),
                 ),
+                // Guards: a bucket nobody allowed this run to create, or one it
+                // cannot reach, is a refusal even for a best-effort restore.
                 Ok(false) => (
                     false,
-                    Preflight::pass().check(
+                    Preflight::pass().guard(
                         "bucket",
                         false,
                         "destination bucket is missing; set create_bucket=true to permit creation",
@@ -977,7 +1005,7 @@ impl Destination for S3Destination {
                 ),
                 Err(error) => (
                     false,
-                    Preflight::pass().check("bucket", false, error.to_string()),
+                    Preflight::pass().guard("bucket", false, error.to_string()),
                 ),
             };
         // The destination never trusts the source's own fidelity gate: the plan
@@ -1106,7 +1134,9 @@ impl Destination for S3Destination {
                 )?;
                 let current = read_destination_policy(&client, &self.params.bucket).await?;
                 let (ok, detail) = policy_replacement(&wanted, &current, self.params.overwrite);
-                result = result.check("bucket-policy", ok, detail);
+                // A guard: the policy the bucket has is replaced only with
+                // `--overwrite`, best effort or not.
+                result = result.guard("bucket-policy", ok, detail);
             }
             let expected: BTreeSet<_> = target_keys.iter().cloned().collect();
             let range = destination_range(&payload, &self.params);
@@ -1123,7 +1153,9 @@ impl Destination for S3Destination {
                 // plan used to emit 200 000 log lines and bury the handful of
                 // keys an operator actually has to act on.
                 let collisions: Vec<String> = expected.intersection(&actual).cloned().collect();
-                result = result.check(
+                // A guard: an object the bucket holds is replaced only with
+                // `--overwrite`, best effort or not.
+                result = result.guard(
                     "object-collisions",
                     collisions.is_empty(),
                     if collisions.is_empty() {
@@ -1178,63 +1210,8 @@ impl Destination for S3Destination {
             }
             create_destination_bucket(&client, &self.params).await?;
         }
-        let expected_keys: BTreeSet<_> = payload
-            .objects
-            .iter()
-            .map(|object| target_key(&payload, self.params.prefix.as_deref(), &object.key))
-            .collect::<Result<_>>()?;
         if self.params.overwrite {
-            let range = destination_range(&payload, &self.params);
-            // The preflight of this plan listed the same range a moment ago.
-            // A key that appeared in it since is not removed here, and the
-            // read-back, which lists the range again, fails on it: the copy is
-            // never certified with a stranger in its scope.
-            let actual_keys = match self.take_scope(range.as_ref()) {
-                Some(keys) => keys,
-                None => {
-                    list_keys(
-                        &client,
-                        &self.params.bucket,
-                        self.params.prefix.as_deref(),
-                        range.as_ref(),
-                        Phase::Apply,
-                    )
-                    .await?
-                }
-            };
-            // Independent requests: one at a time, an --overwrite into a
-            // prefix of 100 000 stale keys was 100 000 sequential round-trips
-            // before the first payload byte.
-            let removals: Vec<_> = actual_keys
-                .difference(&expected_keys)
-                .map(|stale| {
-                    let request = client
-                        .delete_object()
-                        .bucket(&self.params.bucket)
-                        .key(stale);
-                    async move {
-                        request.send().await.map(|_| ()).map_err(|error| {
-                            sdk_error(
-                                Phase::Apply,
-                                format!("remove stale S3 object {stale:?}"),
-                                error,
-                            )
-                        })
-                    }
-                })
-                .collect();
-            let removed = removals.len();
-            stream::iter(removals)
-                .buffer_unordered(REQUEST_CONCURRENCY)
-                .try_collect::<Vec<()>>()
-                .await?;
-            if removed > 0 {
-                tracing::info!(
-                    removed,
-                    bucket = %self.params.bucket,
-                    "removed stale destination objects (--overwrite)"
-                );
-            }
+            self.remove_stale(&client, &payload).await?;
         }
         // Small objects are received whole and stored by background tasks, at
         // most REQUEST_CONCURRENCY and PIPELINE_BUDGET_KIB of them at a time,
@@ -1243,101 +1220,64 @@ impl Destination for S3Destination {
         // matter; all of them have finished before the policy, the end of
         // stream and the read-back. Dropping the set (an error, an interrupt)
         // aborts whatever is still in flight.
-        let budget = Arc::new(Semaphore::new(PIPELINE_BUDGET_KIB as usize));
-        let mut uploads: JoinSet<Result<()>> = JoinSet::new();
-        let mut headers: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
-        let mut header_bytes = 0_usize;
+        let mut pipeline = Pipeline {
+            budget: Arc::new(Semaphore::new(PIPELINE_BUDGET_KIB as usize)),
+            uploads: JoinSet::new(),
+            headers: BTreeMap::new(),
+            header_bytes: 0,
+        };
         for item in &plan.items {
-            let listed = payload
-                .objects
-                .get(item.id as usize)
-                .ok_or_else(|| BackupError::phase(Phase::Apply, "plan item has no S3 object"))?;
-            let key = target_key(&payload, self.params.prefix.as_deref(), &listed.key)?;
-            while let Some(done) = uploads.try_join_next() {
-                upload_outcome(done)?;
+            while let Some(done) = pipeline.uploads.try_join_next() {
+                let (what, outcome) = upload_outcome(done);
+                self.settle(&what, outcome)?;
             }
-            // A listing-only plan's item opens with its object's description
-            // (`headed`): the catalog entry holds only what the listing said.
-            let mut item_source = headed::ItemSource::new(source, item, payload.headers_in_stream);
-            let described;
-            let object = if payload.headers_in_stream {
-                match item_source.open().await? {
-                    headed::Opened::Skipped => {
-                        self.forget_skipped(&client, &key).await?;
-                        continue;
-                    }
-                    headed::Opened::Headed {
-                        header,
-                        described: object,
-                    } => {
-                        headed::check_described(listed, &object)?;
-                        header_bytes = headed::within_budget(header_bytes, header.len())?;
-                        headers.insert(item.id, header);
-                        described = *object;
-                        &described
-                    }
-                }
-            } else {
-                listed
+            let mut events = ItemEvents::new(source, item.id);
+            let restored = self
+                .restore_item(&client, &payload, item, &mut events, &mut pipeline)
+                .await;
+            let Err(error) = restored else { continue };
+            // A best-effort restore goes on with the next object, unless the
+            // stream itself failed: then nothing further can arrive.
+            let Some(failures) = &self.failures else {
+                return Err(error);
             };
-            let source: &mut dyn ChunkSource = &mut item_source;
-            if item.estimated_bytes > PIPELINE_OBJECT_BYTES {
-                match restore_object(&client, &self.params.bucket, &key, object, item, source)
-                    .await?
-                {
-                    Restored::Stored => {}
-                    Restored::Skipped => self.forget_skipped(&client, &key).await?,
-                }
-                continue;
+            if events.channel_failed() {
+                return Err(error);
             }
-            ensure_declared_size_matches(&key, object, item)?;
-            while uploads.len() >= REQUEST_CONCURRENCY {
-                if let Some(done) = uploads.join_next().await {
-                    upload_outcome(done)?;
-                }
+            failures.record_error(format!("S3 object {:?}", item.name), &error);
+            if !events.discard_rest().await {
+                return Err(error);
             }
-            let permit = Arc::clone(&budget)
-                .acquire_many_owned(pipeline_permits(item.estimated_bytes))
-                .await
-                .map_err(|_| BackupError::phase(Phase::Apply, "S3 upload budget closed"))?;
-            // Stored only once the whole item has arrived and its digest
-            // matched: one `PutObject` instead of the three round-trips of a
-            // multipart upload, and a plain-MD5 ETag as the source has.
-            let Some(body) = receive_whole_object(item, source).await? else {
-                drop(permit);
-                self.forget_skipped(&client, &key).await?;
-                continue;
-            };
-            let (client, bucket, object) =
-                (client.clone(), self.params.bucket.clone(), object.clone());
-            uploads.spawn(async move {
-                let _permit = permit;
-                put_whole_object(&client, &bucket, &key, &object, body).await
-            });
         }
-        while let Some(done) = uploads.join_next().await {
-            upload_outcome(done)?;
+        while let Some(done) = pipeline.uploads.join_next().await {
+            let (what, outcome) = upload_outcome(done);
+            self.settle(&what, outcome)?;
         }
         // A poisoned lock means a panic elsewhere; the read-back then finds no
         // header and fails closed, so the value is stored either way.
         *self
             .headers
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = headers;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = pipeline.headers;
         if let Some(policy) = &payload.policy {
-            let policy = translated_policy(
-                policy,
-                &payload.source_bucket,
-                &self.params.bucket,
-                Phase::Apply,
-            )?;
-            client
-                .put_bucket_policy()
-                .bucket(&self.params.bucket)
-                .policy(policy)
-                .send()
-                .await
-                .map_err(|e| sdk_error(Phase::Apply, "restore bucket policy", e))?;
+            let restored = async {
+                let policy = translated_policy(
+                    policy,
+                    &payload.source_bucket,
+                    &self.params.bucket,
+                    Phase::Apply,
+                )?;
+                client
+                    .put_bucket_policy()
+                    .bucket(&self.params.bucket)
+                    .policy(policy)
+                    .send()
+                    .await
+                    .map(drop)
+                    .map_err(|e| sdk_error(Phase::Apply, "restore bucket policy", e))
+            }
+            .await;
+            self.settle("the bucket policy", restored)?;
         }
         match source.next().await? {
             ChunkEvent::End => Ok(()),
@@ -1364,6 +1304,164 @@ impl Destination for S3Destination {
 }
 
 impl S3Destination {
+    /// `result`, or — a best-effort restore — `Ok` once its error is recorded
+    /// as `what`.
+    fn settle(&self, what: &str, result: Result<()>) -> Result<()> {
+        rb_core::best_effort::tolerate(self.failures.as_ref(), || what.to_string(), result)
+            .map(drop)
+    }
+
+    /// `--overwrite`: remove the keys of the destination scope that are not in
+    /// the plan, before the first payload byte. A best-effort restore records
+    /// a key it cannot remove and goes on.
+    async fn remove_stale(&self, client: &Client, payload: &S3Plan) -> Result<()> {
+        let mut expected_keys = BTreeSet::new();
+        for object in &payload.objects {
+            let key = target_key(payload, self.params.prefix.as_deref(), &object.key);
+            // A key that has no destination name has nothing to keep either;
+            // its own item records why.
+            if let Some(key) = rb_core::best_effort::tolerate(
+                self.failures.as_ref(),
+                || format!("S3 object {:?}", object.key),
+                key,
+            )? {
+                expected_keys.insert(key);
+            }
+        }
+        let range = destination_range(payload, &self.params);
+        // The preflight of this plan listed the same range a moment ago.
+        // A key that appeared in it since is not removed here, and the
+        // read-back, which lists the range again, fails on it: the copy is
+        // never certified with a stranger in its scope.
+        let actual_keys = match self.take_scope(range.as_ref()) {
+            Some(keys) => keys,
+            None => {
+                list_keys(
+                    client,
+                    &self.params.bucket,
+                    self.params.prefix.as_deref(),
+                    range.as_ref(),
+                    Phase::Apply,
+                )
+                .await?
+            }
+        };
+        // Independent requests: one at a time, an --overwrite into a
+        // prefix of 100 000 stale keys was 100 000 sequential round-trips
+        // before the first payload byte.
+        let removals: Vec<_> = actual_keys
+            .difference(&expected_keys)
+            .map(|stale| {
+                let request = client
+                    .delete_object()
+                    .bucket(&self.params.bucket)
+                    .key(stale);
+                async move {
+                    request.send().await.map(|_| ()).map_err(|error| {
+                        sdk_error(
+                            Phase::Apply,
+                            format!("remove stale S3 object {stale:?}"),
+                            error,
+                        )
+                    })
+                }
+            })
+            .collect();
+        let mut removed = 0_usize;
+        let mut outcomes = stream::iter(removals).buffer_unordered(REQUEST_CONCURRENCY);
+        while let Some(outcome) = outcomes.next().await {
+            if outcome.is_ok() {
+                removed += 1;
+            }
+            self.settle("--overwrite", outcome)?;
+        }
+        if removed > 0 {
+            tracing::info!(
+                removed,
+                bucket = %self.params.bucket,
+                "removed stale destination objects (--overwrite)"
+            );
+        }
+        Ok(())
+    }
+
+    /// Restore one plan item, reading its events from `source`: stored now (a
+    /// large object), handed to the upload pipeline (a small one), or — the
+    /// source skipped it — nothing.
+    async fn restore_item(
+        &self,
+        client: &Client,
+        payload: &S3Plan,
+        item: &PlanItem,
+        source: &mut dyn ChunkSource,
+        pipeline: &mut Pipeline,
+    ) -> Result<()> {
+        let listed = payload
+            .objects
+            .get(item.id as usize)
+            .ok_or_else(|| BackupError::phase(Phase::Apply, "plan item has no S3 object"))?;
+        let key = target_key(payload, self.params.prefix.as_deref(), &listed.key)?;
+        // A listing-only plan's item opens with its object's description
+        // (`headed`): the catalog entry holds only what the listing said.
+        let mut item_source = headed::ItemSource::new(source, item, payload.headers_in_stream);
+        let described;
+        let object = if payload.headers_in_stream {
+            match item_source.open().await? {
+                headed::Opened::Skipped => return self.forget_skipped(client, &key).await,
+                headed::Opened::Headed {
+                    header,
+                    described: object,
+                } => {
+                    headed::check_described(listed, &object)?;
+                    pipeline.header_bytes =
+                        headed::within_budget(pipeline.header_bytes, header.len())?;
+                    pipeline.headers.insert(item.id, header);
+                    described = *object;
+                    &described
+                }
+            }
+        } else {
+            listed
+        };
+        let source: &mut dyn ChunkSource = &mut item_source;
+        if item.estimated_bytes > PIPELINE_OBJECT_BYTES {
+            return match restore_object(client, &self.params.bucket, &key, object, item, source)
+                .await?
+            {
+                Restored::Stored => Ok(()),
+                Restored::Skipped => self.forget_skipped(client, &key).await,
+            };
+        }
+        ensure_declared_size_matches(&key, object, item)?;
+        while pipeline.uploads.len() >= REQUEST_CONCURRENCY {
+            if let Some(done) = pipeline.uploads.join_next().await {
+                let (what, outcome) = upload_outcome(done);
+                self.settle(&what, outcome)?;
+            }
+        }
+        let permit = Arc::clone(&pipeline.budget)
+            .acquire_many_owned(pipeline_permits(item.estimated_bytes))
+            .await
+            .map_err(|_| BackupError::phase(Phase::Apply, "S3 upload budget closed"))?;
+        // Stored only once the whole item has arrived and its digest
+        // matched: one `PutObject` instead of the three round-trips of a
+        // multipart upload, and a plain-MD5 ETag as the source has.
+        let Some(body) = receive_whole_object(item, source).await? else {
+            drop(permit);
+            return self.forget_skipped(client, &key).await;
+        };
+        let (client, bucket, object) = (client.clone(), self.params.bucket.clone(), object.clone());
+        let name = item.name.clone();
+        pipeline.uploads.spawn(async move {
+            let _permit = permit;
+            (
+                name,
+                put_whole_object(&client, &bucket, &key, &object, body).await,
+            )
+        });
+        Ok(())
+    }
+
     /// Keep the preflight's listing for the `stream_in` of the same plan. A
     /// poisoned lock means a panic elsewhere; the listing is then simply
     /// repeated.
@@ -1384,8 +1482,19 @@ impl S3Destination {
     /// nothing for it. Without `--overwrite` nothing can be there (preflight
     /// found the range free); with it, an older copy from an earlier run may
     /// be, and is removed rather than left looking like this run's.
+    ///
+    /// A best-effort restore removes nothing to undo the run: the older copy
+    /// stays, and the operator is told.
     async fn forget_skipped(&self, client: &Client, key: &str) -> Result<()> {
         if !self.params.overwrite {
+            return Ok(());
+        }
+        if self.failures.is_some() {
+            tracing::warn!(
+                key,
+                "the source gave this object up; a copy the destination held before this run, if \
+                 any, is kept (--dangerous-skip-verify removes nothing)"
+            );
             return Ok(());
         }
         client
@@ -2186,12 +2295,22 @@ async fn restore_object(
     Ok(Restored::Stored)
 }
 
-/// The result of one background `PutObject`: its own error, or the task's
-/// failure (a panic, or an abort that can only come from shutting down).
-fn upload_outcome(done: std::result::Result<Result<()>, tokio::task::JoinError>) -> Result<()> {
-    done.map_err(|error| {
-        BackupError::phase(Phase::Apply, format!("S3 upload task failed: {error}"))
-    })?
+/// The result of one background `PutObject`, and what it stored for a report
+/// line (`S3 object "<source key>"`): its own error, or the task's failure (a
+/// panic, or an abort that can only come from shutting down).
+fn upload_outcome(
+    done: std::result::Result<(String, Result<()>), tokio::task::JoinError>,
+) -> (String, Result<()>) {
+    match done {
+        Ok((name, outcome)) => (format!("S3 object {name:?}"), outcome),
+        Err(error) => (
+            "S3 upload".to_string(),
+            Err(BackupError::phase(
+                Phase::Apply,
+                format!("S3 upload task failed: {error}"),
+            )),
+        ),
+    }
 }
 
 /// Move bytes from `rest` into `part` until the part holds exactly
@@ -2587,6 +2706,7 @@ mod tests {
             overwrite: false,
             hot_backup: false,
             listing_only: false,
+            dangerous_skip_verify: false,
         };
         let resolve = |params: &S3Params| {
             params
@@ -2631,6 +2751,7 @@ mod tests {
             overwrite: false,
             hot_backup: false,
             listing_only: false,
+            dangerous_skip_verify: false,
         };
         let client = client(&params).await;
         let timeouts = client
@@ -2781,6 +2902,7 @@ mod tests {
         }))
         .expect("params");
         S3Destination {
+            failures: params.dangerous_skip_verify.then(Failures::new),
             params,
             headers: std::sync::Mutex::new(BTreeMap::new()),
             scope: std::sync::Mutex::new(None),

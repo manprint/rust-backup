@@ -4,18 +4,18 @@
 
 ```bash
 rust-backup filesystem destination --to 127.0.0.1:7835 --channel demo --root /srv/restore --yes
-echo "exit=$?"     # 0 = copia verificata; qualunque altro valore = nessuna certificazione
+echo "exit=$?"     # 0 = copia verificata (status="verified"); qualunque altro valore = nessuna certificazione
 ```
 
 ## Tabella dei codici
 
 | Codice | Nome | Significato | Cosa fare |
 |--------|------|-------------|-----------|
-| `0` | successo | trasferimento **verificato**: la destinazione ha riletto ciò che ha scritto e la sorgente risulta immutata | niente |
+| `0` | successo | trasferimento **verificato**: la destinazione ha riletto ciò che ha scritto e la sorgente risulta immutata. Con `--dangerous-skip-verify` sulla destinazione, invece, `0` dice solo che il ripristino best effort è arrivato alla fine: `status="unverified"`, nessuna rilettura, e il rapporto elenca cosa è fallito | niente; per un ripristino best effort, leggere il rapporto |
 | `1` | errore generico | qualunque fallimento non classificato (I/O, errore interno, interruzione da segnale) | leggere il messaggio su stderr |
 | `2` | configurazione | parametro mancante, incoerente o di tipo sbagliato; YAML non valido; modulo sconosciuto | correggere il comando o il file |
-| `3` | preflight | la destinazione non è in condizione di ricevere: database già presente senza `--overwrite`, root non vuota, privilegi insufficienti | sistemare la destinazione e ripetere |
-| `4` | piano rifiutato | l'operatore ha risposto qualcosa di diverso da `yes` al prompt (o stdin era chiuso), oppure non ha scritto il nome della destinazione alla conferma dell'overwrite | usare `--yes` / `auto_accept: true` nelle esecuzioni non interattive; per un overwrite, `--confirm-overwrite` |
+| `3` | preflight | la destinazione non è in condizione di ricevere: database già presente senza `--overwrite`, root non vuota, privilegi insufficienti. Con `--dangerous-skip-verify` solo le guardie (ciò che esiste già sulla destinazione) danno `3` | sistemare la destinazione e ripetere |
+| `4` | piano rifiutato | l'operatore ha risposto qualcosa di diverso da `yes` al prompt (o stdin era chiuso), oppure non ha scritto il nome della destinazione alla conferma dell'overwrite; oppure una destinazione `--dangerous-skip-verify` ha rifiutato una sorgente precedente alla 1.9.0 | usare `--yes` / `auto_accept: true` nelle esecuzioni non interattive; per un overwrite, `--confirm-overwrite`; aggiornare la sorgente |
 | `5` | integrità / apply / verify | un digest o la rilettura non coincidono, il numero di righe ripristinate non coincide con quello contato sulla sorgente, oppure l'applicazione è fallita | **il ripristino non è utilizzabile**: indagare e rieseguire da zero |
 | `6` | sorgente modificata | l'impronta della sorgente è cambiata fra l'inizio e la fine | fermare le scritture sulla sorgente (o usare uno snapshot) e ripetere; per una sorgente che deve restare in linea, `--hot-backup` su entrambi i lati ([PostgreSQL](03-postgres.md#backup-a-caldo---hot-backup), [MongoDB](04-mongodb.md#backup-a-caldo---hot-backup), [filesystem](05-filesystem.md#backup-a-caldo---hot-backup), [S3](06-s3.md#backup-a-caldo---hot-backup)) |
 | `7` | trasporto / connessione | coordinatore irraggiungibile, segreto errato, TLS fallito, peer assente; oppure backend (PostgreSQL, MongoDB) irraggiungibile o che rifiuta le credenziali | verificare rete, `--to`, `--channel`, segreto e certificati, oppure host, porta e credenziali del backend |
@@ -59,6 +59,17 @@ WARN 3 item(s) changed or were removed on the online source before they could be
 items skipped: 3 (changed or removed on the online source before they could be read whole; not in the copy)
 ```
 
+Un ripristino best effort (`--dangerous-skip-verify` sulla destinazione) non
+stampa mai `VERIFIED`. Arrivato alla fine chiude con `0` e queste righe, seguite
+dal rapporto dei fallimenti (vedi
+[Ripristino best effort](README.md#ripristino-best-effort---dangerous-skip-verify)):
+
+```text
+BACKUP COMPLETED — NOT VERIFIED: source unchanged; the destination restored best effort (--dangerous-skip-verify) and read nothing back
+RESTORE COMPLETED — NOT VERIFIED (--dangerous-skip-verify): restored best effort, nothing was read back
+done: items 4/4  4.00 MiB/4.00 MiB  (100.0%)  10.02 MiB/s average, 0s in total  status="unverified"
+```
+
 Per PostgreSQL la destinazione aggiunge sotto quella riga ciò che ha verificato
 — `rows verified: …`, `constraints: …` e un `deviation: …` per ogni scostamento
 dichiarato. Sono diagnostica: non cambiano il codice di uscita, ma un conteggio
@@ -87,7 +98,10 @@ di righe che non torna lo fa diventare `5`. Il dettaglio delle righe è in
 | `hot backup: the connection holding the snapshot of database '…' was lost; restart the backup` | `7` | durante un backup a caldo è caduta la connessione che teneva lo snapshot: ripetere |
 | `plan exchange timed out waiting for destination PlanAck: the destination sent nothing for … s` | `7` | sorgente: la destinazione non ha deciso entro `RUST_BACKUP_PLAN_TIMEOUT`, di solito perché è una versione precedente alla 1.3.2 ferma al prompt di conferma. Rispondere in tempo, oppure `--yes` (e `--confirm-overwrite`) sulla destinazione |
 | `the source stopped waiting while the plan awaited the operator's decision …` | `7` | destinazione: la sorgente ha rinunciato (o è caduta) mentre il prompt di conferma era aperto; nulla è stato applicato. Con entrambi i lati 1.3.2 la sorgente aspetta l'operatore senza limite |
-| `interrupted by SIGINT/SIGTERM` | `1` | esecuzione interrotta: nulla è certificato. Il file attivo (filesystem) e i database/collection creati dal ripristino (postgres, mongodb) vengono rimossi prima dell'uscita (attesa max 30 s; un secondo segnale esce subito e può lasciare un ripristino parziale) |
+| `interrupted by SIGINT/SIGTERM` | `1` | esecuzione interrotta: nulla è certificato. Il file attivo (filesystem) e i database/collection creati dal ripristino (postgres, mongodb) vengono rimossi prima dell'uscita (attesa max 30 s; un secondo segnale esce subito e può lasciare un ripristino parziale). Un ripristino best effort non rimuove nulla: `… removed nothing it wrote: the destination keeps an INCOMPLETE copy` |
+| `best-effort restore (--dangerous-skip-verify) STOPPED: it cannot go on past this; …` | quello dell'errore | il ripristino best effort non poteva proseguire (canale verso la sorgente perso, backend di destinazione perso, interruzione): ciò che ha scritto resta, e il rapporto `run STOPPED` dice cosa era fallito fino a lì |
+| `this destination restores best effort (--dangerous-skip-verify), which the source does not support` | `4` | la sorgente è precedente alla 1.9.0 e riporterebbe la copia come verificata: aggiornarla, o ripristinare senza `--dangerous-skip-verify` |
+| `--dangerous-skip-verify is a destination parameter and the source ignores it` | — (`WARN`) | il flag è stato passato alla sorgente, dove non ha effetto |
 
 ## Diagnostica passo per passo
 
@@ -143,4 +157,6 @@ fi
 
 Regola d'oro: **considerare valido solo l'exit code `0`**. Ogni altro valore
 significa che non esiste una copia certificata, indipendentemente da quanti dati
-sono arrivati a destinazione.
+sono arrivati a destinazione. Con `--dangerous-skip-verify` nemmeno `0` lo
+significa: lo script che lo usa deve trattare la copia come **non verificata**
+(`status="unverified"` nell'ultima riga) e leggere il rapporto dei fallimenti.

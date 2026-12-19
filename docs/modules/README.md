@@ -21,7 +21,15 @@ of `BackupPlan.payload`), a `Source` (read-only analyze + stream out), and a
    exit path: success, failure, and a pipeline that panicked (the source run is
    wrapped in `catch_unwind`). It must therefore stand on its own and not
    depend on anything `stream_out` left behind.
-4. `impl Destination` (`validate`, `stream_in`).
+4. `impl Destination` (`validate`, `stream_in`). A check that protects what the
+   destination already holds is a `Preflight::guard`, which a best-effort
+   restore (`--dangerous-skip-verify`) never goes past. To support best effort,
+   return the ledger from `best_effort()`, record each failure the restore can
+   survive in it and go on, never remove what was written, and finish in
+   `finish_unverified` what `verify` would have finished. The default
+   `best_effort() = None` restores and verifies as always, so a module that
+   does not support best effort must not accept `dangerous_skip_verify` among
+   its params.
 5. `impl BackupModule` + `pub fn module() -> Arc<dyn BackupModule>`.
 6. Register it in the binary's module registry.
 7. Add unit tests + an `e2e/` script. No change to `rb-core` is needed.

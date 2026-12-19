@@ -819,11 +819,16 @@ fn guard(
 /// Run the role phase. Returns what was left as the destination has it: the
 /// plan's deliberate exceptions, every change the server refused, and
 /// whatever a role that existed still differs in afterwards.
+///
+/// A best-effort restore (`failures`) records any other statement the server
+/// refuses and goes on with the next; a connection that is gone still ends
+/// it.
 pub async fn apply(
     client: &Client,
     payload: &PgPlanPayload,
     dest: &DestinationRoles,
     plan: RolePlan,
+    failures: Option<&rb_core::best_effort::Failures>,
 ) -> Result<Vec<Kept>> {
     let RolePlan {
         steps,
@@ -869,6 +874,14 @@ pub async fn apply(
                 // Created by someone else since the roles were read: the
                 // read-back compares it like any other.
                 tracing::warn!(sql = %step.sql, "role appeared on the destination while restoring");
+            }
+            None if failures.is_some() && error.as_db_error().is_some() && !error.is_closed() => {
+                if let Some(failures) = failures {
+                    failures.record(
+                        format!("apply DDL: {}", step.sql),
+                        crate::connect::describe_pg_error(&error),
+                    );
+                }
             }
             None => {
                 return Err(BackupError::phase_src(

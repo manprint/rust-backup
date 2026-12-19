@@ -259,6 +259,28 @@ metadata are the walk's. The plan is `BackupMode::HotSnapshot`, which a
 destination restores only with its own `hot_backup`; a cold plan refuses
 `ItemSkipped`.
 
+## Best-effort restore (`dangerous_skip_verify`)
+
+`--dangerous-skip-verify` (destination only) writes what the filesystem takes
+and records the rest; nothing is read back and nothing the run wrote is
+removed — not the active file of a failed or interrupted run either
+(`ActiveFile::keep`). The guard `destination-empty` still refuses a non-empty
+root unless `--overwrite`; every other failed check (`ownership`,
+`special_files`, …) is recorded and the run goes on.
+
+- An entry that cannot be created (`directory …`, `file …`, `symlink …`,
+  `hardlink …`, a special node) is recorded and the next one is created. A
+  file whose write fails part-way keeps what was written, is recorded, and the
+  rest of its stream is discarded.
+- Metadata are applied per entry and recorded per entry (`metadata of …`); a
+  file that was never created is recorded once, not again for its metadata.
+- On a hot backup the source gives up a file it cannot open (`ItemSkipped`)
+  instead of failing — only for a best-effort destination, which records it.
+  A cold backup's audit reads every file before the transfer and still stops
+  at an unreadable one: that is the source, and it does not change.
+
+`e2e/dangerous_skip_verify.sh filesystem` is the live proof.
+
 ## Current limits
 
 - `--follow-symlinks` is rejected. Following a link could escape the declared

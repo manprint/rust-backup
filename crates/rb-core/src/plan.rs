@@ -339,6 +339,11 @@ pub struct PreflightCheck {
     pub name: String,
     pub passed: bool,
     pub detail: String,
+    /// The check protects what the destination already holds, or a part of
+    /// the backend no restore may write ([`Preflight::guard`]): even a
+    /// best-effort restore (`--dangerous-skip-verify`) stops when it fails.
+    #[serde(default)]
+    pub guard: bool,
 }
 
 /// Aggregate destination preflight result. The transfer only proceeds when
@@ -373,8 +378,43 @@ impl Preflight {
             name: name.into(),
             passed,
             detail: detail.into(),
+            guard: false,
         });
         self
+    }
+
+    /// Add a check that guards the destination: what it already holds — a
+    /// database, a collection, an object, a file that `--overwrite` alone may
+    /// replace — or a part of the backend no restore may write. Folded into
+    /// `ok` like any check; unlike the others, a best-effort restore
+    /// (`--dangerous-skip-verify`) does not go past it when it fails.
+    pub fn guard(
+        mut self,
+        name: impl Into<String>,
+        passed: bool,
+        detail: impl Into<String>,
+    ) -> Self {
+        self.ok &= passed;
+        self.checks.push(PreflightCheck {
+            name: name.into(),
+            passed,
+            detail: detail.into(),
+            guard: true,
+        });
+        self
+    }
+
+    /// The failed checks a best-effort restore goes past, when every failed
+    /// check is one it may go past; `None` when a guard failed
+    /// ([`Preflight::guard`]).
+    pub fn overridable_failures(&self) -> Option<Vec<&PreflightCheck>> {
+        let failed: Vec<&PreflightCheck> =
+            self.checks.iter().filter(|check| !check.passed).collect();
+        if failed.iter().any(|check| check.guard) {
+            None
+        } else {
+            Some(failed)
+        }
     }
 }
 

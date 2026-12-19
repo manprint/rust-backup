@@ -165,6 +165,10 @@ peer logs to end with `status="verified"` at `100.0%`, matching 64-character
 payload BLAKE3 values, and the respective `BACKUP VERIFIED` / `RESTORE VERIFIED`
 messages. The destination proof comes from re-introspection plus a complete
 read-back of the persisted payload, never from writes having returned success.
+A destination run with `--dangerous-skip-verify` also exits `0`, but ends with
+`status="unverified"`, `BACKUP COMPLETED — NOT VERIFIED` / `RESTORE COMPLETED —
+NOT VERIFIED` and a `BEST-EFFORT RESTORE REPORT`: it is never a pass for a
+fidelity test, only for the best-effort cases below.
 
 Exit codes: 0 success, 1 any other failure, 2 configuration, 3 preflight, 4 plan
 rejection, 5 integrity *or* apply *or* verify, 6 source mutation, 7
@@ -175,7 +179,10 @@ transport/connect. The same table is in [docs/usage/11-codici-uscita.md](usage/1
 A failed run leaves nothing that can pass for a copy: the filesystem module
 deletes its active partial file, postgres drops the databases the run created,
 mongodb drops the collections it created, and S3 aborts every multipart upload it
-started. Each of those is logged. When the destination is killed outright, or its
+started. Each of those is logged. The one exception is a best-effort
+destination (`--dangerous-skip-verify`): it removes nothing it wrote (S3 still
+aborts an unfinished multipart upload), and its `run STOPPED` report says what
+had failed. When the destination is killed outright, or its
 backend dies, cleanup is impossible by construction — the leftover is then
 uncertified and a later restore refuses the dirty destination rather than merging
 into it.
@@ -264,6 +271,29 @@ bash e2e/hot_backup_test.sh
 ```
 
 In CI this is the job `hot-backup` (`timeout-minutes: 40`).
+
+The best-effort restore (`--dangerous-skip-verify`) is proved per module
+against a destination that refuses part of the copy: PostgreSQL 16 into 13 (a
+multirange table, a `BEGIN ATOMIC` function, a `NULLS NOT DISTINCT`
+constraint, `pg_database_owner`), MongoDB documents a validator rejects, files
+in a directory the destination cannot write and — on a hot backup — a source
+file nobody can read, S3 objects a destination policy denies (one of them
+multipart) plus a stale key in the prefix. Each case must end with both peers
+at exit `0`, NOT VERIFIED and `status="unverified"`, every refused piece named
+in the report (counted exactly where the count is known), everything else
+whole, and nothing removed — also when the source dies mid-load or the
+destination is interrupted. A guard (an existing database, collection or
+object, a non-empty root) must still refuse with exit `3`. The source must be
+unchanged, and for PostgreSQL, MongoDB and S3 its server log or trace must
+hold only reads.
+
+```bash
+bash e2e/dangerous_skip_verify.sh                     # all four modules
+bash e2e/dangerous_skip_verify.sh postgres mongodb    # just these
+```
+
+In CI the PostgreSQL and MongoDB cases are the job `dangerous-skip-verify`; the
+filesystem and S3 cases run in `full_matrix.sh` (the `core` job).
 
 Every published MongoDB 8 image refuses to start on Linux 6.19 and newer
 (SERVER-121912). On such a kernel `e2e/mongodb_matrix.sh` prints a `NOTE` and

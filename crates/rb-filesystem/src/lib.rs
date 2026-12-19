@@ -87,6 +87,13 @@ pub struct FilesystemParams {
     /// destination accepts such a plan only with it.
     #[serde(default)]
     pub hot_backup: bool,
+    /// Destination: restore best effort (`--dangerous-skip-verify`). Nothing
+    /// is read back; a file, node or metadata change that fails is recorded
+    /// and the restore goes on with the next; nothing it wrote is removed —
+    /// a file it could not finish stays as far as it got. The run is reported
+    /// NOT VERIFIED.
+    #[serde(default)]
+    pub dangerous_skip_verify: bool,
 }
 
 fn default_preserve_ownership() -> bool {
@@ -241,7 +248,7 @@ impl BackupModule for Module {
     async fn open_destination(&self, params: &TargetParams) -> Result<Box<dyn Destination>> {
         let params: FilesystemParams = params.deserialize()?;
         dest::validate_destination_params(&params)?;
-        Ok(Box::new(FilesystemDestination { params }))
+        Ok(Box::new(FilesystemDestination::new(params)))
     }
 }
 
@@ -417,6 +424,19 @@ impl Source for FilesystemSource {
 
 struct FilesystemDestination {
     params: FilesystemParams,
+    /// The ledger of a best-effort restore (`--dangerous-skip-verify`).
+    failures: Option<rb_core::best_effort::Failures>,
+}
+
+impl FilesystemDestination {
+    fn new(params: FilesystemParams) -> Self {
+        Self {
+            failures: params
+                .dangerous_skip_verify
+                .then(rb_core::best_effort::Failures::new),
+            params,
+        }
+    }
 }
 
 #[async_trait]
@@ -432,6 +452,10 @@ impl Destination for FilesystemDestination {
 
     fn accepts_hot_backup(&self) -> bool {
         self.params.hot_backup
+    }
+
+    fn best_effort(&self) -> Option<rb_core::best_effort::Failures> {
+        self.failures.clone()
     }
 
     fn accepts_segments(&self) -> bool {
@@ -450,7 +474,7 @@ impl Destination for FilesystemDestination {
     }
 
     async fn stream_in(&self, plan: &BackupPlan, src: &mut dyn ChunkSource) -> Result<()> {
-        dest::stream_in(&self.params, plan, src).await
+        dest::stream_in(&self.params, plan, src, self.failures.as_ref()).await
     }
 
     async fn verify(
@@ -583,6 +607,8 @@ mod tests {
         skipped: Vec<(u32, String)>,
         /// Every call, in order, for [`RecordingSink::events`].
         order: Vec<Recorded>,
+        /// The destination restores best effort (`--dangerous-skip-verify`).
+        best_effort: bool,
     }
 
     enum Recorded {
@@ -610,6 +636,9 @@ mod tests {
         }
         async fn finish(&mut self) -> Result<()> {
             Ok(())
+        }
+        fn best_effort(&self) -> bool {
+            self.best_effort
         }
     }
 
@@ -687,6 +716,7 @@ mod tests {
             overwrite: false,
             audit_jobs: None,
             hot_backup: false,
+            dangerous_skip_verify: false,
         }
     }
 
@@ -1408,9 +1438,7 @@ mod tests {
         assert!(sink.chunks.is_empty());
         let evidence = sink.evidence();
 
-        let destination = FilesystemDestination {
-            params: params(&destination_root),
-        };
+        let destination = FilesystemDestination::new(params(&destination_root));
         destination
             .stream_in(&plan, &mut EventSource(VecDeque::from([ChunkEvent::End])))
             .await
@@ -1512,9 +1540,7 @@ mod tests {
             &destination_root,
             vec![entry("null", "blockdev", 0o060_600)],
         );
-        let destination = FilesystemDestination {
-            params: params(&destination_root),
-        };
+        let destination = FilesystemDestination::new(params(&destination_root));
         let error = destination
             .validate(&plan)
             .await
@@ -1543,9 +1569,7 @@ mod tests {
     async fn unknown_entry_kind_is_still_rejected() {
         let destination_root = tempdir("kind-destination");
         let plan = hostile_plan(&destination_root, vec![entry("w", "whiteout", 0o100_644)]);
-        let destination = FilesystemDestination {
-            params: params(&destination_root),
-        };
+        let destination = FilesystemDestination::new(params(&destination_root));
         let error = destination
             .validate(&plan)
             .await
@@ -1626,9 +1650,7 @@ mod tests {
         link.target = Some(victim.display().to_string());
         let plan = hostile_plan(&destination_root, vec![link, entry("x", "file", 0o104_777)]);
 
-        let destination = FilesystemDestination {
-            params: params(&destination_root),
-        };
+        let destination = FilesystemDestination::new(params(&destination_root));
         let mut source = EventSource(VecDeque::from([ChunkEvent::End]));
         let error = destination
             .stream_in(&plan, &mut source)
@@ -1666,9 +1688,7 @@ mod tests {
             vec![link, entry("x/sub", "dir", 0o040_755)],
         );
 
-        let destination = FilesystemDestination {
-            params: params(&destination_root),
-        };
+        let destination = FilesystemDestination::new(params(&destination_root));
         let mut source = EventSource(VecDeque::from([ChunkEvent::End]));
         let error = destination
             .stream_in(&plan, &mut source)
@@ -1697,9 +1717,7 @@ mod tests {
         hard.hardlink_to = Some("victim-link".to_string());
         let plan = hostile_plan(&destination_root, vec![link, hard]);
 
-        let destination = FilesystemDestination {
-            params: params(&destination_root),
-        };
+        let destination = FilesystemDestination::new(params(&destination_root));
         let mut source = EventSource(VecDeque::from([ChunkEvent::End]));
         let error = destination
             .stream_in(&plan, &mut source)
@@ -1809,9 +1827,7 @@ mod tests {
         fs::write(destination_root.join("pre-existing"), b"x").unwrap();
         let mut plan = hostile_plan(&destination_root, vec![entry("f", "file", 0o100_644)]);
         plan.items = vec![item(1, "f", 0)];
-        let destination = FilesystemDestination {
-            params: params(&destination_root),
-        };
+        let destination = FilesystemDestination::new(params(&destination_root));
         let mut source = EventSource(VecDeque::from([ChunkEvent::End]));
         let error = destination
             .stream_in(&plan, &mut source)
@@ -1859,7 +1875,7 @@ mod tests {
             check.detail
         );
 
-        let destination = FilesystemDestination { params: overwrite };
+        let destination = FilesystemDestination::new(overwrite);
         let mut source = EventSource(VecDeque::from([ChunkEvent::End]));
         destination.stream_in(&plan, &mut source).await.unwrap();
         let mut left: Vec<_> = fs::read_dir(&destination_root)
@@ -1939,9 +1955,7 @@ mod tests {
             .xattrs
             .insert("user.thing".into(), b"value".to_vec());
         let plan = hostile_plan(&destination_root, vec![with_xattr]);
-        let destination = FilesystemDestination {
-            params: params(&destination_root),
-        };
+        let destination = FilesystemDestination::new(params(&destination_root));
         let preflight = destination.validate(&plan).await;
         let error = match preflight {
             Ok(report) => {
@@ -2146,9 +2160,7 @@ mod tests {
         let destination_root = tempdir("segmented-destination");
         segmented_fixture(&source_root);
         let source = source_of(&source_root);
-        let destination = FilesystemDestination {
-            params: params(&destination_root),
-        };
+        let destination = FilesystemDestination::new(params(&destination_root));
         let segments = restore_segmented(&source, &destination, 3).await.unwrap();
         assert_eq!(segments, 4, "12 entries in segments of 3");
 
@@ -2227,7 +2239,7 @@ mod tests {
         let source = source_of(&source_root);
         let mut overwrite = params(&destination_root);
         overwrite.overwrite = true;
-        let destination = FilesystemDestination { params: overwrite };
+        let destination = FilesystemDestination::new(overwrite);
         let layout = source.layout_with(2, 2).await.unwrap().unwrap();
         fs::write(destination_root.join("a"), b"earlier segment").unwrap();
         fs::write(destination_root.join("c"), b"intruder").unwrap();
@@ -2343,9 +2355,7 @@ mod tests {
             }
         }
         events.push_back(ChunkEvent::End);
-        let destination = FilesystemDestination {
-            params: params(&destination_root),
-        };
+        let destination = FilesystemDestination::new(params(&destination_root));
         destination
             .stream_in(&plan, &mut EventSource(events))
             .await
@@ -2408,9 +2418,7 @@ mod tests {
     #[tokio::test]
     async fn stream_items_must_be_the_plans_regular_files() {
         let root = tempdir("items-destination");
-        let destination = FilesystemDestination {
-            params: params(&root),
-        };
+        let destination = FilesystemDestination::new(params(&root));
         let cases: Vec<(Vec<FilesystemEntry>, Vec<rb_core::plan::PlanItem>, &str)> = vec![
             (
                 vec![entry("d", "dir", 0o040_755)],
@@ -2526,9 +2534,7 @@ mod tests {
             },
             ChunkEvent::End,
         ]);
-        let destination = FilesystemDestination {
-            params: params(&destination_root),
-        };
+        let destination = FilesystemDestination::new(params(&destination_root));
         destination
             .stream_in(&plan, &mut EventSource(std::mem::take(&mut events)))
             .await
@@ -2716,9 +2722,7 @@ mod tests {
         }
         .evidence();
 
-        let destination = FilesystemDestination {
-            params: hot_params(&destination_root),
-        };
+        let destination = FilesystemDestination::new(hot_params(&destination_root));
         destination
             .stream_in(&plan, &mut EventSource(sink.events()))
             .await
@@ -2750,9 +2754,7 @@ mod tests {
         let destination_root = tempdir("hot-segmented-destination");
         segmented_fixture(&source_root);
         let source = hot_source_of(&source_root);
-        let destination = FilesystemDestination {
-            params: hot_params(&destination_root),
-        };
+        let destination = FilesystemDestination::new(hot_params(&destination_root));
         let layout = source.layout_with(3, 3).await.unwrap().unwrap();
         let mut skipped_total = 0;
         for index in 0..layout.segments {
@@ -2794,6 +2796,170 @@ mod tests {
         );
         writable_again(&source_root);
         writable_again(&destination_root);
+        fs::remove_dir_all(source_root).ok();
+        fs::remove_dir_all(destination_root).ok();
+    }
+
+    // --- best-effort restore (--dangerous-skip-verify) ----------------------
+
+    fn best_effort_params(root: &Path) -> FilesystemParams {
+        FilesystemParams {
+            dangerous_skip_verify: true,
+            ..params(root)
+        }
+    }
+
+    /// `files`, planned and streamed; and the id of the one named `corrupt`.
+    async fn streamed(
+        source_root: &Path,
+        files: &[(&str, &[u8])],
+        corrupt: &str,
+    ) -> (BackupPlan, RecordingSink, u32) {
+        for (name, content) in files {
+            fs::write(source_root.join(name), content).unwrap();
+        }
+        let source = source_of(source_root);
+        let plan = source.analyze().await.unwrap();
+        let mut sink = RecordingSink::default();
+        source.stream_out(&plan, &mut sink).await.unwrap();
+        let bad = plan
+            .items
+            .iter()
+            .find(|item| item.name == corrupt)
+            .expect("planned")
+            .id;
+        (plan, sink, bad)
+    }
+
+    /// What the destination reads of `sink`, item `bad` ending with a digest
+    /// that is not its content's.
+    fn with_a_bad_digest(sink: &RecordingSink, bad: u32) -> EventSource {
+        EventSource(
+            sink.events()
+                .into_iter()
+                .map(|event| match event {
+                    ChunkEvent::ItemEnd { item_id, total, .. } if item_id == bad => {
+                        ChunkEvent::ItemEnd {
+                            item_id,
+                            total,
+                            blake3: "0".repeat(64),
+                        }
+                    }
+                    other => other,
+                })
+                .collect(),
+        )
+    }
+
+    /// A best-effort restore records a file that fails its integrity check,
+    /// keeps it as it arrived and goes on with the next; nothing is removed.
+    /// Without the flag the same run fails and the file is not left behind.
+    #[tokio::test]
+    async fn a_best_effort_restore_keeps_a_broken_file_and_goes_on() {
+        let source_root = tempdir("best-effort-source");
+        let files: [(&str, &[u8]); 3] = [
+            ("a.txt", b"alpha"),
+            ("b.txt", b"bravo"),
+            ("c.txt", b"charlie"),
+        ];
+        let (plan, sink, bad) = streamed(&source_root, &files, "b.txt").await;
+
+        let destination_root = tempdir("best-effort-destination");
+        let destination = FilesystemDestination::new(best_effort_params(&destination_root));
+        let failures = destination.best_effort().expect("best effort");
+        destination
+            .stream_in(&plan, &mut with_a_bad_digest(&sink, bad))
+            .await
+            .expect("a best-effort restore goes on");
+        assert_eq!(failures.total(), 1);
+        let (_, lines) = failures.since(0);
+        assert!(lines[0].contains("file b.txt"), "{lines:?}");
+        for (name, content) in files {
+            assert_eq!(
+                fs::read(destination_root.join(name)).unwrap(),
+                content,
+                "{name}"
+            );
+        }
+
+        let strict_root = tempdir("best-effort-strict");
+        let strict = FilesystemDestination::new(params(&strict_root));
+        assert!(strict.best_effort().is_none());
+        let error = strict
+            .stream_in(&plan, &mut with_a_bad_digest(&sink, bad))
+            .await
+            .expect_err("a verified restore fails on it");
+        assert!(error.to_string().contains("b.txt"), "{error}");
+        assert!(!strict_root.join("b.txt").exists());
+        for root in [source_root, destination_root, strict_root] {
+            fs::remove_dir_all(root).ok();
+        }
+    }
+
+    /// The source gives up a file it cannot read only for a destination that
+    /// restores best effort; for any other the run fails on it, as before.
+    /// The tree is only read either way.
+    #[tokio::test]
+    async fn the_source_gives_up_an_unreadable_file_only_for_a_best_effort_destination() {
+        if nix::unistd::geteuid().is_root() {
+            // Root reads a mode-000 file.
+            return;
+        }
+        let source_root = tempdir("best-effort-unreadable");
+        fs::write(source_root.join("open.txt"), b"readable").unwrap();
+        fs::write(source_root.join("locked.txt"), b"secret").unwrap();
+        let source = source_of(&source_root);
+        let plan = source.analyze().await.unwrap();
+        fs::set_permissions(
+            source_root.join("locked.txt"),
+            fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+        let mut sink = RecordingSink {
+            best_effort: true,
+            ..RecordingSink::default()
+        };
+        source.stream_out(&plan, &mut sink).await.expect("given up");
+        assert_eq!(sink.skipped.len(), 1, "{:?}", sink.skipped);
+        assert!(
+            sink.skipped[0].1.contains("locked.txt")
+                && sink.skipped[0].1.contains("could not be read"),
+            "{:?}",
+            sink.skipped
+        );
+        assert_eq!(sink.completed.len(), 1);
+
+        let mut strict = RecordingSink::default();
+        source
+            .stream_out(&plan, &mut strict)
+            .await
+            .expect_err("any other run fails on it");
+        assert!(strict.skipped.is_empty());
+        fs::set_permissions(
+            source_root.join("locked.txt"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        assert_eq!(fs::read(source_root.join("locked.txt")).unwrap(), b"secret");
+        fs::remove_dir_all(source_root).ok();
+    }
+
+    /// What the destination already holds is replaced only with
+    /// `--overwrite`, best effort or not: a non-empty root is a guard.
+    #[tokio::test]
+    async fn a_non_empty_root_is_a_guard_even_for_a_best_effort_restore() {
+        let source_root = tempdir("best-effort-guard-source");
+        fs::write(source_root.join("a.txt"), b"alpha").unwrap();
+        let plan = source_of(&source_root).analyze().await.unwrap();
+        let destination_root = tempdir("best-effort-guard-destination");
+        fs::write(destination_root.join("keep.txt"), b"mine").unwrap();
+        let destination = FilesystemDestination::new(best_effort_params(&destination_root));
+        let preflight = destination.validate(&plan).await.unwrap();
+        assert!(!preflight.ok);
+        assert!(
+            preflight.overridable_failures().is_none(),
+            "a non-empty root is never gone past: {preflight:?}"
+        );
         fs::remove_dir_all(source_root).ok();
         fs::remove_dir_all(destination_root).ok();
     }

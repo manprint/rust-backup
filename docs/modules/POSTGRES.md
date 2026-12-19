@@ -312,9 +312,50 @@ case in `e2e/fault_matrix.sh`:
 The rule behind the table: a database this run **created** never survives a run
 that did not print `RESTORE VERIFIED`, whether the failure happened while
 loading or after it — unless `keep_uncertified` asked for it, and then it is
-named in an `ERROR` line. A database that was already there is never removed by a
+named in an `ERROR` line, or the restore is best effort
+([`dangerous_skip_verify`](#best-effort-restore-dangerous_skip_verify)), which
+removes nothing it wrote. A database that was already there is never removed by a
 failure — without `--overwrite` the run never wrote to it, and with
 `--overwrite` it was dropped before the restore began.
+
+## Best-effort restore (`dangerous_skip_verify`)
+
+`--dangerous-skip-verify` (destination only) trades every guarantee above for
+completion. It exists for a destination that cannot take a certified copy — an
+older major than the source, first of all — when a partial copy is worth more
+than none. What changes:
+
+- **Preflight.** A failed check is recorded (`preflight check <name>: …`) and
+  the run goes on, except the guard `database:<name>`: a database the
+  destination already has refuses the plan as always, unless `--overwrite`,
+  which drops it before the first byte as always. The apply-time check that
+  the destination is not older than the source is recorded too.
+- **Cluster and database DDL** (`build_cluster_ddl_tolerating`,
+  `run_statements_tolerating`). Every statement runs on its own; one the server
+  refuses — a type, a syntax or a role the older server lacks, an object that
+  depends on one refused before — is recorded with its text and SQLSTATE, and
+  the next one runs. Roles go through `roles::apply` with the same ledger. A
+  database the run cannot connect to is recorded once, with everything in it.
+  A connection that is gone (not a refusal) still stops the run.
+- **Data** (`apply_data_best_effort`). Each table is probed first (`SELECT
+  <plan columns> FROM ONLY <table> LIMIT 0`): one that is not there as the
+  plan has it is recorded and its stream discarded without a `COPY`. A `COPY`
+  the server refuses is rolled back by the server — the table is left empty —
+  recorded, and the stream goes on with the next table. A refused `COPY`
+  leaves the tokio-postgres client out of step with the server (the `Sync` of
+  the extended protocol is answered twice), so the connection is replaced
+  before the next table; a lost one is replaced the same way, and one that
+  cannot be reopened is recorded with what it costs. Rows are not hashed.
+- **Post-data.** Indexes, constraints, validations and materialized-view
+  refreshes run one statement at a time, each refusal recorded.
+- **No read-back, no removal.** `verify` never runs: no row counts, no catalog
+  comparison, no materialized-view count. `remove_partially_restored` and
+  `abandon_created` never run either — on success, failure or interrupt — so
+  `keep_uncertified` has nothing to keep.
+
+The source is untouched by any of it: the flag is the destination's, and the
+source reads, audits and refuses exactly as in any other run. The live proof is
+`e2e/dangerous_skip_verify.sh postgres` (16 → 13).
 
 ## Restore order, and why it is not a fixed list
 
