@@ -1,5 +1,45 @@
 # Changelog
 
+## Unreleased
+
+- **S3: a listing slow under its own load no longer fails the analysis.** A
+  1.9.0 `run` with an S3 source (`--listing-only`, `--hot-backup`) failed
+  after six minutes with `[Analyze] list S3 bucket "…": dispatch failure:
+  timeout: HTTP read timeout occurred after 120s`: a MinIO RELEASE.2022 on a
+  busy VM took about four minutes for the first page of each of an Odoo
+  filestore's `filestore/xx/` levels when 32 were listed at once, against
+  ten seconds with 8.
+  - The listing starts with 16 requests in flight instead of 32
+    (`RUST_BACKUP_S3_LIST_CONCURRENCY`, 1 to 256), and every page the server
+    leaves unanswered halves them, down to one, with a `WARN` (`the server
+    is slow to answer under the listing's load; N request(s) at a time from
+    now on`).
+  - Each request for the same page waits twice as long as the one before:
+    2, 4, 8 and 16 minutes with the default `RUST_BACKUP_S3_RESPONSE_TIMEOUT`.
+    A stuck request is still given up after the first.
+  - A listing request has no SDK response timeout of its own: it fired at
+    the same instant as the listing's and failed the analysis with a
+    `dispatch failure` instead of the page being asked again.
+  - A listing that is dropped — its run failed — stops asking at once; the
+    levels of the failed analysis kept asking for minutes.
+- **A source that fails before its plan tells the destination why.** The
+  destination saw the plan stream close and failed with `[Connect] expected
+  Plan frame, got None` (exit 7), which in a session running both sides
+  outranked the source's own error. It now fails with `the source stopped
+  before sending its plan: <reason>` (exit 1). A destination that does get
+  a closed stream says the source's log has the reason.
+- **No session or parameter key is ignored any more.** A key written with
+  `-`, as the CLI flags are (`dangerous-skip-verify: true`), is the `_`
+  setting it names, at every level of a session file and in `-P`; up to
+  1.9.0 it was ignored without a word, and a destination given
+  `dangerous-skip-verify: true` verified its restore. A key that names no
+  setting — at the top level, in `server:`, a target, its `transport:`, or
+  its module's `params:` — stops the run before any target starts (exit 2),
+  naming the closest setting. Top-level `x-` keys (anchor holders) are
+  allowed; YAML merge keys (`<<`), which were never applied, are refused.
+  Each module names its parameters (`BackupModule::param_names`, read from
+  its params struct's `Deserialize`).
+
 ## 1.9.0
 
 - **New: `--dangerous-skip-verify`, a best-effort restore on every

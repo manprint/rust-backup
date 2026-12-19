@@ -121,6 +121,19 @@ fn upload_timeouts() -> aws_sdk_s3::config::Builder {
         .timeout_config(TimeoutConfig::builder().disable_read_timeout().build())
 }
 
+/// The timeouts of a listing request (`ListObjectsV2` of [`listing::list`]):
+/// no response timeout of the SDK's own.
+///
+/// The listing waits for each page itself, and asks again — for longer — a
+/// page the server left unanswered (`listing.rs`). With the SDK's timeout on
+/// as well, both ran out at the same instant: the SDK's turned the request
+/// into a "dispatch failure: timeout", which failed the whole analysis of a
+/// 1.9.0 run against a MinIO slow under load, instead of the page being asked
+/// again.
+pub(crate) fn listing_timeouts() -> aws_sdk_s3::config::Builder {
+    upload_timeouts()
+}
+
 /// Object bytes either side keeps in the pipeline at once, in KiB (the unit of
 /// the semaphore permits that enforce it): 64 MiB. The pipeline holds whole
 /// objects in memory — never on disk (I-NOTEMP) — so this is what bounds it.
@@ -372,6 +385,10 @@ impl BackupModule for Module {
     fn version_support(&self) -> &'static str {
         "S3-compatible (AWS S3, MinIO)"
     }
+    fn param_names(&self) -> &'static [&'static str] {
+        rb_core::config::struct_fields::<S3Params>()
+    }
+
     fn supports_hot_backup(&self) -> bool {
         // Not a snapshot — S3 has none — but every object read whole under
         // `If-Match`, and the ones that changed meanwhile skipped.
@@ -652,6 +669,8 @@ async fn list_keys(
                 .delimiter("/")
                 .set_start_after(request.start_after)
                 .set_continuation_token(request.token)
+                .customize()
+                .config_override(listing_timeouts())
                 .send()
                 .await
                 .map_err(|error| sdk_error(phase, "list destination S3 scope", error))?;
@@ -659,7 +678,7 @@ async fn list_keys(
         })
     });
     let mut keys = BTreeSet::new();
-    let mut listed = listing::list(pages, prefix, range, listing::LIST_CONCURRENCY, phase);
+    let mut listed = listing::list(pages, prefix, range, listing::list_concurrency(), phase);
     while let Some(object) = listed.next().await {
         keys.insert(object?.key);
     }
@@ -2770,6 +2789,16 @@ mod tests {
         upload.take_defaults_from(&timeouts);
         assert_eq!(upload.read_timeout(), None, "{upload:?}");
         assert_eq!(upload.connect_timeout(), timeouts.connect_timeout());
+
+        // A listing request waits on the listing's own page timeout only.
+        let mut listing = listing_timeouts()
+            .build()
+            .timeout_config()
+            .cloned()
+            .expect("the listing override has timeouts");
+        listing.take_defaults_from(&timeouts);
+        assert_eq!(listing.read_timeout(), None, "{listing:?}");
+        assert_eq!(listing.connect_timeout(), timeouts.connect_timeout());
     }
 
     #[test]

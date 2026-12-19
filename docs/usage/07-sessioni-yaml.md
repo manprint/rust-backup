@@ -112,6 +112,37 @@ targets:
 Campi obbligatori: `module`, `role`, `transport.to`, `transport.channel` e i
 parametri obbligatori del modulo. Tutto il resto ha un default.
 
+### Nomi delle chiavi: nessuna viene ignorata (dalla 1.9.1)
+
+Le chiavi si scrivono con il trattino basso (`fail_fast`, `auto_accept`,
+`max_rate`, `dangerous_skip_verify`). Quella scritta con il trattino, come i
+flag della riga di comando (`dangerous-skip-verify: true`), vale come la
+stessa chiave con il trattino basso, a ogni livello del file.
+
+Una chiave che non corrisponde a nessuna impostazione **ferma l'esecuzione
+prima che parta qualsiasi target** (exit `2`), con il nome più vicino:
+
+```text
+target 2 (s3/Destination): configuration error: s3 parameters: unknown setting `dangerous_skip_verfy` (did you mean `dangerous_skip_verify`?) — nothing is ignored, so the run does not start; the settings are: endpoint, region, bucket, …
+```
+
+I `params` di un target sono confrontati con quelli che il suo modulo legge;
+il livello principale, `server:`, i target e `transport:` con i propri campi.
+Fino alla 1.9.0 una chiave sconosciuta o scritta con il trattino veniva
+ignorata senza avvisi: una destinazione con `dangerous-skip-verify: true`
+eseguiva comunque la verifica. Lo stesso controllo vale per i `params` del
+file passato con `--config` a un comando di modulo e per le chiavi di `-P`
+(anche lì `-P dangerous-skip-verify=true` vale come `dangerous_skip_verify`).
+I flag tipizzati e le loro variabili d'ambiente non sono controllati: sono
+comuni a tutti i moduli, e un modulo ignora quelli che non usa.
+
+Le chiavi di primo livello che iniziano con `x-` (per esempio `x-trasporto:
+&trasporto`, per tenere un'ancora) sono ammesse e ignorate. Le chiavi di
+unione YAML (`<<: *ancora`) sono rifiutate: non venivano applicate nemmeno
+prima, e la parte unita veniva persa in silenzio; scrivere le impostazioni
+per esteso, oppure usare l'ancora per un intero valore come nell'esempio
+qui sotto.
+
 ### Ancore YAML per non ripetere il trasporto
 
 ```yaml
@@ -279,6 +310,9 @@ RUST_BACKUP_SECRET_FILE=/run/secrets/rb \
 | la sessione resta appesa | file con i due lati dello stesso canale e `parallel_targets: 1`: portarlo ad almeno 2 |
 | la sorgente fallisce con `the coordination server no longer has this source registered` | il coordinatore ha rimosso la registrazione perché non riceveva heartbeat da 60 s (rete interrotta, processo bloccato) o perché è stato riavviato. Nel log del coordinatore c'è `control substream silent past deadline; reaping channel id=…`. Riavviare la sorgente |
 | `YAML parse: …` (exit `2`) | errore di sintassi o campo con tipo sbagliato (per esempio `port` fra virgolette) |
+| `` unknown setting `…` (did you mean `…`?) `` (exit `2`) | chiave che non corrisponde a nessuna impostazione (o a nessun parametro del modulo): correggerla, vedi [Nomi delle chiavi](#nomi-delle-chiavi-nessuna-viene-ignorata-dalla-191). Nessun target è partito |
+| `` `…` and `…` are the same setting, given twice `` (exit `2`) | la stessa chiave scritta sia con il trattino sia con il trattino basso: tenerne una |
+| `` YAML merge keys (`<<`) are not supported `` (exit `2`) | `<<: *ancora` in un target: scrivere le impostazioni per esteso o usare l'ancora per un valore intero (`transport: *trasporto`) |
 | `unknown module 'xyz'` | `module` non è uno fra `postgres`, `mongodb`, `filesystem`, `s3` |
 | la destinazione rifiuta il piano (exit `4`) o resta in attesa di conferma | manca `auto_accept: true` nel target: `run` non ha un `--yes` |
 | `--overwrite without a terminal to confirm it` (exit `2`) | target con `overwrite: true` senza `confirm_overwrite`: verificare la destinazione e aggiungere `confirm_overwrite:` con il nome indicato nel messaggio. `auto_accept` non conferma un overwrite ([dettagli](02-trasporto.md#conferma-delloverwrite---overwrite)) |

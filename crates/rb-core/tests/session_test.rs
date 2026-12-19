@@ -643,6 +643,95 @@ async fn source_failure_aborts_destination_with_reason() {
     );
 }
 
+/// A source that fails before it has a plan: in its listing
+/// (`begin_progressive`, as an S3 listing that timed out) or in its analysis.
+struct EarlyFailingSource {
+    in_listing: bool,
+    audits: AtomicU64,
+}
+#[async_trait]
+impl Source for EarlyFailingSource {
+    async fn begin_progressive(&self) -> Result<Option<rb_core::module::ProgressiveStart>> {
+        if self.in_listing {
+            return Err(rb_core::error::BackupError::phase(
+                rb_core::error::Phase::Analyze,
+                "list S3 bucket \"b\": dispatch failure: timeout",
+            ));
+        }
+        Ok(None)
+    }
+    async fn analyze(&self) -> Result<BackupPlan> {
+        Err(rb_core::error::BackupError::phase(
+            rb_core::error::Phase::Analyze,
+            "injected analysis failure",
+        ))
+    }
+    async fn stream_out(&self, _p: &BackupPlan, _sink: &mut dyn ChunkSink) -> Result<()> {
+        panic!("must never stream: there is no plan")
+    }
+    async fn fingerprint(&self) -> Result<String> {
+        self.audits.fetch_add(1, Ordering::SeqCst);
+        Ok("stable".into())
+    }
+}
+
+/// A source that fails before its plan tells the destination why: the
+/// destination fails with the source's reason, as an analysis failure — not
+/// with `[Connect] expected Plan frame, got None`, a transport fault (exit 7)
+/// that outranked the source's own error in a session running both sides.
+#[tokio::test]
+async fn a_source_that_fails_before_its_plan_tells_the_destination_why() {
+    for (in_listing, reason) in [
+        (true, "list S3 bucket \"b\": dispatch failure: timeout"),
+        (false, "injected analysis failure"),
+    ] {
+        let ch = TestChannel::pair();
+        let src = Arc::new(EarlyFailingSource {
+            in_listing,
+            audits: AtomicU64::new(0),
+        });
+        let dst = MockDest {
+            received: Arc::new(Mutex::new(Vec::new())),
+        };
+        let (p1, p2) = (Progress::default(), Progress::default());
+        let ch2 = ch.clone();
+        let source = Arc::clone(&src);
+        let s = tokio::spawn(async move { session::run_source(&*source, &*ch, &p1).await });
+        let d = tokio::spawn(async move {
+            let mut yes = |_: &BackupPlan| true;
+            session::run_destination(&dst, &*ch2, &p2, &mut yes).await
+        });
+        let serr = s.await.unwrap().expect_err("the source fails");
+        assert!(serr.to_string().contains(reason), "{serr}");
+        let derr = d.await.unwrap().expect_err("the destination fails");
+        assert!(
+            matches!(
+                &derr,
+                rb_core::error::BackupError::Phase {
+                    phase: rb_core::error::Phase::Analyze,
+                    ..
+                }
+            ),
+            "{derr:?}"
+        );
+        let message = derr.to_string();
+        assert!(
+            message.contains("the source stopped before sending its plan")
+                && message.contains(reason)
+                && !message.contains("expected Plan frame"),
+            "{message}"
+        );
+        // A listing that failed never got to the audit; an analysis that
+        // failed is audited before and after, as every failed run is.
+        let audits = src.audits.load(Ordering::SeqCst);
+        assert_eq!(
+            audits,
+            if in_listing { 0 } else { 2 },
+            "listing={in_listing}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn source_waits_for_destination_completion_on_one_and_four_carriers() {
     for carriers in [1, 4] {

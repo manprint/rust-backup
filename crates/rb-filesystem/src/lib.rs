@@ -226,6 +226,10 @@ impl BackupModule for Module {
         "Filesystem (POSIX; ownership+perms preserved on Linux)"
     }
 
+    fn param_names(&self) -> &'static [&'static str] {
+        rb_core::config::struct_fields::<FilesystemParams>()
+    }
+
     fn supports_hot_backup(&self) -> bool {
         // Not a snapshot, but every file read whole, and the ones that changed
         // shape meanwhile skipped.

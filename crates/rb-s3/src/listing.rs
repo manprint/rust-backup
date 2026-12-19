@@ -26,22 +26,55 @@
 //!
 //! A page the server leaves unanswered for the response timeout is asked again
 //! as a fresh listing from the last name its level received, without the
-//! server's continuation token ([`fetch_page`]); after [`PAGE_ATTEMPTS`]
-//! unanswered requests the listing fails, naming the level.
+//! server's continuation token ([`fetch_page`]), and each request for it waits
+//! twice as long as the one before; after [`PAGE_ATTEMPTS`] unanswered
+//! requests the listing fails, naming the level. Every unanswered page also
+//! halves the requests the listing keeps in flight ([`Budget`]): a server that
+//! slows down under the listing's own load gets less of it.
 
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use futures_util::stream::{self, BoxStream, StreamExt};
-use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 
 use rb_core::error::{BackupError, Phase, Result};
 
 use crate::KeyRange;
 
-/// `ListObjectsV2` requests one listing keeps in flight at most.
-pub(crate) const LIST_CONCURRENCY: usize = 32;
+/// `ListObjectsV2` requests one listing keeps in flight at most, by default
+/// ([`list_concurrency`]).
+///
+/// Sixteen directories at once listed an Odoo filestore thirteen times faster
+/// than one flat listing (module doc). Thirty-two — the default up to 1.9.0 —
+/// overwhelmed a MinIO of 2022 on a busy host: listing 32 filestore
+/// directories at once, its first pages took four minutes each, where 8 at
+/// once took ten seconds, so every one of them outlived the response timeout
+/// and the analysis failed.
+pub(crate) const LIST_CONCURRENCY: usize = 16;
+
+/// The largest `RUST_BACKUP_S3_LIST_CONCURRENCY` accepted.
+const MAX_LIST_CONCURRENCY: usize = 256;
+
+/// `ListObjectsV2` requests one listing keeps in flight at most:
+/// `RUST_BACKUP_S3_LIST_CONCURRENCY` (1 to 256), else [`LIST_CONCURRENCY`].
+/// A server that leaves pages unanswered gets fewer during the listing
+/// ([`Budget`]).
+pub(crate) fn list_concurrency() -> usize {
+    parse_list_concurrency(
+        std::env::var("RUST_BACKUP_S3_LIST_CONCURRENCY")
+            .ok()
+            .as_deref(),
+    )
+}
+
+fn parse_list_concurrency(raw: Option<&str>) -> usize {
+    raw.and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|value| (1..=MAX_LIST_CONCURRENCY).contains(value))
+        .unwrap_or(LIST_CONCURRENCY)
+}
 
 /// Pages a level's task may fetch ahead of the consumer.
 const PAGES_AHEAD: usize = 2;
@@ -56,6 +89,99 @@ const PAGE_ATTEMPTS: u32 = 4;
 /// Pause before the second request for an unanswered page, doubled before each
 /// one after it.
 const PAGE_RETRY_PAUSE: Duration = Duration::from_secs(1);
+
+/// How long request `attempt` (from 1) for a page may go unanswered: the
+/// response timeout, doubled for each request before it. A server that is
+/// slow rather than stuck gets the time it needs (2, 4, 8 and 16 minutes with
+/// the default timeout: half an hour in all); a request that is stuck — the
+/// case the timeout is there for — is still given up after the first.
+fn attempt_timeout(page_timeout: Duration, attempt: u32) -> Duration {
+    page_timeout.saturating_mul(1 << attempt.saturating_sub(1).min(8))
+}
+
+/// The `ListObjectsV2` requests one listing keeps in flight.
+///
+/// It starts at the listing's concurrency, and every page the server leaves
+/// unanswered halves it, down to one: requests the server cannot answer in
+/// time are the listing's own load — on a MinIO of 2022, 32 listings at once
+/// took four minutes a page where 8 took ten seconds — and asking again with
+/// the same load in flight times out again. The cut is made once per round:
+/// the requests that started before a cut, and time out after it, were
+/// already counted by it. A listing that was cut stays cut; the next listing
+/// starts again from the full budget.
+struct Budget {
+    permits: Semaphore,
+    /// Requests allowed in flight now.
+    limit: AtomicUsize,
+    /// Permits still held by requests when the budget was cut: each is retired
+    /// as it is given back instead of being returned.
+    retire: AtomicUsize,
+    /// Cuts made so far; a request carries the count it started under.
+    round: AtomicU64,
+}
+
+/// One request's share of the [`Budget`], and the round it started in.
+struct Grant<'a> {
+    budget: &'a Budget,
+    permit: Option<SemaphorePermit<'a>>,
+    round: u64,
+}
+
+impl Budget {
+    fn new(limit: usize) -> Self {
+        Budget {
+            permits: Semaphore::new(limit),
+            limit: AtomicUsize::new(limit),
+            retire: AtomicUsize::new(0),
+            round: AtomicU64::new(0),
+        }
+    }
+
+    async fn grant(&self, phase: Phase) -> Result<Grant<'_>> {
+        let permit =
+            self.permits.acquire().await.map_err(|_| {
+                BackupError::phase(phase, "S3 listing stopped: request budget closed")
+            })?;
+        Ok(Grant {
+            budget: self,
+            permit: Some(permit),
+            round: self.round.load(Ordering::SeqCst),
+        })
+    }
+
+    /// A request of round `round` went unanswered: halve the budget, unless a
+    /// request of the same round already did. The new limit, when it changed.
+    fn cut(&self, round: u64) -> Option<(usize, usize)> {
+        self.round
+            .compare_exchange(round, round + 1, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()?;
+        let was = self.limit.load(Ordering::SeqCst);
+        let now = (was / 2).max(1);
+        if now == was {
+            return None;
+        }
+        self.limit.store(now, Ordering::SeqCst);
+        let excess = was - now;
+        let free = self.permits.forget_permits(excess);
+        self.retire.fetch_add(excess - free, Ordering::SeqCst);
+        Some((was, now))
+    }
+}
+
+impl Drop for Grant<'_> {
+    fn drop(&mut self) {
+        if let Some(permit) = self.permit.take() {
+            let owed = self
+                .budget
+                .retire
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok();
+            if owed {
+                permit.forget();
+            }
+        }
+    }
+}
 
 /// One object as the listing describes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,7 +256,7 @@ pub(crate) fn page_of(
 struct Ctx {
     pages: PageFn,
     /// `ListObjectsV2` requests in flight.
-    permits: Arc<Semaphore>,
+    budget: Arc<Budget>,
     /// Levels started ahead of the consumer: each holds up to [`PAGES_AHEAD`]
     /// pages until it is consumed.
     slots: Arc<Semaphore>,
@@ -203,7 +329,7 @@ fn list_within(
     let concurrency = concurrency.max(1);
     let ctx = Ctx {
         pages,
-        permits: Arc::new(Semaphore::new(concurrency)),
+        budget: Arc::new(Budget::new(concurrency)),
         slots: Arc::new(Semaphore::new(concurrency * 2)),
         range: range.cloned().map(Arc::new),
         phase,
@@ -335,14 +461,21 @@ async fn list_level(ctx: &Ctx, prefix: &str, tx: &mpsc::Sender<Result<Vec<Entry>
     // The last name — key or common prefix — the level has received.
     let mut last: Option<String> = None;
     loop {
-        let page = fetch_page(
-            ctx,
-            prefix,
-            start_after.as_deref(),
-            token.as_deref(),
-            last.as_deref(),
-        )
-        .await?;
+        // A listing that is dropped — it failed elsewhere, or its consumer
+        // stopped — stops asking for this level's pages at once: the request
+        // in flight is dropped, which closes its connection, and an
+        // unanswered page is not asked again. Left alone, a level waiting on
+        // a slow server went on asking for minutes after its run had failed.
+        let page = tokio::select! {
+            page = fetch_page(
+                ctx,
+                prefix,
+                start_after.as_deref(),
+                token.as_deref(),
+                last.as_deref(),
+            ) => page?,
+            () = tx.closed() => return Ok(()),
+        };
         if let Some(name) = last_name(&page) {
             last = Some(name);
         }
@@ -378,8 +511,9 @@ async fn list_level(ctx: &Ctx, prefix: &str, tx: &mpsc::Sender<Result<Vec<Entry>
     }
 }
 
-/// One page of level `prefix`, from a request the server answered within the
-/// page timeout.
+/// One page of level `prefix`, from a request the server answered in time:
+/// within the page timeout, doubled for each request before it
+/// ([`attempt_timeout`]).
 ///
 /// The first request is the one the listing stands at: the level's start, or
 /// the server's continuation `token`. A request left unanswered is dropped,
@@ -394,7 +528,10 @@ async fn list_level(ctx: &Ctx, prefix: &str, tx: &mpsc::Sender<Result<Vec<Entry>
 /// with no name before it is simply asked again as it was.
 ///
 /// A request the server answers with an error fails the listing as before:
-/// the SDK has already retried what was transient.
+/// the SDK has already retried what was transient. The SDK's own response
+/// timeout is off for listing requests ([`crate::listing_timeouts`]): this one
+/// decides, so an unanswered page is always asked again here, never failed by
+/// the SDK at the same instant.
 async fn fetch_page(
     ctx: &Ctx,
     prefix: &str,
@@ -421,11 +558,14 @@ async fn fetch_page(
                 token: token.map(str::to_owned),
             },
         };
-        let answered = {
-            let _permit = ctx.permits.acquire().await.map_err(|_| {
-                BackupError::phase(ctx.phase, "S3 listing stopped: request budget closed")
-            })?;
-            tokio::time::timeout(ctx.page_timeout, (ctx.pages)(request)).await
+        let waited = attempt_timeout(ctx.page_timeout, attempt);
+        let (answered, round) = {
+            let grant = ctx.budget.grant(ctx.phase).await?;
+            let round = grant.round;
+            (
+                tokio::time::timeout(waited, (ctx.pages)(request)).await,
+                round,
+            )
         };
         match answered {
             Ok(page) => {
@@ -436,7 +576,19 @@ async fn fetch_page(
                 }
                 return Ok(page);
             }
-            Err(_) if attempt < PAGE_ATTEMPTS => {
+            Err(_) => {
+                if let Some((was, now)) = ctx.budget.cut(round) {
+                    tracing::warn!(
+                        was,
+                        now,
+                        "S3 listing: the server is slow to answer under the listing's load; \
+                         {now} request(s) at a time from now on, instead of {was} \
+                         (RUST_BACKUP_S3_LIST_CONCURRENCY sets the starting number)"
+                    );
+                }
+                if attempt == PAGE_ATTEMPTS {
+                    break;
+                }
                 let how = if token.is_some() && last.is_some() {
                     "afresh from the last key received, without the server's continuation token"
                 } else {
@@ -446,23 +598,32 @@ async fn fetch_page(
                     level = %level_name(prefix),
                     attempt,
                     attempts = PAGE_ATTEMPTS,
-                    "S3 listing: the server left a page unanswered for {:.0?}; asking {how} in {pause:?}",
-                    ctx.page_timeout,
+                    "S3 listing: the server left a page unanswered for {}; asking {how} in {}, \
+                     waiting up to {} this time",
+                    shown(waited),
+                    shown(pause),
+                    shown(attempt_timeout(ctx.page_timeout, attempt + 1)),
                 );
                 tokio::time::sleep(pause).await;
                 pause *= 2;
             }
-            Err(_) => break,
         }
     }
     Err(BackupError::phase(
         ctx.phase,
         format!(
-            "S3 listing of {} stalled: the server left {PAGE_ATTEMPTS} requests for the same page unanswered for {:.0?} each (raise RUST_BACKUP_S3_RESPONSE_TIMEOUT if it is only slow)",
+            "S3 listing of {} stalled: the server left {PAGE_ATTEMPTS} requests for the same page \
+             unanswered, the last for {} (raise RUST_BACKUP_S3_RESPONSE_TIMEOUT if the server is \
+             only slow, or lower RUST_BACKUP_S3_LIST_CONCURRENCY if it is overloaded)",
             level_name(prefix),
-            ctx.page_timeout,
+            shown(attempt_timeout(ctx.page_timeout, PAGE_ATTEMPTS)),
         ),
     ))
+}
+
+/// A duration as the messages show it: `2m00s`.
+fn shown(duration: Duration) -> String {
+    rb_core::progress::human_duration(duration.as_secs_f64())
 }
 
 /// A level as the messages name it.
@@ -1027,12 +1188,179 @@ mod tests {
             "{message}"
         );
         assert_eq!(stalled.load(Ordering::SeqCst), PAGE_ATTEMPTS as usize);
-        // Four timeouts and the pauses between them (1 s, 2 s, 4 s): bounded.
+        // Four timeouts, each twice the one before (5 s, 10 s, 20 s, 40 s),
+        // and the pauses between them (1 s, 2 s, 4 s): bounded.
         let waited = started.elapsed();
         assert!(
-            waited >= Duration::from_secs(27) && waited < Duration::from_secs(30),
+            waited >= Duration::from_secs(82) && waited < Duration::from_secs(85),
             "{waited:?}"
         );
+    }
+
+    /// `pages`, answered as a server slow under its own load answers: each
+    /// request waits `per_request` for every request in flight when it
+    /// arrives, itself included. Requests in flight are counted until they are
+    /// answered or dropped.
+    fn loaded(pages: PageFn, per_request: Duration, peaks: Arc<Mutex<Vec<usize>>>) -> PageFn {
+        struct InFlight(Arc<AtomicUsize>);
+        impl Drop for InFlight {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        Arc::new(move |request: PageRequest| {
+            let (pages, in_flight, peaks) = (
+                Arc::clone(&pages),
+                Arc::clone(&in_flight),
+                Arc::clone(&peaks),
+            );
+            Box::pin(async move {
+                let load = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                let _counted = InFlight(Arc::clone(&in_flight));
+                peaks.lock().unwrap().push(load);
+                tokio::time::sleep(per_request * load as u32).await;
+                pages(request).await
+            })
+        })
+    }
+
+    /// The 1.9.0 failure against a MinIO of 2022 on a busy host: listed 32
+    /// directories at once its first pages took four minutes each, past the
+    /// response timeout, and asking again with the same load in flight timed
+    /// out again until the analysis failed. Here eight requests at once take
+    /// up to 80 s against a 30 s timeout: the unanswered pages cut the
+    /// requests in flight and are waited for longer, and the listing is still
+    /// the flat one, key for key.
+    #[tokio::test(start_paused = true)]
+    async fn a_server_slow_under_load_gets_fewer_requests_and_longer_waits() {
+        let owned: Vec<String> = (0..24)
+            .flat_map(|dir| (0..3).map(move |file| format!("filestore/{dir:02x}/{file}")))
+            .collect();
+        let keys: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let counters = || Arc::new(AtomicUsize::new(0));
+        let peaks = Arc::new(Mutex::new(Vec::new()));
+        let pages = loaded(
+            server(
+                &keys,
+                1000,
+                counters(),
+                counters(),
+                counters(),
+                Duration::ZERO,
+            ),
+            Duration::from_secs(10),
+            Arc::clone(&peaks),
+        );
+        let listed: Vec<String> = list_within(
+            pages,
+            Some("filestore/"),
+            None,
+            8,
+            Phase::Analyze,
+            Duration::from_secs(30),
+        )
+        .map(|listed| listed.unwrap().key)
+        .collect()
+        .await;
+        let mut sorted = owned.clone();
+        sorted.sort();
+        assert_eq!(listed, sorted);
+        let peaks = peaks.lock().unwrap();
+        assert_eq!(peaks.iter().max(), Some(&8), "{peaks:?}");
+        // Once cut, the listing never again loads the server as it did.
+        let last = &peaks[peaks.len() - 8..];
+        assert!(last.iter().all(|load| *load <= 4), "{peaks:?}");
+    }
+
+    /// A listing dropped while its levels wait on pages the server leaves
+    /// unanswered — the analysis failed elsewhere — stops asking for them at
+    /// once: no level asks again afterwards. In 1.9.0 the levels of a failed
+    /// S3 analysis kept asking for minutes after the run had failed.
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_listing_stops_asking_for_unanswered_pages() {
+        let counters = || Arc::new(AtomicUsize::new(0));
+        let stalled = counters();
+        let pages = stalling(
+            server(
+                &["a/1", "b/1", "c/1"],
+                1000,
+                counters(),
+                counters(),
+                counters(),
+                Duration::ZERO,
+            ),
+            |request| !request.prefix.is_empty(),
+            Arc::clone(&stalled),
+        );
+        let mut listing = list_within(
+            pages,
+            None,
+            None,
+            4,
+            Phase::Analyze,
+            Duration::from_secs(120),
+        );
+        let waited = tokio::time::timeout(Duration::from_secs(60), listing.next()).await;
+        assert!(waited.is_err(), "the stalled levels answered");
+        let asked = stalled.load(Ordering::SeqCst);
+        assert_eq!(asked, 3);
+        drop(listing);
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        assert_eq!(stalled.load(Ordering::SeqCst), asked);
+    }
+
+    /// The request budget halves on the first unanswered page of a round and
+    /// only on it, retires the permits of requests still in flight as they
+    /// end, and never drops below one.
+    #[tokio::test]
+    async fn the_request_budget_halves_once_per_round() {
+        let budget = Budget::new(8);
+        let mut grants = Vec::new();
+        for _ in 0..8 {
+            grants.push(budget.grant(Phase::Analyze).await.unwrap());
+        }
+        assert!(grants.iter().all(|grant| grant.round == 0));
+        assert_eq!(budget.cut(0), Some((8, 4)));
+        // Another request of the same round timed out too: already counted.
+        assert_eq!(budget.cut(0), None);
+        grants.clear();
+        assert_eq!(budget.permits.available_permits(), 4);
+
+        let held = budget.grant(Phase::Analyze).await.unwrap();
+        assert_eq!(held.round, 1);
+        assert_eq!(budget.cut(1), Some((4, 2)));
+        assert_eq!(budget.permits.available_permits(), 1);
+        drop(held);
+        assert_eq!(budget.permits.available_permits(), 2);
+        assert_eq!(budget.cut(2), Some((2, 1)));
+        assert_eq!(budget.cut(3), None);
+        assert_eq!(budget.permits.available_permits(), 1);
+    }
+
+    #[test]
+    fn each_request_for_a_page_waits_twice_as_long_as_the_one_before() {
+        let timeout = Duration::from_secs(120);
+        let waits: Vec<u64> = (1..=PAGE_ATTEMPTS)
+            .map(|attempt| attempt_timeout(timeout, attempt).as_secs())
+            .collect();
+        assert_eq!(waits, [120, 240, 480, 960]);
+        assert_eq!(attempt_timeout(timeout, 40), timeout * 256);
+    }
+
+    #[test]
+    fn list_concurrency_is_read_within_bounds() {
+        assert_eq!(parse_list_concurrency(None), LIST_CONCURRENCY);
+        assert_eq!(parse_list_concurrency(Some("4")), 4);
+        assert_eq!(parse_list_concurrency(Some(" 64 ")), 64);
+        assert_eq!(parse_list_concurrency(Some("256")), 256);
+        for refused in ["0", "257", "-1", "eight", ""] {
+            assert_eq!(
+                parse_list_concurrency(Some(refused)),
+                LIST_CONCURRENCY,
+                "{refused:?}"
+            );
+        }
     }
 
     /// The last name of a page is its last key or common prefix, whichever

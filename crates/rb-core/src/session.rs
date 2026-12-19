@@ -49,6 +49,11 @@ const ABORT_ACK_TIMEOUT: Duration = Duration::from_secs(2);
 /// reliably — was even sent.
 const DATA_ABORT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_DESTINATION_VERIFY_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+/// How long a source that failed before taking the destination's plan stream
+/// waits for that stream, to say why no plan will come
+/// ([`tell_destination_no_plan`]). A destination already connected has opened
+/// it; one that is not gets nothing, as before.
+const NO_PLAN_NOTICE_WAIT: Duration = Duration::from_secs(15);
 
 fn plan_exchange_timeout() -> Duration {
     std::env::var("RUST_BACKUP_PLAN_TIMEOUT")
@@ -509,18 +514,24 @@ async fn run_source_scoped(
     // A progressive source cuts its segments while it lists itself, so the
     // first can be transferred before the listing ends; any other source that
     // may be segmented lays the whole run out first.
-    match source.begin_progressive().await? {
+    // Until the destination's plan stream is taken, a failure here must
+    // still reach the destination as a reason ([`tell_destination_no_plan`]).
+    let started = match source.begin_progressive().await {
+        Ok(started) => started,
+        Err(error) => return Err(tell_destination_no_plan(channel, error).await),
+    };
+    match started {
         Some(ProgressiveStart::Segmented) => {
             return run_progressive_source(source, channel, progress, max_rate).await;
         }
         Some(ProgressiveStart::Single) => {}
-        None => {
-            if let Some(layout) = source.segment_layout().await? {
-                if layout.segments > 1 {
-                    return run_segmented_source(source, channel, progress, max_rate, layout).await;
-                }
+        None => match source.segment_layout().await {
+            Ok(Some(layout)) if layout.segments > 1 => {
+                return run_segmented_source(source, channel, progress, max_rate, layout).await;
             }
-        }
+            Ok(_) => {}
+            Err(error) => return Err(tell_destination_no_plan(channel, error).await),
+        },
     }
     let fp_before = if hot {
         warn!(
@@ -530,7 +541,10 @@ async fn run_source_scoped(
         None
     } else {
         progress.set_stage(Stage::Auditing);
-        Some(source.fingerprint().await?)
+        match source.fingerprint().await {
+            Ok(baseline) => Some(baseline),
+            Err(error) => return Err(tell_destination_no_plan(channel, error).await),
+        }
     };
 
     // A panic must not become a way to skip the audit. I-IMMUT (`CLAUDE.md`)
@@ -1347,6 +1361,27 @@ fn panicked(payload: Box<dyn std::any::Any + Send>) -> BackupError {
     BackupError::Other(anyhow::anyhow!("source pipeline panicked: {message}"))
 }
 
+/// The source failed before it took the destination's plan stream: take the
+/// stream — the destination opens it as soon as it is connected — and say
+/// why no plan will come, then hand the error back.
+///
+/// Without this the destination saw the plan stream close and failed with
+/// `[Connect] expected Plan frame, got None`: a transport fault, exit 7, in
+/// place of the source's own error — and in a session running both sides the
+/// most severe exit code, so the run was reported by the wrong one. A 1.9.0
+/// S3 source whose listing timed out did exactly this. The wait is bounded by
+/// [`NO_PLAN_NOTICE_WAIT`]: a destination that never connected is not waited
+/// for.
+async fn tell_destination_no_plan(channel: &dyn DataChannel, error: BackupError) -> BackupError {
+    if let Ok(Ok(mut stream)) =
+        tokio::time::timeout(NO_PLAN_NOTICE_WAIT, channel.accept_stream()).await
+    {
+        info!("telling the destination why no plan will come");
+        let _ = channel::abort_plan(&mut stream, &error.to_string()).await;
+    }
+    error
+}
+
 /// The source run proper (analyze → plan exchange → stream → Done), without the
 /// success-path immutability audit. [`run_source_limited`] also audits every
 /// failure path.
@@ -1386,10 +1421,13 @@ async fn source_run(
     let plan = match analyzed {
         Ok(plan) => plan,
         Err(error) => {
-            if let Some(control) = control.as_mut() {
-                let _ = channel::abort_plan(control, &error.to_string()).await;
-            }
-            return Err(error);
+            return Err(match control.as_mut() {
+                Some(control) => {
+                    let _ = channel::abort_plan(control, &error.to_string()).await;
+                    error
+                }
+                None => tell_destination_no_plan(channel, error).await,
+            });
         }
     };
     // From here until the PlanAck the source only waits: for the destination
@@ -1417,10 +1455,13 @@ async fn source_run(
     // payload leaves. A tree or bucket above `MAX_PLAN_ITEMS` is not a
     // transport fault and must not be reported as one.
     if let Err(error) = channel::validate_plan_bounds(&plan) {
-        if let Some(control) = control.as_mut() {
-            let _ = channel::abort_plan(control, &error.to_string()).await;
-        }
-        return Err(error);
+        return Err(match control.as_mut() {
+            Some(control) => {
+                let _ = channel::abort_plan(control, &error.to_string()).await;
+                error
+            }
+            None => tell_destination_no_plan(channel, error).await,
+        });
     }
     match &plan.segment {
         // A progressive run's size is known only from its last segment.

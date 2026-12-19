@@ -540,6 +540,15 @@ pub trait BackupModule: Send + Sync {
         false
     }
 
+    /// The parameters the module reads, as a session file or a `-P` escape
+    /// writes them: the binary refuses any other before the run starts
+    /// ([`crate::config::check_params`]) instead of ignoring it in silence. A
+    /// module's params struct gives them with
+    /// [`crate::config::struct_fields`]. Empty, the default: not checked.
+    fn param_names(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     /// Open a read-only source from connection params.
     async fn open_source(&self, params: &TargetParams) -> Result<Box<dyn Source>>;
 

@@ -311,7 +311,7 @@ impl S3Source {
     /// `None`) alone — key, size, ETag and last-modified time of every
     /// object, plus the bucket policy — hashed as it streams past, as the
     /// progressive listing hashed it ([`crate::progressive`]). A request per
-    /// 1 000 keys, [`crate::listing::LIST_CONCURRENCY`] at a time, and no
+    /// 1 000 keys, [`crate::listing::list_concurrency`] at a time, and no
     /// per-object request: cheap enough to bracket a run of millions of
     /// objects. Any write to an object — new content, new metadata (a copy
     /// onto itself), a new or removed key — changes its listing entry.
@@ -324,7 +324,7 @@ impl S3Source {
             source_pages(&self.s3, &self.params.bucket, phase),
             self.params.prefix.as_deref(),
             range,
-            crate::listing::LIST_CONCURRENCY,
+            crate::listing::list_concurrency(),
             phase,
         );
         while let Some(object) = listing.next().await {
@@ -958,7 +958,7 @@ impl Source for S3Source {
             source_pages(&self.s3, &self.params.bucket, phase),
             self.params.prefix.as_deref(),
             None,
-            crate::listing::LIST_CONCURRENCY,
+            crate::listing::list_concurrency(),
             phase,
         );
         let (sender, mut feed) = tokio::sync::mpsc::channel(1);
@@ -1491,7 +1491,7 @@ async fn list_entries(
         source_pages(s3, &params.bucket, phase),
         params.prefix.as_deref(),
         range,
-        crate::listing::LIST_CONCURRENCY,
+        crate::listing::list_concurrency(),
         phase,
     );
     while let Some(object) = listing.next().await {
@@ -1535,6 +1535,8 @@ fn source_pages(s3: &ReadOnlyS3, bucket: &str, phase: Phase) -> crate::listing::
                 .delimiter("/")
                 .set_start_after(request.start_after)
                 .set_continuation_token(request.token)
+                .customize()
+                .config_override(crate::listing_timeouts())
                 .send()
                 .await
                 .map_err(|e| sdk_error(phase, format!("list S3 bucket {bucket:?}"), e))?;

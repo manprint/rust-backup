@@ -493,14 +493,43 @@ impl ModuleParamArgs {
             "preserve_ownership",
             self.no_preserve_ownership.map(|no| !no),
         );
-        // -P key=value overrides (best-effort typed: bool/number/string).
+        // -P key=value overrides (best-effort typed: bool/number/string). A
+        // key written with `-`, as the flags are, is the `_` parameter.
         for kv in &self.param {
             let (k, v) = kv
                 .split_once('=')
                 .ok_or_else(|| anyhow!("-P expects key=value, got '{kv}'"))?;
-            m.insert(k.to_string(), parse_scalar(v));
+            m.insert(k.replace('-', "_"), parse_scalar(v));
         }
         Ok(m)
+    }
+
+    /// The parameters given by name — the `--config` target's `params:` and
+    /// the `-P` escapes — checked against the ones `module` reads, so a
+    /// misspelled one stops the run instead of being ignored. The typed flags
+    /// and their env vars are not checked: they are shared by every module,
+    /// and one a module does not read (`RUST_BACKUP_VERIFY_JOBS` left set for
+    /// a mongodb run) is left alone, as before.
+    fn check_named(
+        &self,
+        module: &Arc<dyn rb_core::BackupModule>,
+        role: Role,
+    ) -> anyhow::Result<()> {
+        use serde_json::Value;
+        let mut named = match self.underlay(module.name(), role)? {
+            Some(TargetSpec {
+                params: Value::Object(params),
+                ..
+            }) => params,
+            _ => serde_json::Map::new(),
+        };
+        for kv in &self.param {
+            if let Some((k, _)) = kv.split_once('=') {
+                named.insert(k.replace('-', "_"), Value::Null);
+            }
+        }
+        rb_core::config::check_params(module.name(), module.param_names(), &Value::Object(named))
+            .map_err(anyhow::Error::new)
     }
 
     /// The YAML target this invocation sits on top of, if any.
@@ -901,6 +930,7 @@ async fn run_target(reg: &ModuleRegistry, module: &str, a: &TargetArgs) -> anyho
         .get(module)
         .ok_or_else(|| anyhow!("unknown module '{module}'"))?;
     let role: Role = a.role.into();
+    a.module.check_named(&m, role)?;
     let (transport, params, acceptance) = resolve_target(a, module, role)?;
     execute(
         &m,
@@ -921,6 +951,7 @@ async fn print_plan(reg: &ModuleRegistry, a: &PlanArgs) -> anyhow::Result<()> {
     let m = reg
         .get(module)
         .ok_or_else(|| anyhow!("unknown module '{module}'"))?;
+    a.params.check_named(&m, Role::Source)?;
     let underlay = a.params.underlay(module, Role::Source)?;
     let params = merge_params(underlay.as_ref().map(|t| &t.params), a.params.overlay()?);
     refuse_unsupported_hot_backup(&m, &params)?;
@@ -1025,6 +1056,9 @@ async fn run_session(
         let module = reg
             .get(&target.module)
             .ok_or_else(|| anyhow!("target {i}: unknown module '{}'", target.module))?;
+        rb_core::config::check_params(module.name(), module.param_names(), &target.params)
+            .map_err(anyhow::Error::new)
+            .with_context(|| format!("target {i} ({}/{:?})", target.module, target.role))?;
         refuse_unsupported_hot_backup(&module, &TargetParams(target.params.clone()))
             .with_context(|| format!("target {i} ({}/{:?})", target.module, target.role))?;
     }
@@ -2353,6 +2387,13 @@ targets:
                 "module: coldonly\n    role: source\n    params: { hot_backup: true }",
                 "--hot-backup is not supported",
             ),
+            // The 1.9.0 report: a misspelled parameter was ignored in silence.
+            (
+                "module: s3\n    role: destination\n    \
+                 params: { bucket: b, dangerous_skip_verfy: true }",
+                "target 1 (s3/Destination): configuration error: s3 parameters: unknown setting \
+                 `dangerous_skip_verfy` (did you mean `dangerous_skip_verify`?)",
+            ),
         ] {
             let yaml = write_yaml(&format!(
                 "targets:\n  - module: filesystem\n    role: source\n    \
@@ -2364,8 +2405,133 @@ targets:
                 .await
                 .expect_err("the session must be refused");
             assert!(format!("{error:#}").contains(expected), "{error:#}");
+            assert_eq!(exit_code(&error), 2, "{error:#}");
             std::fs::remove_file(yaml).ok();
         }
+    }
+
+    /// Every module names the parameters it reads, so a session file or a
+    /// `-P` escape that names any other is refused; the CLI's own typed
+    /// flags, shared by every module, are each read by at least one.
+    #[test]
+    fn every_module_names_its_parameters() {
+        let registry = build_registry();
+        let mut read_somewhere = std::collections::BTreeSet::new();
+        for name in ["postgres", "mongodb", "filesystem", "s3"] {
+            let module = registry.get(name).expect("registered");
+            let names = module.param_names();
+            assert!(names.contains(&"overwrite"), "{name}: {names:?}");
+            assert!(
+                names.contains(&"dangerous_skip_verify"),
+                "{name}: {names:?}"
+            );
+            read_somewhere.extend(names.iter().copied());
+        }
+        let cli = parse(&[
+            "rust-backup",
+            "postgres",
+            "source",
+            "--host",
+            "h",
+            "--user",
+            "u",
+            "--password",
+            "p",
+            "--database",
+            "d",
+            "--sslmode",
+            "disable",
+            "--uri",
+            "mongodb://x",
+            "--auth-db",
+            "admin",
+            "--root",
+            "/r",
+            "--bucket",
+            "b",
+            "--endpoint",
+            "http://e",
+            "--region",
+            "r",
+            "--prefix",
+            "p/",
+            "--access-key",
+            "a",
+            "--secret-key",
+            "s",
+            "--extension-version",
+            "default",
+            "--maintenance-work-mem",
+            "64MB",
+            "--work-mem",
+            "4MB",
+            "--port",
+            "1",
+            "--audit-jobs",
+            "1",
+            "--verify-jobs",
+            "1",
+            "--omit-column",
+            "d.s.t.c",
+            "--admin",
+            "--overwrite",
+            "--path-style",
+            "--listing-only",
+            "--follow-symlinks",
+            "--preserve-xattr",
+            "--allow-atime-updates",
+            "--hot-backup",
+            "--accept-omitted-columns",
+            "--keep-uncertified",
+            "--dangerous-skip-verify",
+            "--no-preserve-ownership",
+        ]);
+        let Cmd::Postgres(args) = cli.cmd else {
+            panic!("postgres args")
+        };
+        for key in args.module.overlay().expect("overlay").keys() {
+            assert!(
+                read_somewhere.contains(key.as_str()),
+                "no module reads {key}"
+            );
+        }
+    }
+
+    /// A `-P` escape is checked like a session file's params, and one written
+    /// with `-` is the `_` parameter.
+    #[test]
+    fn a_misspelled_escape_is_refused_and_a_dashed_one_is_read() {
+        let registry = build_registry();
+        let s3 = registry.get("s3").expect("registered");
+        let cli = parse(&[
+            "rust-backup",
+            "s3",
+            "destination",
+            "-P",
+            "dangerous-skip-verify=true",
+        ]);
+        let Cmd::S3(args) = cli.cmd else {
+            panic!("s3 args")
+        };
+        args.module
+            .check_named(&s3, Role::Destination)
+            .expect("a dashed key is read");
+        let overlay = args.module.overlay().expect("overlay");
+        assert_eq!(overlay["dangerous_skip_verify"], true);
+
+        let cli = parse(&["rust-backup", "s3", "destination", "-P", "listingonly=true"]);
+        let Cmd::S3(args) = cli.cmd else {
+            panic!("s3 args")
+        };
+        let error = args
+            .module
+            .check_named(&s3, Role::Destination)
+            .expect_err("a misspelled escape is refused");
+        assert_eq!(exit_code(&error), 2, "{error:#}");
+        assert!(
+            format!("{error:#}").contains("`listingonly` (did you mean `listing_only`?)"),
+            "{error:#}"
+        );
     }
 
     /// The YAML destination target sets `admin: true`. A `bool` field could only

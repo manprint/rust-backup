@@ -158,6 +158,10 @@ impl BackupModule for Module {
         "MongoDB 4..=9 (logical, pure Rust)"
     }
 
+    fn param_names(&self) -> &'static [&'static str] {
+        rb_core::config::struct_fields::<MongoDbParams>()
+    }
+
     fn supports_hot_backup(&self) -> bool {
         // Not a snapshot: each collection as its `_id`-ordered cursor reads
         // it, every document once.

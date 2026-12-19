@@ -279,6 +279,10 @@ impl BackupModule for Module {
         "PostgreSQL 10+ (logical, pure Rust)"
     }
 
+    fn param_names(&self) -> &'static [&'static str] {
+        rb_core::config::struct_fields::<PostgresParams>()
+    }
+
     fn supports_hot_backup(&self) -> bool {
         true
     }

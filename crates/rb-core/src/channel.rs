@@ -1039,7 +1039,17 @@ fn received_plan(frame: Option<ControlFrame>) -> Result<ReceivedPlan> {
                 best_effort_restore,
             })
         }
-        Some(ControlFrame::Abort { reason }) => Err(BackupError::PlanRejected(reason)),
+        // The source failed before its plan: its own error, not a refusal —
+        // nothing here was rejected, and it is no transport fault either.
+        Some(ControlFrame::Abort { reason }) => Err(BackupError::phase(
+            Phase::Analyze,
+            format!("the source stopped before sending its plan: {reason}"),
+        )),
+        None => Err(BackupError::phase(
+            Phase::Connect,
+            "expected Plan frame, got None: the source closed the plan stream without a plan or a \
+             reason — it stopped, or its connection was lost; the source's own log says why",
+        )),
         other => Err(BackupError::phase(
             Phase::Connect,
             format!("expected Plan frame, got {other:?}"),
