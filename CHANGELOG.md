@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.9.0
 
 - **New: `--dangerous-skip-verify`, a best-effort restore on every
   destination** (`RUST_BACKUP_DANGEROUS_SKIP_VERIFY`, `dangerous_skip_verify:`
